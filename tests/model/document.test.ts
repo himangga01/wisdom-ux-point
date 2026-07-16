@@ -1,0 +1,132 @@
+import { describe, expect, it } from 'vitest';
+
+import { createDefaultDocument } from '../../src/model/factory.js';
+import { validateInvariants } from '../../src/model/invariants.js';
+import { parseDocument } from '../../src/model/schema.js';
+import type { BaseNode, FrameNode, ProjectDocument, RectNode } from '../../src/model/types.js';
+
+function baseNode(id: string, parentId: string | null): BaseNode {
+  return {
+    id,
+    type: 'rect',
+    name: id,
+    parentId,
+    children: [],
+    x: 0,
+    y: 0,
+    width: 100,
+    height: 100,
+    rotation: 0,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    fill: '#ffffff',
+    stroke: '#000000',
+    strokeWidth: 0,
+    cornerRadius: 0,
+    horizontalSizing: 'fixed',
+    verticalSizing: 'fixed',
+  };
+}
+
+function fixtureWithNestedFrames(): ProjectDocument {
+  const parent: FrameNode = {
+    ...baseNode('parent', null),
+    type: 'frame',
+    children: ['child'],
+    autoLayout: null,
+  };
+  const child: FrameNode = {
+    ...baseNode('child', 'parent'),
+    type: 'frame',
+    autoLayout: null,
+  };
+
+  return {
+    schemaVersion: 1,
+    id: 'document-cycle-fixture',
+    name: 'Cycle fixture',
+    revision: 0,
+    pageOrder: ['page-1'],
+    pages: {
+      'page-1': { id: 'page-1', name: 'Page 1', rootIds: ['parent'] },
+    },
+    nodes: { parent, child },
+    assets: {},
+  };
+}
+
+describe('document factory', () => {
+  it('creates a valid two-page document with stable root order', () => {
+    const document = createDefaultDocument('상품 화면');
+
+    expect(Object.keys(document.pages)).toHaveLength(2);
+    expect(document.pageOrder).toEqual(['page-product', 'page-complete']);
+    expect(document.pages['page-product']?.rootIds).toEqual(['frame-product']);
+    expect(document.pages['page-complete']?.rootIds).toEqual(['frame-complete']);
+    expect(validateInvariants(document)).toEqual([]);
+    expect(document.revision).toBe(0);
+  });
+});
+
+describe('document schema', () => {
+  it('parses schema version 1 documents', () => {
+    const document = createDefaultDocument('상품 화면');
+
+    expect(parseDocument(document)).toEqual(document);
+  });
+
+  it('rejects unsupported schema versions', () => {
+    const document = { ...createDefaultDocument('상품 화면'), schemaVersion: 2 };
+
+    expect(() => parseDocument(document)).toThrow(/schema version 1/i);
+  });
+
+  it('rejects more than 500 nodes on one page', () => {
+    const document = createDefaultDocument('상품 화면');
+    const page = document.pages['page-product'];
+    expect(page).toBeDefined();
+
+    const nodes = Array.from({ length: 501 }, (_, index) => {
+      const id = `rect-${index}`;
+      return [id, baseNode(id, null) as RectNode] as const;
+    });
+
+    document.nodes = Object.fromEntries(nodes);
+    page!.rootIds = nodes.map(([id]) => id);
+    document.pages['page-complete']!.rootIds = [];
+
+    expect(() => parseDocument(document)).toThrow(/500 nodes/i);
+  });
+
+  it('requires asset references for image nodes', () => {
+    const document = createDefaultDocument('상품 화면');
+    document.nodes['broken-image'] = {
+      ...baseNode('broken-image', null),
+      type: 'image',
+    } as never;
+    document.pages['page-product']!.rootIds.push('broken-image');
+
+    expect(() => parseDocument(document)).toThrow(/asset/i);
+  });
+});
+
+describe('document invariants', () => {
+  it('rejects a parent-child cycle', () => {
+    const document = fixtureWithNestedFrames();
+    document.nodes.parent!.parentId = 'child';
+
+    expect(validateInvariants(document)).toContainEqual(
+      expect.objectContaining({ code: 'TREE_CYCLE' }),
+    );
+  });
+
+  it('rejects parent and children references that disagree', () => {
+    const document = fixtureWithNestedFrames();
+    document.nodes.child!.parentId = null;
+
+    expect(validateInvariants(document)).toContainEqual(
+      expect.objectContaining({ code: 'PARENT_CHILD_MISMATCH', nodeId: 'child' }),
+    );
+  });
+});

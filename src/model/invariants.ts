@@ -1,0 +1,240 @@
+import type { ProjectDocument, SceneNode } from './types.js';
+
+export type InvariantCode =
+  | 'PAGE_ORDER_DUPLICATE'
+  | 'PAGE_MISSING'
+  | 'PAGE_NOT_ORDERED'
+  | 'NODE_MISSING'
+  | 'DUPLICATE_CHILD'
+  | 'PARENT_CHILD_MISMATCH'
+  | 'TREE_CYCLE'
+  | 'NODE_MULTIPLE_PAGES'
+  | 'ORPHAN_NODE'
+  | 'INVALID_GEOMETRY'
+  | 'INVALID_COMPONENT_REFERENCE'
+  | 'INVALID_PROTOTYPE_DESTINATION';
+
+export interface InvariantIssue {
+  code: InvariantCode;
+  message: string;
+  nodeId?: string;
+  pageId?: string;
+}
+
+function geometryIsValid(node: SceneNode): boolean {
+  return (
+    Number.isFinite(node.x) &&
+    Number.isFinite(node.y) &&
+    Number.isFinite(node.width) &&
+    Number.isFinite(node.height) &&
+    Number.isFinite(node.rotation) &&
+    Number.isFinite(node.opacity) &&
+    Number.isFinite(node.strokeWidth) &&
+    Number.isFinite(node.cornerRadius) &&
+    node.width >= 0 &&
+    node.height >= 0 &&
+    node.opacity >= 0 &&
+    node.opacity <= 1 &&
+    node.strokeWidth >= 0 &&
+    node.cornerRadius >= 0
+  );
+}
+
+export function validateInvariants(document: ProjectDocument): InvariantIssue[] {
+  const issues: InvariantIssue[] = [];
+  const orderedPages = new Set<string>();
+
+  for (const pageId of document.pageOrder) {
+    if (orderedPages.has(pageId)) {
+      issues.push({
+        code: 'PAGE_ORDER_DUPLICATE',
+        message: `Page ${pageId} appears more than once in pageOrder`,
+        pageId,
+      });
+      continue;
+    }
+
+    orderedPages.add(pageId);
+    if (document.pages[pageId] === undefined) {
+      issues.push({ code: 'PAGE_MISSING', message: `Page ${pageId} does not exist`, pageId });
+    }
+  }
+
+  for (const pageId of Object.keys(document.pages)) {
+    if (!orderedPages.has(pageId)) {
+      issues.push({
+        code: 'PAGE_NOT_ORDERED',
+        message: `Page ${pageId} is missing from pageOrder`,
+        pageId,
+      });
+    }
+  }
+
+  for (const node of Object.values(document.nodes)) {
+    if (!geometryIsValid(node)) {
+      issues.push({
+        code: 'INVALID_GEOMETRY',
+        message: `Node ${node.id} has invalid geometry`,
+        nodeId: node.id,
+      });
+    }
+
+    const childIds = new Set<string>();
+    for (const childId of node.children) {
+      if (childIds.has(childId)) {
+        issues.push({
+          code: 'DUPLICATE_CHILD',
+          message: `Node ${node.id} lists child ${childId} more than once`,
+          nodeId: childId,
+        });
+        continue;
+      }
+      childIds.add(childId);
+
+      const child = document.nodes[childId];
+      if (child === undefined) {
+        issues.push({
+          code: 'NODE_MISSING',
+          message: `Child ${childId} of node ${node.id} does not exist`,
+          nodeId: childId,
+        });
+      } else if (child.parentId !== node.id) {
+        issues.push({
+          code: 'PARENT_CHILD_MISMATCH',
+          message: `Child ${childId} does not point back to parent ${node.id}`,
+          nodeId: childId,
+        });
+      }
+    }
+
+    if (node.parentId !== null) {
+      const parent = document.nodes[node.parentId];
+      if (parent === undefined) {
+        issues.push({
+          code: 'NODE_MISSING',
+          message: `Parent ${node.parentId} of node ${node.id} does not exist`,
+          nodeId: node.id,
+        });
+      } else if (!parent.children.includes(node.id)) {
+        issues.push({
+          code: 'PARENT_CHILD_MISMATCH',
+          message: `Parent ${node.parentId} does not list child ${node.id}`,
+          nodeId: node.id,
+        });
+      }
+    }
+
+    if (node.type === 'instance') {
+      const component = document.nodes[node.componentId];
+      if (component?.type !== 'component') {
+        issues.push({
+          code: 'INVALID_COMPONENT_REFERENCE',
+          message: `Instance ${node.id} references a missing component`,
+          nodeId: node.id,
+        });
+      }
+    }
+
+    const interaction = node.prototypeInteraction;
+    if (
+      interaction?.action === 'navigate' &&
+      document.pages[interaction.destinationPageId] === undefined
+    ) {
+      issues.push({
+        code: 'INVALID_PROTOTYPE_DESTINATION',
+        message: `Node ${node.id} references a missing destination page`,
+        nodeId: node.id,
+        pageId: interaction.destinationPageId,
+      });
+    }
+  }
+
+  const visitState = new Map<string, 'visiting' | 'visited'>();
+  const visitParentChain = (nodeId: string): void => {
+    const state = visitState.get(nodeId);
+    if (state === 'visiting') {
+      issues.push({
+        code: 'TREE_CYCLE',
+        message: `Node ${nodeId} participates in a parent-child cycle`,
+        nodeId,
+      });
+      return;
+    }
+    if (state === 'visited') {
+      return;
+    }
+
+    visitState.set(nodeId, 'visiting');
+    const parentId = document.nodes[nodeId]?.parentId;
+    if (parentId !== null && parentId !== undefined && document.nodes[parentId] !== undefined) {
+      visitParentChain(parentId);
+    }
+    visitState.set(nodeId, 'visited');
+  };
+
+  for (const nodeId of Object.keys(document.nodes)) {
+    visitParentChain(nodeId);
+  }
+
+  const pageByNode = new Map<string, string>();
+  for (const page of Object.values(document.pages)) {
+    const pending = [...page.rootIds];
+    const visitedOnPage = new Set<string>();
+
+    for (const rootId of page.rootIds) {
+      const root = document.nodes[rootId];
+      if (root === undefined) {
+        issues.push({
+          code: 'NODE_MISSING',
+          message: `Root ${rootId} of page ${page.id} does not exist`,
+          nodeId: rootId,
+          pageId: page.id,
+        });
+      } else if (root.parentId !== null) {
+        issues.push({
+          code: 'PARENT_CHILD_MISMATCH',
+          message: `Root ${rootId} of page ${page.id} has a parent`,
+          nodeId: rootId,
+          pageId: page.id,
+        });
+      }
+    }
+
+    while (pending.length > 0) {
+      const nodeId = pending.pop();
+      if (nodeId === undefined || visitedOnPage.has(nodeId)) {
+        continue;
+      }
+      visitedOnPage.add(nodeId);
+
+      const ownerPageId = pageByNode.get(nodeId);
+      if (ownerPageId !== undefined && ownerPageId !== page.id) {
+        issues.push({
+          code: 'NODE_MULTIPLE_PAGES',
+          message: `Node ${nodeId} belongs to pages ${ownerPageId} and ${page.id}`,
+          nodeId,
+          pageId: page.id,
+        });
+      } else {
+        pageByNode.set(nodeId, page.id);
+      }
+
+      const node = document.nodes[nodeId];
+      if (node !== undefined) {
+        pending.push(...node.children);
+      }
+    }
+  }
+
+  for (const nodeId of Object.keys(document.nodes)) {
+    if (!pageByNode.has(nodeId)) {
+      issues.push({
+        code: 'ORPHAN_NODE',
+        message: `Node ${nodeId} is not reachable from a page`,
+        nodeId,
+      });
+    }
+  }
+
+  return issues;
+}

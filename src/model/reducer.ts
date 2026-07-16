@@ -1,0 +1,320 @@
+import { validateInvariants } from './invariants.js';
+import type {
+  ApplyCommandResult,
+  AtomicDocumentCommand,
+  DocumentCommand,
+  ProjectDocument,
+  SceneNode,
+} from './types.js';
+
+export type CommandErrorCode =
+  | 'NODE_NOT_FOUND'
+  | 'PAGE_NOT_FOUND'
+  | 'NODE_ALREADY_EXISTS'
+  | 'NODE_LOCKED'
+  | 'INVALID_COMMAND'
+  | 'INVALID_DOCUMENT';
+
+export class CommandError extends Error {
+  constructor(
+    public readonly code: CommandErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'CommandError';
+  }
+}
+
+const commonPatchKeys = new Set([
+  'name',
+  'x',
+  'y',
+  'width',
+  'height',
+  'rotation',
+  'visible',
+  'locked',
+  'opacity',
+  'fill',
+  'stroke',
+  'strokeWidth',
+  'cornerRadius',
+  'horizontalSizing',
+  'verticalSizing',
+  'prototypeInteraction',
+]);
+
+const patchKeysByType: Record<SceneNode['type'], ReadonlySet<string>> = {
+  frame: new Set(['autoLayout', 'clipContent']),
+  rect: new Set(),
+  ellipse: new Set(),
+  text: new Set(['text', 'fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'textAlign']),
+  image: new Set(['assetId', 'fit']),
+  svg: new Set(['assetId']),
+  component: new Set(['componentKey', 'autoLayout', 'clipContent']),
+  instance: new Set(['componentId', 'overrides']),
+};
+
+function nodeOrThrow(document: ProjectDocument, nodeId: string): SceneNode {
+  const node = document.nodes[nodeId];
+  if (node === undefined) {
+    throw new CommandError('NODE_NOT_FOUND', `Node ${nodeId} is missing`);
+  }
+  return node;
+}
+
+function assertUnlocked(node: SceneNode): void {
+  if (node.locked) {
+    throw new CommandError('NODE_LOCKED', `Node ${node.id} is locked`);
+  }
+}
+
+function insertAt(values: string[], value: string, index: number | undefined): void {
+  const targetIndex = index === undefined ? values.length : Math.min(Math.max(index, 0), values.length);
+  values.splice(targetIndex, 0, value);
+}
+
+function findPageIdForNode(document: ProjectDocument, targetNodeId: string): string | undefined {
+  for (const page of Object.values(document.pages)) {
+    const pending = [...page.rootIds];
+    const visited = new Set<string>();
+
+    while (pending.length > 0) {
+      const nodeId = pending.pop();
+      if (nodeId === undefined || visited.has(nodeId)) {
+        continue;
+      }
+      if (nodeId === targetNodeId) {
+        return page.id;
+      }
+
+      visited.add(nodeId);
+      const node = document.nodes[nodeId];
+      if (node !== undefined) {
+        pending.push(...node.children);
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function applyCreate(
+  document: ProjectDocument,
+  command: Extract<AtomicDocumentCommand, { type: 'createNode' }>,
+  changedNodeIds: Set<string>,
+): void {
+  if (document.nodes[command.node.id] !== undefined) {
+    throw new CommandError('NODE_ALREADY_EXISTS', `Node ${command.node.id} already exists`);
+  }
+
+  const page = document.pages[command.pageId];
+  if (page === undefined) {
+    throw new CommandError('PAGE_NOT_FOUND', `Page ${command.pageId} is missing`);
+  }
+  if (command.node.children.length > 0) {
+    throw new CommandError('INVALID_COMMAND', 'New nodes must not include existing children');
+  }
+
+  const node = structuredClone(command.node);
+  if (node.parentId === null) {
+    insertAt(page.rootIds, node.id, command.index);
+  } else {
+    const parent = nodeOrThrow(document, node.parentId);
+    assertUnlocked(parent);
+    if (findPageIdForNode(document, parent.id) !== page.id) {
+      throw new CommandError(
+        'INVALID_COMMAND',
+        `Parent ${parent.id} does not belong to page ${page.id}`,
+      );
+    }
+    insertAt(parent.children, node.id, command.index);
+  }
+
+  document.nodes[node.id] = node;
+  changedNodeIds.add(node.id);
+}
+
+function applyUpdate(
+  document: ProjectDocument,
+  command: Extract<AtomicDocumentCommand, { type: 'updateNode' }>,
+  changedNodeIds: Set<string>,
+): void {
+  const node = nodeOrThrow(document, command.nodeId);
+  const patchKeys = Object.keys(command.patch);
+
+  if (node.locked && (patchKeys.length !== 1 || patchKeys[0] !== 'locked')) {
+    throw new CommandError('NODE_LOCKED', `Node ${node.id} is locked`);
+  }
+
+  for (const key of patchKeys) {
+    if (!commonPatchKeys.has(key) && !patchKeysByType[node.type].has(key)) {
+      throw new CommandError(
+        'INVALID_COMMAND',
+        `Property ${key} cannot be updated on a ${node.type} node`,
+      );
+    }
+  }
+
+  Object.assign(node, structuredClone(command.patch));
+  changedNodeIds.add(node.id);
+}
+
+function descendantsOf(document: ProjectDocument, nodeId: string): string[] {
+  const descendants: string[] = [];
+  const pending = [nodeId];
+  const visited = new Set<string>();
+
+  while (pending.length > 0) {
+    const currentId = pending.pop();
+    if (currentId === undefined || visited.has(currentId)) {
+      continue;
+    }
+    visited.add(currentId);
+    descendants.push(currentId);
+    const node = nodeOrThrow(document, currentId);
+    pending.push(...[...node.children].reverse());
+  }
+
+  return descendants;
+}
+
+function detachFromParentOrPage(document: ProjectDocument, node: SceneNode): void {
+  if (node.parentId !== null) {
+    const parent = nodeOrThrow(document, node.parentId);
+    assertUnlocked(parent);
+    parent.children = parent.children.filter((childId) => childId !== node.id);
+    return;
+  }
+
+  for (const page of Object.values(document.pages)) {
+    page.rootIds = page.rootIds.filter((rootId) => rootId !== node.id);
+  }
+}
+
+function applyDelete(
+  document: ProjectDocument,
+  command: Extract<AtomicDocumentCommand, { type: 'deleteNode' }>,
+  changedNodeIds: Set<string>,
+): void {
+  const node = nodeOrThrow(document, command.nodeId);
+  const deletedNodeIds = descendantsOf(document, node.id);
+
+  for (const nodeId of deletedNodeIds) {
+    assertUnlocked(nodeOrThrow(document, nodeId));
+  }
+
+  detachFromParentOrPage(document, node);
+  for (const nodeId of deletedNodeIds) {
+    delete document.nodes[nodeId];
+    changedNodeIds.add(nodeId);
+  }
+}
+
+function containsNode(document: ProjectDocument, ancestorId: string, targetId: string): boolean {
+  const pending = [ancestorId];
+  const visited = new Set<string>();
+
+  while (pending.length > 0) {
+    const nodeId = pending.pop();
+    if (nodeId === undefined || visited.has(nodeId)) {
+      continue;
+    }
+    if (nodeId === targetId) {
+      return true;
+    }
+    visited.add(nodeId);
+    const node = document.nodes[nodeId];
+    if (node !== undefined) {
+      pending.push(...node.children);
+    }
+  }
+
+  return false;
+}
+
+function applyReorder(
+  document: ProjectDocument,
+  command: Extract<AtomicDocumentCommand, { type: 'reorderNode' }>,
+  changedNodeIds: Set<string>,
+): void {
+  const node = nodeOrThrow(document, command.nodeId);
+  assertUnlocked(node);
+
+  const page = document.pages[command.pageId];
+  if (page === undefined) {
+    throw new CommandError('PAGE_NOT_FOUND', `Page ${command.pageId} is missing`);
+  }
+
+  let nextParent: SceneNode | undefined;
+  if (command.parentId !== null) {
+    nextParent = nodeOrThrow(document, command.parentId);
+    assertUnlocked(nextParent);
+    if (containsNode(document, node.id, nextParent.id)) {
+      throw new CommandError('INVALID_COMMAND', 'A node cannot be moved inside its descendant');
+    }
+    if (findPageIdForNode(document, nextParent.id) !== page.id) {
+      throw new CommandError(
+        'INVALID_COMMAND',
+        `Parent ${nextParent.id} does not belong to page ${page.id}`,
+      );
+    }
+  }
+
+  detachFromParentOrPage(document, node);
+  node.parentId = command.parentId;
+
+  if (nextParent === undefined) {
+    insertAt(page.rootIds, node.id, command.index);
+  } else {
+    insertAt(nextParent.children, node.id, command.index);
+  }
+
+  changedNodeIds.add(node.id);
+}
+
+function applyAtomicCommand(
+  document: ProjectDocument,
+  command: AtomicDocumentCommand,
+  changedNodeIds: Set<string>,
+): void {
+  switch (command.type) {
+    case 'createNode':
+      applyCreate(document, command, changedNodeIds);
+      break;
+    case 'updateNode':
+      applyUpdate(document, command, changedNodeIds);
+      break;
+    case 'deleteNode':
+      applyDelete(document, command, changedNodeIds);
+      break;
+    case 'reorderNode':
+      applyReorder(document, command, changedNodeIds);
+      break;
+  }
+}
+
+export function applyCommand(
+  inputDocument: ProjectDocument,
+  command: DocumentCommand,
+): ApplyCommandResult {
+  const document = structuredClone(inputDocument);
+  const changedNodeIds = new Set<string>();
+  const operations = command.type === 'batch' ? command.operations : [command];
+
+  for (const operation of operations) {
+    applyAtomicCommand(document, operation, changedNodeIds);
+  }
+
+  document.revision = inputDocument.revision + 1;
+
+  const invariantIssues = validateInvariants(document);
+  if (invariantIssues.length > 0) {
+    throw new CommandError(
+      'INVALID_DOCUMENT',
+      `Command produced an invalid document: ${invariantIssues[0]?.message ?? 'unknown error'}`,
+    );
+  }
+
+  return { document, changedNodeIds: [...changedNodeIds] };
+}

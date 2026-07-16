@@ -1,0 +1,148 @@
+import { describe, expect, it } from 'vitest';
+
+import { createDefaultDocument } from '../../src/model/factory.js';
+import { applyCommand } from '../../src/model/reducer.js';
+import type {
+  CreateNodeCommand,
+  FrameNode,
+  ProjectDocument,
+  RectNode,
+  UpdateNodeCommand,
+} from '../../src/model/types.js';
+
+function rect(id: string, parentId: string | null = 'frame-product'): RectNode {
+  return {
+    id,
+    type: 'rect',
+    name: id,
+    parentId,
+    children: [],
+    x: 0,
+    y: 0,
+    width: 100,
+    height: 100,
+    rotation: 0,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    fill: '#ffffff',
+    stroke: '#000000',
+    strokeWidth: 0,
+    cornerRadius: 0,
+    horizontalSizing: 'fixed',
+    verticalSizing: 'fixed',
+  };
+}
+
+function frame(id: string, parentId: string | null = 'frame-product'): FrameNode {
+  return {
+    ...rect(id, parentId),
+    type: 'frame',
+    autoLayout: null,
+  };
+}
+
+function createRect(id: string, parentId: string | null = 'frame-product'): CreateNodeCommand {
+  return { type: 'createNode', pageId: 'page-product', node: rect(id, parentId) };
+}
+
+function updateNode(nodeId: string, patch: UpdateNodeCommand['patch']): UpdateNodeCommand {
+  return { type: 'updateNode', nodeId, patch };
+}
+
+describe('applyCommand', () => {
+  it('applies a batch as one revision and reports changed nodes', () => {
+    const document = createDefaultDocument('Reducer fixture');
+
+    const result = applyCommand(document, {
+      type: 'batch',
+      operations: [createRect('rect-1'), updateNode('rect-1', { x: 48 })],
+    });
+
+    expect(result.document.revision).toBe(document.revision + 1);
+    expect(result.document.nodes['rect-1']?.x).toBe(48);
+    expect(result.changedNodeIds).toEqual(['rect-1']);
+  });
+
+  it('does not mutate the input document', () => {
+    const document = createDefaultDocument('Reducer fixture');
+
+    const result = applyCommand(document, updateNode('frame-product', { x: 24 }));
+
+    expect(result.document).not.toBe(document);
+    expect(result.document.nodes['frame-product']).not.toBe(document.nodes['frame-product']);
+    expect(document.nodes['frame-product']?.x).toBe(0);
+  });
+
+  it('rejects locked-node mutation', () => {
+    const document = createDefaultDocument('Reducer fixture');
+    document.nodes['frame-product']!.locked = true;
+
+    expect(() => applyCommand(document, updateNode('frame-product', { x: 24 }))).toThrow(
+      /locked/i,
+    );
+    expect(document.revision).toBe(0);
+  });
+
+  it('deletes descendants atomically and removes the parent reference', () => {
+    const document = createDefaultDocument('Reducer fixture');
+    const withTree = applyCommand(document, {
+      type: 'batch',
+      operations: [
+        { type: 'createNode', pageId: 'page-product', node: frame('nested-frame') },
+        createRect('nested-child', 'nested-frame'),
+      ],
+    }).document;
+
+    const result = applyCommand(withTree, { type: 'deleteNode', nodeId: 'nested-frame' });
+
+    expect(result.document.nodes['nested-frame']).toBeUndefined();
+    expect(result.document.nodes['nested-child']).toBeUndefined();
+    expect(result.document.nodes['frame-product']?.children).not.toContain('nested-frame');
+    expect(result.changedNodeIds).toEqual(['nested-frame', 'nested-child']);
+  });
+
+  it('keeps page roots and parent children synchronized when moving a node', () => {
+    const document = createDefaultDocument('Reducer fixture');
+    const withRoot = applyCommand(document, createRect('rect-root', null)).document;
+
+    const nested = applyCommand(withRoot, {
+      type: 'reorderNode',
+      nodeId: 'rect-root',
+      pageId: 'page-product',
+      parentId: 'frame-product',
+      index: 0,
+    }).document;
+
+    expect(nested.pages['page-product']?.rootIds).not.toContain('rect-root');
+    expect(nested.nodes['frame-product']?.children[0]).toBe('rect-root');
+    expect(nested.nodes['rect-root']?.parentId).toBe('frame-product');
+
+    const rootedAgain = applyCommand(nested, {
+      type: 'reorderNode',
+      nodeId: 'rect-root',
+      pageId: 'page-product',
+      parentId: null,
+      index: 0,
+    }).document;
+
+    expect(rootedAgain.pages['page-product']?.rootIds[0]).toBe('rect-root');
+    expect(rootedAgain.nodes['frame-product']?.children).not.toContain('rect-root');
+    expect(rootedAgain.nodes['rect-root']?.parentId).toBeNull();
+  });
+
+  it('leaves the original unchanged when a batch operation fails', () => {
+    const document: ProjectDocument = createDefaultDocument('Reducer fixture');
+
+    expect(() =>
+      applyCommand(document, {
+        type: 'batch',
+        operations: [createRect('rect-1'), updateNode('missing', { x: 20 })],
+      }),
+    ).toThrow(/missing/i);
+
+    expect(document.nodes['rect-1']).toBeUndefined();
+    expect(document.nodes['frame-product']?.children).toEqual([]);
+    expect(document.revision).toBe(0);
+  });
+});
