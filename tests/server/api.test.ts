@@ -11,7 +11,11 @@ import { DocumentService } from '../../server/documentService.js';
 import { startLocalFrameServer } from '../../server/main.js';
 import { JsonRepository } from '../../server/repository.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
-import type { RectNode, UpdateNodeCommand } from '../../src/model/types.js';
+import type {
+  ProjectDocument,
+  RectNode,
+  UpdateNodeCommand,
+} from '../../src/model/types.js';
 
 const temporaryDirectories: string[] = [];
 const activeServices: DocumentService[] = [];
@@ -164,6 +168,56 @@ describe('Local Document Service API', () => {
         1,
       ),
     ).rejects.toMatchObject({ code: 'SERVICE_CLOSING' });
+  });
+
+  it('retries a pending failed flush when close starts concurrently', async () => {
+    const directory = await temporaryDirectory();
+    let markFirstSaveStarted!: () => void;
+    let releaseFirstSave!: () => void;
+    const firstSaveStarted = new Promise<void>((resolve) => {
+      markFirstSaveStarted = resolve;
+    });
+    const firstSaveRelease = new Promise<void>((resolve) => {
+      releaseFirstSave = resolve;
+    });
+
+    class FailingOnceRepository extends JsonRepository {
+      saveAttempts = 0;
+
+      override async save(document: ProjectDocument): Promise<void> {
+        this.saveAttempts += 1;
+        if (this.saveAttempts === 1) {
+          markFirstSaveStarted();
+          await firstSaveRelease;
+          throw new Error('controlled first save failure');
+        }
+        await super.save(document);
+      }
+    }
+
+    const repository = new FailingOnceRepository(directory);
+    const service = new DocumentService(repository, createDefaultDocument('Flush race'), {
+      persistenceDelayMs: 60_000,
+    });
+    activeServices.push(service);
+    await service.execute(
+      { type: 'updateNode', nodeId: 'frame-product', patch: { x: 84 } },
+      0,
+    );
+
+    const firstFlush = service.flush();
+    await firstSaveStarted;
+    const closing = service.close();
+    expect(service.close()).toBe(closing);
+    releaseFirstSave();
+
+    await expect(firstFlush).rejects.toThrow('controlled first save failure');
+    await closing;
+    expect(repository.saveAttempts).toBe(2);
+    await expect(repository.load()).resolves.toMatchObject({
+      revision: 1,
+      nodes: { 'frame-product': expect.objectContaining({ x: 84 }) },
+    });
   });
 
   it('uses the same revisioned history for undo and redo', async () => {

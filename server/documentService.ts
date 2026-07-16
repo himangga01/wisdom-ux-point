@@ -96,7 +96,7 @@ export class DocumentService {
   private readonly future: HistoryEntry[] = [];
   private readonly listeners = new Set<(event: RevisionEvent) => void>();
   private mutationQueue: Promise<void> = Promise.resolve();
-  private persistenceQueue: Promise<void> = Promise.resolve();
+  private persistenceTail: Promise<void> = Promise.resolve();
   private persistenceTimer: ReturnType<typeof setTimeout> | undefined;
   private persistenceDirty = false;
   private readonly persistenceDelayMs: number;
@@ -211,25 +211,28 @@ export class DocumentService {
     });
   }
 
-  async flush(): Promise<void> {
+  flush(): Promise<void> {
     if (this.persistenceTimer !== undefined) {
       clearTimeout(this.persistenceTimer);
       this.persistenceTimer = undefined;
     }
 
-    if (this.persistenceDirty) {
+    const attempt = this.persistenceTail.then(async () => {
+      if (!this.persistenceDirty) {
+        return;
+      }
+
       const snapshot = cloneDocument(this.document);
       this.persistenceDirty = false;
-      const save = this.persistenceQueue.then(() => this.repository.save(snapshot));
-      this.persistenceQueue = save.catch(() => undefined);
       try {
-        await save;
+        await this.repository.save(snapshot);
       } catch (error) {
         this.persistenceDirty = true;
         throw error;
       }
-    }
-    await this.persistenceQueue;
+    });
+    this.persistenceTail = attempt.catch(() => undefined);
+    return attempt;
   }
 
   close(): Promise<void> {
