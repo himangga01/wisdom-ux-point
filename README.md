@@ -68,7 +68,7 @@ MCP를 사용하기 전에 Local Document Service가 `http://127.0.0.1:4310`에�
 ```powershell
 npm run dev
 # 별도 MCP client가 다음 명령을 실행
-npm run mcp
+npm.cmd --silent run mcp
 ```
 
 Windows MCP client 설정 예시입니다. `cwd`는 이 로컬 workspace의 절대 경로입니다.
@@ -78,7 +78,7 @@ Windows MCP client 설정 예시입니다. `cwd`는 이 로컬 workspace의 절�
   "mcpServers": {
     "localframe": {
       "command": "npm.cmd",
-      "args": ["run", "mcp"],
+      "args": ["--silent", "run", "mcp"],
       "cwd": "C:\\Users\\루루체\\Documents\\아이디어 1",
       "env": {
         "LOCALFRAME_SERVICE_URL": "http://127.0.0.1:4310"

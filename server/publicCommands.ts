@@ -2,6 +2,9 @@ import { z } from 'zod';
 
 import { sceneNodeSchema } from '../src/model/schema.js';
 
+export const MAX_PUBLIC_COMMAND_REQUEST_BYTES = 1_000_000;
+export const MAX_PUBLIC_TEXT_LENGTH = 100_000;
+
 const identifierSchema = z.string().min(1).max(256);
 const finiteSchema = z.number().finite();
 const nonnegativeSchema = finiteSchema.nonnegative();
@@ -30,7 +33,7 @@ const prototypeInteractionSchema = z.discriminatedUnion('action', [
 const overridesSchema = z.record(
   identifierSchema,
   z.object({
-    text: z.string().max(100_000).optional(),
+    text: z.string().max(MAX_PUBLIC_TEXT_LENGTH).optional(),
     fill: z.string().max(1_024).optional(),
     visible: z.boolean().optional(),
     assetId: identifierSchema.optional(),
@@ -56,7 +59,7 @@ export const publicNodePatchSchema = z.object({
   prototypeInteraction: prototypeInteractionSchema.nullable().optional(),
   autoLayout: autoLayoutSchema.nullable().optional(),
   clipContent: z.boolean().optional(),
-  text: z.string().max(100_000).optional(),
+  text: z.string().max(MAX_PUBLIC_TEXT_LENGTH).optional(),
   fontFamily: z.string().min(1).max(512).optional(),
   fontSize: finiteSchema.positive().optional(),
   fontWeight: finiteSchema.positive().optional(),
@@ -69,10 +72,47 @@ export const publicNodePatchSchema = z.object({
   overrides: overridesSchema.optional(),
 }).strict();
 
-const publicSceneNodeSchema = sceneNodeSchema.refine(
-  (node) => node.provenance === undefined,
-  { message: 'Public commands cannot create provenance records' },
-);
+const publicSceneNodeSchema = sceneNodeSchema.superRefine((node, context) => {
+  const issue = (path: (string | number)[], message: string): void => {
+    context.addIssue({ code: 'custom', path, message });
+  };
+  if (node.provenance !== undefined) issue(['provenance'], 'Public commands cannot create provenance records');
+  if (node.id.length > 256) issue(['id'], 'Node id exceeds 256 characters');
+  if (node.parentId !== null && node.parentId.length > 256) issue(['parentId'], 'Parent id exceeds 256 characters');
+  node.children.forEach((childId, index) => {
+    if (childId.length > 256) issue(['children', index], 'Child id exceeds 256 characters');
+  });
+  if (node.name.length > 1_024) issue(['name'], 'Node name exceeds 1,024 characters');
+  if (node.fill.length > 1_024) issue(['fill'], 'Fill exceeds 1,024 characters');
+  if (node.stroke.length > 1_024) issue(['stroke'], 'Stroke exceeds 1,024 characters');
+  if (node.type === 'text') {
+    if (node.text.length > MAX_PUBLIC_TEXT_LENGTH) {
+      issue(['text'], `Text exceeds ${MAX_PUBLIC_TEXT_LENGTH.toLocaleString()} characters`);
+    }
+    if (node.fontFamily.length > 512) issue(['fontFamily'], 'Font family exceeds 512 characters');
+  }
+  if (node.type === 'image' || node.type === 'svg') {
+    if (node.assetId.length > 256) issue(['assetId'], 'Asset id exceeds 256 characters');
+  }
+  if (node.type === 'component' && node.componentKey.length > 256) {
+    issue(['componentKey'], 'Component key exceeds 256 characters');
+  }
+  if (node.type === 'instance') {
+    if (node.componentId.length > 256) issue(['componentId'], 'Component id exceeds 256 characters');
+    for (const [targetId, override] of Object.entries(node.overrides)) {
+      if (targetId.length > 256) issue(['overrides', targetId], 'Override target id exceeds 256 characters');
+      if (override.text !== undefined && override.text.length > MAX_PUBLIC_TEXT_LENGTH) {
+        issue(['overrides', targetId, 'text'], 'Override text exceeds the public text limit');
+      }
+      if (override.fill !== undefined && override.fill.length > 1_024) {
+        issue(['overrides', targetId, 'fill'], 'Override fill exceeds 1,024 characters');
+      }
+      if (override.assetId !== undefined && override.assetId.length > 256) {
+        issue(['overrides', targetId, 'assetId'], 'Override asset id exceeds 256 characters');
+      }
+    }
+  }
+});
 
 export const publicAtomicCommandSchema = z.discriminatedUnion('type', [
   z.object({
@@ -103,3 +143,7 @@ export const publicDocumentCommandSchema = z.union([
     operations: z.array(publicAtomicCommandSchema).min(1).max(100),
   }).strict(),
 ]);
+
+export function publicCommandRequestBytes(input: unknown): number {
+  return Buffer.byteLength(JSON.stringify(input), 'utf8');
+}

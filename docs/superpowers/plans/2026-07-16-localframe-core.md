@@ -639,7 +639,7 @@ npm run dev
 npm test
 npm run typecheck
 npm run build
-npm run mcp
+npm.cmd --silent run mcp
 ```
 
 Add a JSON MCP client example that runs `npm.cmd run mcp` in this absolute workspace and state the service prerequisite, local data paths, Figma PAT non-persistence, supported formats, and `.fig/.jam/.deck` limitation.
@@ -650,7 +650,7 @@ Run: `npm test && npm run typecheck && npm run build`
 
 Expected: all tests PASS, typecheck has zero errors, Vite and server builds exit 0.
 
-Run an MCP smoke request against `npm run mcp` and confirm stdout contains JSON-RPC only.
+Run an MCP smoke request against `npm.cmd --silent run mcp` and confirm stdout contains JSON-RPC only.
 
 Commit: `git commit -am "feat: add LocalFrame MCP integration"` after adding new files.
 

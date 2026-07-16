@@ -13,6 +13,8 @@ import { AssetError, MAX_ASSET_BYTES, sanitizeSvgDetailed, type AssetStore } fro
 import {
   DocumentService,
   HistoryUnavailableError,
+  IdempotencyConflictError,
+  McpProjectionError,
   RequestAbortedError,
   RevisionConflictError,
   ServiceClosingError,
@@ -24,7 +26,10 @@ import {
   ProprietaryFigmaFileError,
 } from './figma.js';
 import { ExportError, type Exporter } from './exporter.js';
-import { publicDocumentCommandSchema } from './publicCommands.js';
+import {
+  MAX_PUBLIC_COMMAND_REQUEST_BYTES,
+  publicDocumentCommandSchema,
+} from './publicCommands.js';
 
 const commandRequestSchema = z
   .object({
@@ -32,6 +37,27 @@ const commandRequestSchema = z
     command: publicDocumentCommandSchema,
   })
   .strict();
+
+const mcpCommandRequestSchema = commandRequestSchema.extend({
+  idempotencyKey: z.string().min(1).max(200).regex(/^[A-Za-z0-9._:-]+$/).optional(),
+}).strict();
+
+const mcpIdentifierSchema = z.string().min(1).max(256);
+const mcpNodeTypes = z.enum([
+  'frame', 'rect', 'ellipse', 'text', 'image', 'svg', 'component', 'instance',
+]);
+const mcpNodeListRequestSchema = z.object({
+  pageId: mcpIdentifierSchema.optional(),
+  parentId: mcpIdentifierSchema.nullable().optional(),
+  types: z.array(mcpNodeTypes).min(1).max(8).optional(),
+}).strict();
+const mcpNodeRequestSchema = z.object({ nodeId: mcpIdentifierSchema }).strict();
+const mcpPageRequestSchema = z.object({ pageId: mcpIdentifierSchema }).strict();
+const mcpExportRequestSchema = z.object({
+  pageId: mcpIdentifierSchema.optional(),
+  nodeIds: z.array(mcpIdentifierSchema).min(1).max(500).optional(),
+  format: z.enum(['svg', 'png', 'jpg']),
+}).strict();
 
 const historyRequestSchema = z
   .object({ expectedRevision: z.number().int().nonnegative() })
@@ -180,10 +206,44 @@ export function createApp(options: CreateAppOptions): express.Express {
     );
   }
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: MAX_PUBLIC_COMMAND_REQUEST_BYTES }));
 
   app.get('/api/document', (_request, response) => {
     response.json(options.service.getDocument());
+  });
+
+  app.get('/api/mcp/summary', (request, response) => {
+    if (!isLoopbackRequest(request)) {
+      response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
+      return;
+    }
+    response.json(options.service.getMcpSummary());
+  });
+
+  app.post('/api/mcp/nodes/list', (request, response) => {
+    if (!isLoopbackRequest(request)) {
+      response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
+      return;
+    }
+    response.json(options.service.listMcpNodes(mcpNodeListRequestSchema.parse(request.body)));
+  });
+
+  app.post('/api/mcp/nodes/get', (request, response) => {
+    if (!isLoopbackRequest(request)) {
+      response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
+      return;
+    }
+    const input = mcpNodeRequestSchema.parse(request.body);
+    response.json(options.service.getMcpNode(input.nodeId));
+  });
+
+  app.post('/api/mcp/pages/get', (request, response) => {
+    if (!isLoopbackRequest(request)) {
+      response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
+      return;
+    }
+    const input = mcpPageRequestSchema.parse(request.body);
+    response.json(options.service.getMcpPage(input.pageId));
   });
 
   app.post(
@@ -195,6 +255,22 @@ export function createApp(options: CreateAppOptions): express.Express {
         input.expectedRevision,
       );
       response.json(result);
+    }),
+  );
+
+  app.post(
+    '/api/mcp/commands',
+    asyncRoute(async (request, response) => {
+      if (!isLoopbackRequest(request)) {
+        response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
+        return;
+      }
+      const input = mcpCommandRequestSchema.parse(request.body);
+      response.json(await options.service.executeMcp(
+        input.command as DocumentCommand,
+        input.expectedRevision,
+        input.idempotencyKey,
+      ));
     }),
   );
 
@@ -418,6 +494,28 @@ export function createApp(options: CreateAppOptions): express.Express {
 
   if (options.exporter !== undefined) {
     app.post(
+      '/api/mcp/export',
+      asyncRoute(async (request, response) => {
+        if (!isLoopbackRequest(request)) {
+          response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
+          return;
+        }
+        const input = mcpExportRequestSchema.parse(request.body);
+        const document = options.service.getDocument();
+        const pageId = input.pageId ?? document.pageOrder[0];
+        if (pageId === undefined) {
+          throw new CommandError('PAGE_NOT_FOUND', 'No page is available for export');
+        }
+        const result = await options.exporter!.export(document, {
+          pageId,
+          ...(input.nodeIds === undefined ? {} : { nodeIds: input.nodeIds }),
+          format: input.format,
+        });
+        response.status(201).json(result);
+      }),
+    );
+
+    app.post(
       '/api/export',
       asyncRoute(async (request, response) => {
         const input = exportRequestSchema.parse(request.body);
@@ -475,6 +573,18 @@ export function createApp(options: CreateAppOptions): express.Express {
       response.status(499).json({ error: error.code, message: error.message });
       return;
     }
+    if (error instanceof IdempotencyConflictError) {
+      response.status(409).json({
+        error: error.code,
+        message: error.message,
+        idempotencyKey: error.idempotencyKey,
+      });
+      return;
+    }
+    if (error instanceof McpProjectionError) {
+      response.status(error.status).json({ error: error.code, message: error.message });
+      return;
+    }
     if (
       error instanceof z.ZodError ||
       error instanceof CommandError ||
@@ -521,6 +631,19 @@ export function createApp(options: CreateAppOptions): express.Express {
       } else {
         response.status(400).json({ error: 'INVALID_MULTIPART' });
       }
+      return;
+    }
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'type' in error &&
+      error.type === 'entity.too.large'
+    ) {
+      response.status(413).json({
+        error: 'PAYLOAD_TOO_LARGE',
+        message: `Request body exceeds the ${MAX_PUBLIC_COMMAND_REQUEST_BYTES} byte limit`,
+        maxBytes: MAX_PUBLIC_COMMAND_REQUEST_BYTES,
+      });
       return;
     }
     response.status(500).json({ error: 'INTERNAL_ERROR' });

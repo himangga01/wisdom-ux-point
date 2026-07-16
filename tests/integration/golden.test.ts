@@ -5,11 +5,14 @@ import { join } from 'node:path';
 
 import request from 'supertest';
 import { afterEach, describe, expect, it } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
 import { createApp } from '../../server/app.js';
 import { AssetStore } from '../../server/assets.js';
 import { DocumentService } from '../../server/documentService.js';
 import { Exporter } from '../../server/exporter.js';
+import { createLocalFrameMcpServer } from '../../server/mcp.js';
 import { HttpLocalServiceClient, createMcpTools } from '../../server/mcpTools.js';
 import { JsonRepository } from '../../server/repository.js';
 import { detachInstance, resolveNode } from '../../src/model/components.js';
@@ -308,5 +311,56 @@ describe('LocalFrame golden integration flow', () => {
         [imported.body.nodeId]: expect.objectContaining({ type: 'svg' }),
       },
     });
+  });
+
+  it('downloads an export resource created through MCP over the loopback service', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(workspace),
+      createDefaultDocument('MCP export resource'),
+    );
+    services.push(service);
+    const assetStore = new AssetStore(workspace);
+    const exporter = new Exporter(workspace, assetStore);
+    const appServer = createApp({ service, assetStore, exporter }).listen(0, '127.0.0.1');
+    servers.push(appServer);
+    await new Promise<void>((resolve, reject) => {
+      appServer.once('listening', resolve);
+      appServer.once('error', reject);
+    });
+    const address = appServer.address();
+    if (address === null || typeof address === 'string') throw new Error('Expected TCP address');
+
+    const mcpServer = createLocalFrameMcpServer(
+      new HttpLocalServiceClient(`http://127.0.0.1:${address.port}`),
+    );
+    const mcpClient = new Client({ name: 'localframe-loopback-e2e', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      mcpServer.connect(serverTransport),
+      mcpClient.connect(clientTransport),
+    ]);
+
+    try {
+      const exported = await mcpClient.callTool({
+        name: 'export_document',
+        arguments: { pageId: 'page-product', format: 'svg' },
+      });
+      expect(exported.isError).not.toBe(true);
+      const structured = exported.structuredContent as Record<string, unknown> | undefined;
+      const resourceUri = String(structured?.resourceUri);
+      expect(resourceUri).toMatch(/^localframe:\/\/exports\/[a-f0-9]{32}$/);
+
+      const downloaded = await mcpClient.readResource({ uri: resourceUri });
+      const content = downloaded.contents[0];
+      if (content === undefined || !('blob' in content)) throw new Error('Expected binary resource');
+      const svg = Buffer.from(content.blob, 'base64').toString('utf8');
+      expect(content.mimeType).toBe('image/svg+xml');
+      expect(svg).toContain('<svg');
+      expect(svg).toContain('frame-product');
+    } finally {
+      await mcpClient.close();
+      await mcpServer.close();
+    }
   });
 });

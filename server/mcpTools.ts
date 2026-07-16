@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 
 import { z } from 'zod';
 
-import { projectDocumentSchema } from '../src/model/schema.js';
+import { projectDocumentSchema, sceneNodeSchema } from '../src/model/schema.js';
 import type {
   AtomicDocumentCommand,
   DocumentCommand,
@@ -10,7 +10,11 @@ import type {
   SceneNode,
 } from '../src/model/types.js';
 import type { ExportResult } from './exporter.js';
-import { publicAtomicCommandSchema } from './publicCommands.js';
+import {
+  MAX_PUBLIC_COMMAND_REQUEST_BYTES,
+  publicAtomicCommandSchema,
+  publicCommandRequestBytes,
+} from './publicCommands.js';
 
 const DEFAULT_SERVICE_URL = 'http://127.0.0.1:4310';
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -40,10 +44,11 @@ export const exportDocumentInputSchema = z.object({
   format: z.enum(['svg', 'png', 'jpg']),
 }).strict();
 
-const commandResponseSchema = z.object({
+const compactCommandResponseSchema = z.object({
   revision: z.number().int().nonnegative(),
-  changedNodeIds: z.array(identifierSchema),
-  document: projectDocumentSchema,
+  changedNodeIds: z.array(identifierSchema).max(500),
+  changedNodeCount: z.number().int().nonnegative().optional(),
+  changedNodeIdsTruncated: z.literal(true).optional(),
 }).strict();
 
 const validationResponseSchema = z.object({
@@ -61,6 +66,57 @@ const exportResultSchema = z.object({
   lossWarnings: z.array(z.string()),
 }).strict();
 
+const documentSummarySchema = z.object({
+  id: identifierSchema,
+  name: z.string(),
+  revision: z.number().int().nonnegative(),
+  schemaVersion: z.literal(1),
+  pageCount: z.number().int().nonnegative(),
+  nodeCount: z.number().int().nonnegative(),
+  assetCount: z.number().int().nonnegative(),
+  pages: z.array(z.object({
+    id: identifierSchema,
+    name: z.string(),
+    rootIds: z.array(identifierSchema),
+    flowStart: z.boolean(),
+  }).strict()),
+}).strict();
+
+const publicNodeSchema = z.object({
+  id: identifierSchema,
+  type: z.enum(['frame', 'rect', 'ellipse', 'text', 'image', 'svg', 'component', 'instance']),
+  name: z.string().max(1_024),
+  parentId: identifierSchema.nullable(),
+  children: z.array(identifierSchema).max(500),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  width: z.number().finite().nonnegative(),
+  height: z.number().finite().nonnegative(),
+  visible: z.boolean(),
+  locked: z.boolean(),
+}).strict();
+
+const listNodesResponseSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  nodes: z.array(publicNodeSchema).max(500),
+}).strict();
+
+const getNodeResponseSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  node: sceneNodeSchema,
+}).strict();
+
+const pageResourceResponseSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  page: z.object({
+    id: identifierSchema,
+    name: z.string(),
+    rootIds: z.array(identifierSchema).max(500),
+    flowStart: z.boolean().optional(),
+  }).strict(),
+  nodes: z.array(sceneNodeSchema).max(500),
+}).strict();
+
 export type McpToolErrorCode =
   | 'INVALID_TOOL_INPUT'
   | 'INVALID_SERVICE_URL'
@@ -70,7 +126,8 @@ export type McpToolErrorCode =
   | 'NODE_NOT_FOUND'
   | 'PAGE_NOT_FOUND'
   | 'IDEMPOTENCY_CONFLICT'
-  | 'IDEMPOTENCY_CAPACITY';
+  | 'MCP_RESOURCE_NOT_FOUND'
+  | 'MCP_RESPONSE_TOO_LARGE';
 
 export class McpToolError extends Error {
   constructor(
@@ -129,9 +186,17 @@ function serviceUrl(input: string): URL {
 
 function allowedRequestPath(method: 'GET' | 'POST', path: string): boolean {
   if (method === 'GET') {
-    return path === '/api/document' || /^\/api\/exports\/[a-f0-9]{32}$/.test(path);
+    return path === '/api/document' || path === '/api/mcp/summary' ||
+      /^\/api\/exports\/[a-f0-9]{32}$/.test(path);
   }
-  return ['/api/commands', '/api/commands/validate', '/api/export'].includes(path);
+  return [
+    '/api/commands/validate',
+    '/api/mcp/commands',
+    '/api/mcp/nodes/list',
+    '/api/mcp/nodes/get',
+    '/api/mcp/pages/get',
+    '/api/mcp/export',
+  ].includes(path);
 }
 
 function safeServiceDetails(status: number, body: unknown): Record<string, unknown> {
@@ -231,10 +296,17 @@ export class HttpLocalServiceClient implements LocalServiceClient {
           if (error instanceof McpToolError && error.code === 'SERVICE_UNAVAILABLE') throw error;
           errorBody = undefined;
         }
+        const details = safeServiceDetails(response.status, errorBody);
+        const serviceCode = details.serviceCode;
+        const code = serviceCode === 'IDEMPOTENCY_CONFLICT' ||
+          serviceCode === 'MCP_RESOURCE_NOT_FOUND' ||
+          serviceCode === 'MCP_RESPONSE_TOO_LARGE'
+          ? serviceCode
+          : 'SERVICE_ERROR';
         throw new McpToolError(
-          'SERVICE_ERROR',
+          code,
           `LocalFrame 서비스 요청이 실패했습니다 (${response.status}).`,
-          safeServiceDetails(response.status, errorBody),
+          details,
         );
       }
       return await Promise.race([consume(response, controller.signal), timeout]);
@@ -339,40 +411,6 @@ function parseServiceResponse<T>(schema: z.ZodType<T>, input: unknown, label: st
   return result.data;
 }
 
-function reachableIds(document: ProjectDocument, pageId: string): Set<string> {
-  const page = document.pages[pageId];
-  if (page === undefined) {
-    throw new McpToolError('PAGE_NOT_FOUND', `페이지 ${pageId}를 찾을 수 없습니다.`, { pageId });
-  }
-  const ids = new Set<string>();
-  const pending = [...page.rootIds];
-  while (pending.length > 0) {
-    const nodeId = pending.pop();
-    if (nodeId === undefined || ids.has(nodeId)) continue;
-    const node = document.nodes[nodeId];
-    if (node === undefined) continue;
-    ids.add(nodeId);
-    pending.push(...node.children);
-  }
-  return ids;
-}
-
-function publicNode(node: SceneNode): Record<string, unknown> {
-  return {
-    id: node.id,
-    type: node.type,
-    name: node.name,
-    parentId: node.parentId,
-    children: [...node.children],
-    x: node.x,
-    y: node.y,
-    width: node.width,
-    height: node.height,
-    visible: node.visible,
-    locked: node.locked,
-  };
-}
-
 function commandFromOperations(operations: AtomicDocumentCommand[]): DocumentCommand {
   return operations.length === 1
     ? operations[0]!
@@ -394,6 +432,8 @@ export interface ApplyCommandsResult {
   dryRun: boolean;
   revision: number;
   changedNodeIds: string[];
+  changedNodeCount?: number;
+  changedNodeIdsTruncated?: true;
 }
 
 export type McpExportResult = ExportResult & { resourceUri: string };
@@ -410,6 +450,11 @@ export interface McpTools {
   applyCommands(input: unknown): Promise<ApplyCommandsResult>;
   exportDocument(input: unknown): Promise<McpExportResult>;
   getDocument(): Promise<ProjectDocument>;
+  getPage(pageId: string): Promise<{
+    revision: number;
+    page: ProjectDocument['pages'][string];
+    nodes: SceneNode[];
+  }>;
   readExport(exportId: string): Promise<ServiceBinary>;
 }
 
@@ -425,80 +470,56 @@ export function createMcpTools(client: LocalServiceClient): McpTools {
 
     async getDocumentSummary(input) {
       parseInput(getDocumentSummaryInputSchema, input);
-      const document = await getDocument();
-      return {
-        id: document.id,
-        name: document.name,
-        revision: document.revision,
-        schemaVersion: document.schemaVersion,
-        pageCount: document.pageOrder.length,
-        nodeCount: Object.keys(document.nodes).length,
-        assetCount: Object.keys(document.assets).length,
-        pages: document.pageOrder.map((pageId) => {
-          const page = document.pages[pageId]!;
-          return {
-            id: page.id,
-            name: page.name,
-            rootIds: [...page.rootIds],
-            flowStart: page.flowStart === true,
-          };
-        }),
-      };
+      return parseServiceResponse(
+        documentSummarySchema,
+        await client.get('/api/mcp/summary'),
+        'document summary',
+      );
     },
 
     async listNodes(input) {
       const parsed = parseInput(listNodesInputSchema, input);
-      const document = await getDocument();
-      let candidateIds: string[];
-      if (parsed.parentId !== undefined && parsed.parentId !== null) {
-        const parent = document.nodes[parsed.parentId];
-        if (parent === undefined) {
-          throw new McpToolError('NODE_NOT_FOUND', `노드 ${parsed.parentId}를 찾을 수 없습니다.`, {
-            nodeId: parsed.parentId,
-          });
-        }
-        candidateIds = [...parent.children];
-      } else if (parsed.pageId !== undefined) {
-        candidateIds = [...reachableIds(document, parsed.pageId)];
-      } else if (parsed.parentId === null) {
-        candidateIds = document.pageOrder.flatMap((pageId) => document.pages[pageId]?.rootIds ?? []);
-      } else {
-        candidateIds = Object.keys(document.nodes);
-      }
-      if (parsed.pageId !== undefined) {
-        const inPage = reachableIds(document, parsed.pageId);
-        candidateIds = candidateIds.filter((id) => inPage.has(id));
-      }
-      const typeSet = parsed.types === undefined ? undefined : new Set(parsed.types);
-      const nodes = candidateIds
-        .map((id) => document.nodes[id])
-        .filter((node): node is SceneNode => node !== undefined)
-        .filter((node) => typeSet === undefined || typeSet.has(node.type))
-        .map(publicNode);
-      return { revision: document.revision, nodes };
+      return parseServiceResponse(
+        listNodesResponseSchema,
+        await client.post('/api/mcp/nodes/list', parsed),
+        'node list',
+      );
     },
 
     async getNode(input) {
       const parsed = parseInput(getNodeInputSchema, input);
-      const document = await getDocument();
-      const node = document.nodes[parsed.nodeId];
-      if (node === undefined) {
-        throw new McpToolError('NODE_NOT_FOUND', `노드 ${parsed.nodeId}를 찾을 수 없습니다.`, {
-          nodeId: parsed.nodeId,
-        });
-      }
-      return { revision: document.revision, node: structuredClone(node) };
+      return parseServiceResponse(
+        getNodeResponseSchema,
+        await client.post('/api/mcp/nodes/get', parsed),
+        'node',
+      ) as { revision: number; node: SceneNode };
     },
 
     async applyCommands(input) {
       const parsed = parseInput(applyCommandsInputSchema, input);
       const operations = parsed.operations as AtomicDocumentCommand[];
       const command = commandFromOperations(operations);
-      const payload = { expectedRevision: parsed.expectedRevision, command };
+      const basePayload = {
+        expectedRevision: parsed.expectedRevision,
+        command,
+      };
+      const payload = {
+        ...basePayload,
+        ...(parsed.idempotencyKey === undefined ? {} : { idempotencyKey: parsed.idempotencyKey }),
+      };
+      const outgoingPayload = parsed.dryRun === true ? basePayload : payload;
+      const payloadBytes = publicCommandRequestBytes(outgoingPayload);
+      if (payloadBytes > MAX_PUBLIC_COMMAND_REQUEST_BYTES) {
+        throw new McpToolError(
+          'INVALID_TOOL_INPUT',
+          'MCP 명령 요청이 Local Document Service의 안전 크기 제한을 초과했습니다.',
+          { actualBytes: payloadBytes, maxBytes: MAX_PUBLIC_COMMAND_REQUEST_BYTES },
+        );
+      }
       if (parsed.dryRun === true) {
         const result = parseServiceResponse(
           validationResponseSchema,
-          await client.post('/api/commands/validate', payload),
+          await client.post('/api/commands/validate', basePayload),
           'dry-run',
         );
         return { dryRun: true, revision: result.revision, changedNodeIds: result.changedNodeIds };
@@ -506,15 +527,25 @@ export function createMcpTools(client: LocalServiceClient): McpTools {
 
       const execute = async (): Promise<ApplyCommandsResult> => {
         const result = parseServiceResponse(
-          commandResponseSchema,
-          await client.post('/api/commands', payload),
+          compactCommandResponseSchema,
+          await client.post('/api/mcp/commands', payload),
           'command',
         );
-        return { dryRun: false, revision: result.revision, changedNodeIds: result.changedNodeIds };
+        return {
+          dryRun: false,
+          revision: result.revision,
+          changedNodeIds: result.changedNodeIds,
+          ...(result.changedNodeIdsTruncated === true
+            ? {
+                changedNodeCount: result.changedNodeCount,
+                changedNodeIdsTruncated: true as const,
+              }
+            : {}),
+        };
       };
       if (parsed.idempotencyKey === undefined) return execute();
 
-      const fingerprint = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+      const fingerprint = createHash('sha256').update(JSON.stringify(basePayload)).digest('hex');
       const cached = idempotency.get(parsed.idempotencyKey);
       if (cached !== undefined) {
         if (cached.fingerprint !== fingerprint) {
@@ -524,14 +555,13 @@ export function createMcpTools(client: LocalServiceClient): McpTools {
             { idempotencyKey: parsed.idempotencyKey },
           );
         }
+        idempotency.delete(parsed.idempotencyKey);
+        idempotency.set(parsed.idempotencyKey, cached);
         return cached.result;
       }
       if (idempotency.size >= MAX_IDEMPOTENCY_ENTRIES) {
-        throw new McpToolError(
-          'IDEMPOTENCY_CAPACITY',
-          'MCP 프로세스의 idempotency 캐시 한도에 도달했습니다. MCP를 다시 시작하세요.',
-          { limit: MAX_IDEMPOTENCY_ENTRIES },
-        );
+        const oldestKey = idempotency.keys().next().value as string | undefined;
+        if (oldestKey !== undefined) idempotency.delete(oldestKey);
       }
       const result = execute();
       idempotency.set(parsed.idempotencyKey, { fingerprint, result });
@@ -545,23 +575,24 @@ export function createMcpTools(client: LocalServiceClient): McpTools {
 
     async exportDocument(input) {
       const parsed = parseInput(exportDocumentInputSchema, input);
-      const document = await getDocument();
-      const pageId = parsed.pageId ?? document.pageOrder[0];
-      if (pageId === undefined || document.pages[pageId] === undefined) {
-        throw new McpToolError('PAGE_NOT_FOUND', '내보낼 페이지를 찾을 수 없습니다.', {
-          ...(pageId === undefined ? {} : { pageId }),
-        });
-      }
-      const result = await client.post('/api/export', {
-        expectedRevision: document.revision,
-        pageId,
-        ...(parsed.nodeIds === undefined ? {} : { nodeIds: parsed.nodeIds }),
-        format: parsed.format,
-      });
+      const result = await client.post('/api/mcp/export', parsed);
       const parsedResult = parseServiceResponse(exportResultSchema, result, 'export') as ExportResult;
       return {
         ...parsedResult,
         resourceUri: `localframe://exports/${parsedResult.id}`,
+      };
+    },
+
+    async getPage(pageId) {
+      const parsed = parseInput(identifierSchema, pageId);
+      return parseServiceResponse(
+        pageResourceResponseSchema,
+        await client.post('/api/mcp/pages/get', { pageId: parsed }),
+        'page resource',
+      ) as {
+        revision: number;
+        page: ProjectDocument['pages'][string];
+        nodes: SceneNode[];
       };
     },
 

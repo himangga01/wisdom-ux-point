@@ -1,4 +1,5 @@
 import { mkdtemp, rm } from 'node:fs/promises';
+import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -10,7 +11,9 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import request from 'supertest';
 
 import { createApp } from '../../server/app.js';
+import { AssetStore } from '../../server/assets.js';
 import { DocumentService } from '../../server/documentService.js';
+import { Exporter } from '../../server/exporter.js';
 import { createLocalFrameMcpServer } from '../../server/mcp.js';
 import {
   HttpLocalServiceClient,
@@ -18,14 +21,27 @@ import {
   createMcpTools,
   type LocalServiceClient,
 } from '../../server/mcpTools.js';
+import {
+  MAX_PUBLIC_COMMAND_REQUEST_BYTES,
+  publicAtomicCommandSchema,
+} from '../../server/publicCommands.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
-import type { ProjectDocument, RectNode } from '../../src/model/types.js';
+import type { ProjectDocument, RectNode, TextNode } from '../../src/model/types.js';
 import { JsonRepository } from '../../server/repository.js';
 
 const temporaryDirectories: string[] = [];
 const activeServices: DocumentService[] = [];
+const activeServers: Server[] = [];
+
+async function closeServer(server: Server): Promise<void> {
+  if (!server.listening) return;
+  await new Promise<void>((resolve, reject) => {
+    server.close((error) => (error === undefined ? resolve() : reject(error)));
+  });
+}
 
 afterEach(async () => {
+  await Promise.all(activeServers.splice(0).map(closeServer));
   await Promise.all(activeServices.splice(0).map((service) => service.close()));
   await Promise.all(temporaryDirectories.splice(0).map((directory) =>
     rm(directory, { recursive: true, force: true }),
@@ -36,6 +52,18 @@ async function temporaryDirectory(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'localframe-mcp-'));
   temporaryDirectories.push(directory);
   return directory;
+}
+
+async function listen(app: ReturnType<typeof createApp>): Promise<string> {
+  const server = app.listen(0, '127.0.0.1');
+  activeServers.push(server);
+  await new Promise<void>((resolve, reject) => {
+    server.once('listening', resolve);
+    server.once('error', reject);
+  });
+  const address = server.address();
+  if (address === null || typeof address === 'string') throw new Error('Expected TCP address');
+  return `http://127.0.0.1:${address.port}`;
 }
 
 function rect(id: string): RectNode {
@@ -62,8 +90,64 @@ function rect(id: string): RectNode {
   };
 }
 
-function response(document: ProjectDocument, changedNodeIds: string[]) {
-  return { revision: document.revision, changedNodeIds, document };
+function textNode(id: string, text: string): TextNode {
+  return {
+    ...rect(id),
+    type: 'text',
+    text,
+    fontFamily: 'Inter',
+    fontSize: 16,
+    fontWeight: 400,
+    lineHeight: 24,
+    textAlign: 'left',
+  };
+}
+
+function summary(document: ProjectDocument) {
+  return {
+    id: document.id,
+    name: document.name,
+    revision: document.revision,
+    schemaVersion: document.schemaVersion,
+    pageCount: document.pageOrder.length,
+    nodeCount: Object.keys(document.nodes).length,
+    assetCount: Object.keys(document.assets).length,
+    pages: document.pageOrder.map((pageId) => {
+      const page = document.pages[pageId]!;
+      return { ...page, rootIds: [...page.rootIds], flowStart: page.flowStart === true };
+    }),
+  };
+}
+
+function nodeSummary(document: ProjectDocument, nodeId: string) {
+  const node = document.nodes[nodeId]!;
+  return {
+    id: node.id,
+    type: node.type,
+    name: node.name,
+    parentId: node.parentId,
+    children: [...node.children],
+    x: node.x,
+    y: node.y,
+    width: node.width,
+    height: node.height,
+    visible: node.visible,
+    locked: node.locked,
+  };
+}
+
+function reachable(document: ProjectDocument, pageId: string): Set<string> {
+  const ids = new Set<string>();
+  const pending = [...(document.pages[pageId]?.rootIds ?? [])];
+  while (pending.length > 0) {
+    const id = pending.pop();
+    if (id === undefined || ids.has(id)) continue;
+    const node = document.nodes[id];
+    if (node === undefined) continue;
+    ids.add(id);
+    pending.push(...node.children);
+  }
+  return ids;
 }
 
 function textResource(
@@ -78,18 +162,50 @@ function clientFor(document = createDefaultDocument('MCP 테스트')): LocalServ
   post: ReturnType<typeof vi.fn>;
 } {
   return {
-    get: vi.fn(async () => structuredClone(document)),
+    get: vi.fn(async (path: string) => {
+      if (path === '/api/mcp/summary') return summary(document);
+      if (path === '/api/document') return structuredClone(document);
+      throw new Error(`Unexpected GET ${path}`);
+    }),
     post: vi.fn(async (path: string, body: unknown) => {
+      const input = body as Record<string, unknown>;
       if (path === '/api/commands/validate') {
         return { revision: document.revision, changedNodeIds: ['mcp-rect'] };
       }
-      if (path === '/api/commands') {
-        const next = structuredClone(document);
-        next.revision += 1;
-        next.nodes['mcp-rect'] = rect('mcp-rect');
-        return response(next, ['mcp-rect']);
+      if (path === '/api/mcp/commands') {
+        return { revision: document.revision + 1, changedNodeIds: ['mcp-rect'] };
       }
-      if (path === '/api/export') {
+      if (path === '/api/mcp/nodes/list') {
+        const pageId = typeof input.pageId === 'string' ? input.pageId : undefined;
+        const parentId = typeof input.parentId === 'string' ? input.parentId : undefined;
+        const types = Array.isArray(input.types) ? new Set(input.types) : undefined;
+        let ids = parentId === undefined
+          ? Object.keys(document.nodes)
+          : [...(document.nodes[parentId]?.children ?? [])];
+        if (pageId !== undefined) {
+          const inPage = reachable(document, pageId);
+          ids = ids.filter((id) => inPage.has(id));
+        }
+        return {
+          revision: document.revision,
+          nodes: ids.filter((id) => types === undefined || types.has(document.nodes[id]?.type))
+            .map((id) => nodeSummary(document, id)),
+        };
+      }
+      if (path === '/api/mcp/nodes/get') {
+        const nodeId = String(input.nodeId);
+        return { revision: document.revision, node: structuredClone(document.nodes[nodeId]) };
+      }
+      if (path === '/api/mcp/pages/get') {
+        const pageId = String(input.pageId);
+        const page = document.pages[pageId]!;
+        return {
+          revision: document.revision,
+          page: structuredClone(page),
+          nodes: [...reachable(document, pageId)].map((id) => structuredClone(document.nodes[id]!)),
+        };
+      }
+      if (path === '/api/mcp/export') {
         return {
           id: 'a'.repeat(32),
           format: 'svg',
@@ -106,6 +222,33 @@ function clientFor(document = createDefaultDocument('MCP 테스트')): LocalServ
 }
 
 describe('LocalFrame MCP tools', () => {
+  it('aligns single-node and serialized command payload limits before HTTP', async () => {
+    expect(publicAtomicCommandSchema.safeParse({
+      type: 'createNode',
+      pageId: 'page-product',
+      node: textNode('too-long', 'x'.repeat(100_001)),
+    }).success).toBe(false);
+
+    const client = clientFor();
+    const operations = Array.from({ length: 11 }, (_value, index) => ({
+      type: 'createNode' as const,
+      pageId: 'page-product',
+      node: textNode(`payload-${index}`, 'x'.repeat(100_000)),
+    }));
+    expect(Buffer.byteLength(JSON.stringify({ expectedRevision: 0, command: {
+      type: 'batch', operations,
+    } }))).toBeGreaterThan(MAX_PUBLIC_COMMAND_REQUEST_BYTES);
+
+    await expect(createMcpTools(client).applyCommands({
+      expectedRevision: 0,
+      operations,
+    })).rejects.toMatchObject({
+      code: 'INVALID_TOOL_INPUT',
+      details: expect.objectContaining({ maxBytes: MAX_PUBLIC_COMMAND_REQUEST_BYTES }),
+    });
+    expect(client.post).not.toHaveBeenCalled();
+  });
+
   it('summarizes the current document and filters nodes without exposing a file path', async () => {
     const document = createDefaultDocument('MCP 문서');
     document.nodes['rect-a'] = { ...rect('rect-a'), parentId: 'frame-product' };
@@ -126,6 +269,12 @@ describe('LocalFrame MCP tools', () => {
       expect.objectContaining({ id: 'rect-a', type: 'rect', parentId: 'frame-product' }),
     ]);
     expect(JSON.stringify(listed)).not.toMatch(/[A-Z]:\\|workspace-data/i);
+    expect(client.get).toHaveBeenCalledWith('/api/mcp/summary');
+    expect(client.post).toHaveBeenCalledWith('/api/mcp/nodes/list', {
+      pageId: 'page-product',
+      types: ['rect'],
+    });
+    expect(client.get).not.toHaveBeenCalledWith('/api/document');
   });
 
   it('applies commands through the same revisioned HTTP endpoint', async () => {
@@ -139,9 +288,10 @@ describe('LocalFrame MCP tools', () => {
     });
 
     expect(result).toMatchObject({ revision: 1, changedNodeIds: ['mcp-rect'] });
-    expect(client.post).toHaveBeenCalledWith('/api/commands', {
+    expect(client.post).toHaveBeenCalledWith('/api/mcp/commands', {
       expectedRevision: 0,
       command: expect.objectContaining({ type: 'createNode' }),
+      idempotencyKey: 'test-create-1',
     });
   });
 
@@ -200,8 +350,7 @@ describe('LocalFrame MCP tools', () => {
       format: 'svg',
       resourceUri: `localframe://exports/${'a'.repeat(32)}`,
     });
-    expect(client.post).toHaveBeenCalledWith('/api/export', {
-      expectedRevision: 0,
+    expect(client.post).toHaveBeenCalledWith('/api/mcp/export', {
       pageId: 'page-product',
       format: 'svg',
     });
@@ -326,6 +475,217 @@ describe('MCP dry-run service boundary', () => {
   });
 });
 
+describe('MCP compact service boundary', () => {
+  it('normalizes compact summaries and types unsupported legacy identifiers', async () => {
+    const directory = await temporaryDirectory();
+    const initial = createDefaultDocument('Legacy compact projection');
+    initial.nodes['frame-complete']!.name = 'n'.repeat(1_025);
+    const service = new DocumentService(new JsonRepository(directory), initial);
+    activeServices.push(service);
+    const baseUrl = await listen(createApp({ service }));
+    const tools = createMcpTools(new HttpLocalServiceClient(baseUrl));
+
+    const listed = await tools.listNodes({ pageId: 'page-complete' });
+    expect(listed.nodes[0]?.name).toBe('n'.repeat(1_024));
+
+    const legacyId = 'legacy-'.repeat(50);
+    const legacy = service.getDocument();
+    legacy.nodes[legacyId] = { ...rect(legacyId), parentId: 'frame-product' };
+    legacy.nodes['frame-product']!.children.push(legacyId);
+    const legacyService = new DocumentService(new JsonRepository(directory), legacy);
+    activeServices.push(legacyService);
+    const legacyBaseUrl = await listen(createApp({ service: legacyService }));
+    await expect(createMcpTools(new HttpLocalServiceClient(legacyBaseUrl)).listNodes({
+      pageId: 'page-product',
+    })).rejects.toMatchObject({ code: 'MCP_RESPONSE_TOO_LARGE' });
+  });
+
+  it('evicts the least-recent idempotency result instead of exhausting the service', async () => {
+    const directory = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(directory),
+      createDefaultDocument('Idempotency retention'),
+      { mcpIdempotencyEntries: 2 },
+    );
+    activeServices.push(service);
+    const firstCommand = {
+      type: 'updateNode' as const,
+      nodeId: 'frame-product',
+      patch: { name: 'one' },
+    };
+    await service.executeMcp(
+      firstCommand,
+      0,
+      'key-one',
+    );
+    await service.executeMcp(
+      { type: 'updateNode', nodeId: 'frame-product', patch: { name: 'two' } },
+      1,
+      'key-two',
+    );
+    const thirdCommand = {
+      type: 'updateNode' as const,
+      nodeId: 'frame-product',
+      patch: { name: 'three' },
+    };
+    const third = await service.executeMcp(thirdCommand, 2, 'key-three');
+
+    expect(third.revision).toBe(3);
+    await expect(service.executeMcp(thirdCommand, 2, 'key-three')).resolves.toEqual(third);
+    await expect(service.executeMcp(firstCommand, 0, 'key-one')).rejects.toMatchObject({
+      code: 'REVISION_CONFLICT',
+      currentRevision: 3,
+    });
+    expect(service.getDocument().revision).toBe(3);
+  });
+
+  it('bounds legacy changed-node identifiers without hiding a successful commit', async () => {
+    const directory = await temporaryDirectory();
+    const initial = createDefaultDocument('Legacy changed node IDs');
+    const legacyId = 'legacy-'.repeat(50);
+    initial.nodes[legacyId] = { ...rect(legacyId), parentId: 'frame-product' };
+    initial.nodes['frame-product']!.children.push(legacyId);
+    const service = new DocumentService(new JsonRepository(directory), initial);
+    activeServices.push(service);
+    const baseUrl = await listen(createApp({ service }));
+    const tools = createMcpTools(new HttpLocalServiceClient(baseUrl));
+
+    const command = {
+      expectedRevision: 0,
+      idempotencyKey: 'legacy-layout-result',
+      operations: [{
+        type: 'updateNode',
+        nodeId: 'frame-product',
+        patch: {
+          autoLayout: {
+            direction: 'vertical',
+            paddingTop: 10,
+            paddingRight: 10,
+            paddingBottom: 10,
+            paddingLeft: 10,
+            gap: 10,
+            mainAxisAlignment: 'start',
+            crossAxisAlignment: 'start',
+          },
+        },
+      }],
+    };
+    const result = await tools.applyCommands(command);
+
+    expect(result).toMatchObject({
+      dryRun: false,
+      revision: 1,
+      changedNodeIdsTruncated: true,
+      changedNodeCount: expect.any(Number),
+    });
+    expect(result.changedNodeIds).not.toContain(legacyId);
+    const retried = await createMcpTools(new HttpLocalServiceClient(baseUrl))
+      .applyCommands(command);
+    expect(retried).toEqual(result);
+    expect(service.getDocument().revision).toBe(1);
+  });
+
+  it('keeps mutations unambiguous for documents larger than the MCP response cap', async () => {
+    const directory = await temporaryDirectory();
+    const initial = createDefaultDocument('Large MCP document');
+    initial.nodes['large-legacy-text'] = textNode(
+      'large-legacy-text',
+      'x'.repeat(13 * 1024 * 1024),
+    );
+    initial.pages['page-product']!.rootIds.push('large-legacy-text');
+    const service = new DocumentService(new JsonRepository(directory), initial, {
+      persistenceDelayMs: 60_000,
+    });
+    activeServices.push(service);
+    const assetStore = new AssetStore(directory);
+    const exporter = new Exporter(directory, assetStore);
+    const baseUrl = await listen(createApp({ service, assetStore, exporter }));
+    const firstProcess = createMcpTools(new HttpLocalServiceClient(baseUrl));
+
+    await expect(firstProcess.getDocumentSummary({})).resolves.toMatchObject({
+      revision: 0,
+      nodeCount: 3,
+    });
+    await expect(firstProcess.listNodes({ pageId: 'page-complete' })).resolves.toMatchObject({
+      revision: 0,
+      nodes: [expect.objectContaining({ id: 'frame-complete' })],
+    });
+    await expect(firstProcess.getNode({ nodeId: 'frame-complete' })).resolves.toMatchObject({
+      node: { id: 'frame-complete' },
+    });
+    await expect(firstProcess.getPage('page-complete')).resolves.toMatchObject({
+      page: { id: 'page-complete' },
+    });
+
+    const command = {
+      expectedRevision: 0,
+      idempotencyKey: 'large-document-command',
+      operations: [{
+        type: 'updateNode' as const,
+        nodeId: 'frame-complete',
+        patch: { name: 'Committed once' },
+      }],
+    };
+    const committed = await firstProcess.applyCommands(command);
+    expect(committed).toEqual({
+      dryRun: false,
+      revision: 1,
+      changedNodeIds: ['frame-complete'],
+    });
+
+    const retryFromNewProcess = createMcpTools(new HttpLocalServiceClient(baseUrl));
+    await expect(retryFromNewProcess.applyCommands(command)).resolves.toEqual(committed);
+    const conflictingProcess = createMcpTools(new HttpLocalServiceClient(baseUrl));
+    await expect(conflictingProcess.applyCommands({
+      ...command,
+      operations: [{
+        type: 'updateNode',
+        nodeId: 'frame-complete',
+        patch: { name: 'Must not commit' },
+      }],
+    })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(service.getDocument()).toMatchObject({
+      revision: 1,
+      nodes: { 'frame-complete': { name: 'Committed once' } },
+    });
+    await expect(retryFromNewProcess.exportDocument({
+      pageId: 'page-complete',
+      format: 'svg',
+    })).resolves.toMatchObject({
+      format: 'svg',
+      resourceUri: expect.stringMatching(/^localframe:\/\/exports\/[a-f0-9]{32}$/),
+    });
+  }, 30_000);
+
+  it('returns a typed 413 before parsing an oversized JSON command body', async () => {
+    const directory = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(directory),
+      createDefaultDocument('Oversized MCP request'),
+    );
+    activeServices.push(service);
+    const app = createApp({ service });
+    const operations = Array.from({ length: 11 }, (_value, index) => ({
+      type: 'createNode' as const,
+      pageId: 'page-product',
+      node: textNode(`oversized-${index}`, 'x'.repeat(100_000)),
+    }));
+
+    const response = await request(app).post('/api/commands').send({
+      expectedRevision: 0,
+      command: { type: 'batch', operations },
+    });
+
+    expect(response.status).toBe(413);
+    expect(response.body).toEqual({
+      error: 'PAYLOAD_TOO_LARGE',
+      message: expect.any(String),
+      maxBytes: MAX_PUBLIC_COMMAND_REQUEST_BYTES,
+    });
+    expect(service.getDocument().revision).toBe(0);
+  });
+});
+
 describe('HTTP Local Document Service client', () => {
   it('rejects non-loopback service URLs before any request', () => {
     expect(() => new HttpLocalServiceClient('https://evil.test:4310')).toThrowError(
@@ -396,6 +756,59 @@ describe('HTTP Local Document Service client', () => {
 });
 
 describe('MCP protocol registration', () => {
+  it('round-trips encoded node IDs exactly once and rejects double encoding or traversal', async () => {
+    const document = createDefaultDocument('Encoded IDs');
+    const longKoreanId = '한'.repeat(256);
+    document.nodes['foo/bar'] = { ...rect('foo/bar'), parentId: 'frame-product' };
+    document.nodes['한글'] = { ...rect('한글'), parentId: 'frame-product' };
+    document.nodes[longKoreanId] = { ...rect(longKoreanId), parentId: 'frame-product' };
+    document.nodes['frame-product']!.children.push('foo/bar', '한글', longKoreanId);
+    const serviceClient = clientFor(document);
+    const server = createLocalFrameMcpServer(serviceClient);
+    const client = new Client({ name: 'localframe-uri-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const listed = await client.listResources();
+      const slashUri = `localframe://nodes/${encodeURIComponent('foo/bar')}`;
+      const koreanUri = `localframe://nodes/${encodeURIComponent('한글')}`;
+      const longKoreanUri = `localframe://nodes/${encodeURIComponent(longKoreanId)}`;
+      expect(listed.resources.map((resource) => resource.uri)).toEqual(
+        expect.arrayContaining([slashUri, koreanUri, longKoreanUri]),
+      );
+
+      const slash = await client.readResource({ uri: slashUri });
+      const korean = await client.readResource({ uri: koreanUri });
+      const longKorean = await client.readResource({ uri: longKoreanUri });
+      expect(JSON.parse(textResource(slash.contents[0]!))).toMatchObject({ node: { id: 'foo/bar' } });
+      expect(JSON.parse(textResource(korean.contents[0]!))).toMatchObject({ node: { id: '한글' } });
+      expect(JSON.parse(textResource(longKorean.contents[0]!))).toMatchObject({
+        node: { id: longKoreanId },
+      });
+      expect(serviceClient.post).toHaveBeenCalledWith('/api/mcp/nodes/get', { nodeId: 'foo/bar' });
+      expect(serviceClient.post).toHaveBeenCalledWith('/api/mcp/nodes/get', { nodeId: '한글' });
+
+      for (const uri of [
+        'localframe://nodes/foo%252Fbar',
+        'localframe://nodes/..%2Fsecret',
+        'localframe://nodes/foo%5C..%5Csecret',
+      ]) {
+        const rejected = await client.readResource({ uri });
+        expect(JSON.parse(textResource(rejected.contents[0]!))).toMatchObject({
+          error: { code: 'INVALID_TOOL_INPUT' },
+        });
+      }
+      expect(serviceClient.post).not.toHaveBeenCalledWith(
+        '/api/mcp/nodes/get',
+        expect.objectContaining({ nodeId: expect.stringMatching(/%|\.\.|\\/) }),
+      );
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it('exposes the five core tools and document/page/node resources over MCP', async () => {
     const document = createDefaultDocument('SDK MCP 문서');
     const server = createLocalFrameMcpServer(clientFor(document));
@@ -483,10 +896,10 @@ describe('MCP protocol registration', () => {
     }
   });
 
-  it('keeps the documented npm run mcp stdout strictly JSON-RPC', async () => {
+  it('keeps the documented silent npm MCP command stdout strictly JSON-RPC', async () => {
     const transport = new StdioClientTransport({
       command: process.platform === 'win32' ? 'npm.cmd' : 'npm',
-      args: ['run', 'mcp'],
+      args: ['--silent', 'run', 'mcp'],
       cwd: process.cwd(),
       stderr: 'pipe',
     });

@@ -1,5 +1,8 @@
 # Work Log
 
+- Task 7 review hardening added compact MCP projections/commands/export, service-lifetime idempotency, exactly-once resource ID decoding, a shared 1,000,000-byte command boundary with typed HTTP 413, and a real loopback export-resource E2E. Project-wide npm silence was removed in favor of `npm.cmd --silent run mcp`.
+- Independent Task 7 review closed maximum-length encoded IDs, truncated retry metadata, compact legacy projection mismatches, and permanent idempotency-cache exhaustion with focused RED/GREEN regressions.
+
 ## 2026-07-16
 
 - Task 1 문서 모델, 명령 리듀서, 불변식 검사, 100개 제한 undo/redo 기록을 테스트 우선으로 구현하고 모델 테스트 16개와 앱/서버 TypeScript 검사를 통과했다.

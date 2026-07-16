@@ -1,12 +1,24 @@
+import { createHash } from 'node:crypto';
+
 import { createDefaultDocument } from '../src/model/factory.js';
 import { validateInvariants } from '../src/model/invariants.js';
 import { layoutDocument } from '../src/model/layout.js';
 import { applyCommand, CommandError } from '../src/model/reducer.js';
 import { parseDocument } from '../src/model/schema.js';
-import type { DocumentCommand, ProjectDocument } from '../src/model/types.js';
+import type {
+  DocumentCommand,
+  DocumentPage,
+  NodeType,
+  ProjectDocument,
+  SceneNode,
+} from '../src/model/types.js';
 import type { JsonRepository } from './repository.js';
 
 const MAX_HISTORY_ENTRIES = 100;
+const MAX_MCP_IDEMPOTENCY_ENTRIES = 1_000;
+export const MAX_MCP_PROJECTION_BYTES = 8 * 1024 * 1024;
+export const MAX_MCP_PROJECTED_NODES = 500;
+export const MAX_MCP_CHANGED_NODE_IDS = 500;
 
 export interface CommandResponse {
   revision: number;
@@ -17,6 +29,47 @@ export interface CommandResponse {
 export interface CommandValidationResponse {
   revision: number;
   changedNodeIds: string[];
+}
+
+export interface McpCommandResponse extends CommandValidationResponse {
+  changedNodeCount?: number;
+  changedNodeIdsTruncated?: true;
+}
+
+export interface McpDocumentSummary {
+  id: string;
+  name: string;
+  revision: number;
+  schemaVersion: 1;
+  pageCount: number;
+  nodeCount: number;
+  assetCount: number;
+  pages: Array<DocumentPage & { flowStart: boolean }>;
+}
+
+export interface McpNodeSummary {
+  id: string;
+  type: NodeType;
+  name: string;
+  parentId: string | null;
+  children: string[];
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+  locked: boolean;
+}
+
+export interface McpNodeFilters {
+  pageId?: string;
+  parentId?: string | null;
+  types?: NodeType[];
+}
+
+interface McpIdempotencyEntry {
+  fingerprint: string;
+  response: McpCommandResponse;
 }
 
 interface CommandProjection {
@@ -31,6 +84,7 @@ export interface RevisionEvent {
 
 export interface DocumentServiceOptions {
   persistenceDelayMs?: number;
+  mcpIdempotencyEntries?: number;
 }
 
 interface HistoryEntry {
@@ -77,6 +131,27 @@ export class RequestAbortedError extends Error {
   }
 }
 
+export class McpProjectionError extends Error {
+  readonly code: 'MCP_RESOURCE_NOT_FOUND' | 'MCP_RESPONSE_TOO_LARGE';
+  readonly status: 404 | 413;
+
+  constructor(code: McpProjectionError['code'], message: string) {
+    super(message);
+    this.name = 'McpProjectionError';
+    this.code = code;
+    this.status = code === 'MCP_RESOURCE_NOT_FOUND' ? 404 : 413;
+  }
+}
+
+export class IdempotencyConflictError extends Error {
+  readonly code = 'IDEMPOTENCY_CONFLICT';
+
+  constructor(readonly idempotencyKey: string) {
+    super('The idempotency key was already used for a different command');
+    this.name = 'IdempotencyConflictError';
+  }
+}
+
 function cloneDocument(document: ProjectDocument): ProjectDocument {
   return structuredClone(document);
 }
@@ -87,6 +162,89 @@ function responseFor(document: ProjectDocument, changedNodeIds: string[]): Comma
     changedNodeIds: [...changedNodeIds],
     document: cloneDocument(document),
   };
+}
+
+function compactResponseFor(
+  document: ProjectDocument,
+  changedNodeIds: string[],
+): McpCommandResponse {
+  const boundedIds = changedNodeIds
+    .filter((nodeId) => nodeId.length > 0 && nodeId.length <= 256)
+    .slice(0, MAX_MCP_CHANGED_NODE_IDS);
+  const truncated = boundedIds.length !== changedNodeIds.length;
+  return {
+    revision: document.revision,
+    changedNodeIds: boundedIds,
+    ...(truncated
+      ? { changedNodeCount: changedNodeIds.length, changedNodeIdsTruncated: true as const }
+      : {}),
+  };
+}
+
+function assertMcpProjectionSize<T>(value: T): T {
+  if (Buffer.byteLength(JSON.stringify(value), 'utf8') > MAX_MCP_PROJECTION_BYTES) {
+    throw new McpProjectionError(
+      'MCP_RESPONSE_TOO_LARGE',
+      `The requested MCP resource exceeds ${MAX_MCP_PROJECTION_BYTES} bytes`,
+    );
+  }
+  return value;
+}
+
+function assertMcpIdentifier(value: string, label: string): void {
+  if (value.length === 0 || value.length > 256) {
+    throw new McpProjectionError(
+      'MCP_RESPONSE_TOO_LARGE',
+      `${label} is outside the MCP identifier contract`,
+    );
+  }
+}
+
+function assertMcpIdentifierList(values: string[], label: string, max?: number): void {
+  if (max !== undefined && values.length > max) {
+    throw new McpProjectionError(
+      'MCP_RESPONSE_TOO_LARGE',
+      `${label} exceeds the MCP item limit`,
+    );
+  }
+  values.forEach((value) => assertMcpIdentifier(value, label));
+}
+
+function mcpNodeSummary(node: SceneNode): McpNodeSummary {
+  assertMcpIdentifier(node.id, 'Node ID');
+  if (node.parentId !== null) assertMcpIdentifier(node.parentId, 'Parent node ID');
+  assertMcpIdentifierList(node.children, 'Child node ID', MAX_MCP_PROJECTED_NODES);
+  return {
+    id: node.id,
+    type: node.type,
+    name: node.name.slice(0, 1_024),
+    parentId: node.parentId,
+    children: [...node.children],
+    x: node.x,
+    y: node.y,
+    width: node.width,
+    height: node.height,
+    visible: node.visible,
+    locked: node.locked,
+  };
+}
+
+function reachableNodeIds(document: ProjectDocument, pageId: string): Set<string> {
+  const page = document.pages[pageId];
+  if (page === undefined) {
+    throw new McpProjectionError('MCP_RESOURCE_NOT_FOUND', `Page ${pageId} was not found`);
+  }
+  const reachable = new Set<string>();
+  const pending = [...page.rootIds];
+  while (pending.length > 0) {
+    const nodeId = pending.pop();
+    if (nodeId === undefined || reachable.has(nodeId)) continue;
+    const node = document.nodes[nodeId];
+    if (node === undefined) continue;
+    reachable.add(nodeId);
+    pending.push(...node.children);
+  }
+  return reachable;
 }
 
 function layoutChangedNodeIds(
@@ -114,11 +272,13 @@ export class DocumentService {
   private readonly past: HistoryEntry[] = [];
   private readonly future: HistoryEntry[] = [];
   private readonly listeners = new Set<(event: RevisionEvent) => void>();
+  private readonly mcpIdempotency = new Map<string, McpIdempotencyEntry>();
   private mutationQueue: Promise<void> = Promise.resolve();
   private persistenceTail: Promise<void> = Promise.resolve();
   private persistenceTimer: ReturnType<typeof setTimeout> | undefined;
   private persistenceDirty = false;
   private readonly persistenceDelayMs: number;
+  private readonly mcpIdempotencyLimit: number;
   private closing = false;
   private closePromise: Promise<void> | undefined;
 
@@ -129,6 +289,10 @@ export class DocumentService {
   ) {
     this.document = this.validateAndLayout(initialDocument);
     this.persistenceDelayMs = Math.max(0, options.persistenceDelayMs ?? 75);
+    this.mcpIdempotencyLimit = Math.max(
+      1,
+      Math.min(options.mcpIdempotencyEntries ?? MAX_MCP_IDEMPOTENCY_ENTRIES, 10_000),
+    );
   }
 
   static async open(
@@ -152,6 +316,111 @@ export class DocumentService {
   getDocumentAtRevision(expectedRevision: number): ProjectDocument {
     this.assertRevision(expectedRevision);
     return cloneDocument(this.document);
+  }
+
+  getMcpSummary(): McpDocumentSummary {
+    assertMcpIdentifier(this.document.id, 'Document ID');
+    return assertMcpProjectionSize({
+      id: this.document.id,
+      name: this.document.name,
+      revision: this.document.revision,
+      schemaVersion: this.document.schemaVersion,
+      pageCount: this.document.pageOrder.length,
+      nodeCount: Object.keys(this.document.nodes).length,
+      assetCount: Object.keys(this.document.assets).length,
+      pages: this.document.pageOrder.map((pageId) => {
+        const page = this.document.pages[pageId];
+        if (page === undefined) {
+          throw new McpProjectionError('MCP_RESOURCE_NOT_FOUND', `Page ${pageId} was not found`);
+        }
+        assertMcpIdentifier(page.id, 'Page ID');
+        assertMcpIdentifierList(page.rootIds, 'Page root ID');
+        return {
+          id: page.id,
+          name: page.name,
+          rootIds: [...page.rootIds],
+          flowStart: page.flowStart === true,
+        };
+      }),
+    });
+  }
+
+  listMcpNodes(filters: McpNodeFilters): { revision: number; nodes: McpNodeSummary[] } {
+    const inPage = filters.pageId === undefined
+      ? undefined
+      : reachableNodeIds(this.document, filters.pageId);
+    let candidates: SceneNode[];
+    if (filters.parentId === null) {
+      candidates = Object.values(this.document.nodes).filter((node) => node.parentId === null);
+    } else if (filters.parentId !== undefined) {
+      const parent = this.document.nodes[filters.parentId];
+      if (parent === undefined) {
+        throw new McpProjectionError(
+          'MCP_RESOURCE_NOT_FOUND',
+          `Parent node ${filters.parentId} was not found`,
+        );
+      }
+      candidates = parent.children.flatMap((nodeId) => {
+        const node = this.document.nodes[nodeId];
+        return node === undefined ? [] : [node];
+      });
+    } else {
+      candidates = Object.values(this.document.nodes);
+    }
+    const typeFilter = filters.types === undefined ? undefined : new Set(filters.types);
+    const nodes = candidates.filter((node) =>
+      (inPage === undefined || inPage.has(node.id)) &&
+      (typeFilter === undefined || typeFilter.has(node.type)),
+    );
+    if (nodes.length > MAX_MCP_PROJECTED_NODES) {
+      throw new McpProjectionError(
+        'MCP_RESPONSE_TOO_LARGE',
+        `The node list exceeds ${MAX_MCP_PROJECTED_NODES} nodes`,
+      );
+    }
+    return assertMcpProjectionSize({
+      revision: this.document.revision,
+      nodes: nodes.map(mcpNodeSummary),
+    });
+  }
+
+  getMcpNode(nodeId: string): { revision: number; node: SceneNode } {
+    const node = this.document.nodes[nodeId];
+    if (node === undefined) {
+      throw new McpProjectionError('MCP_RESOURCE_NOT_FOUND', `Node ${nodeId} was not found`);
+    }
+    return assertMcpProjectionSize({
+      revision: this.document.revision,
+      node: structuredClone(node),
+    });
+  }
+
+  getMcpPage(pageId: string): {
+    revision: number;
+    page: DocumentPage;
+    nodes: SceneNode[];
+  } {
+    const page = this.document.pages[pageId];
+    if (page === undefined) {
+      throw new McpProjectionError('MCP_RESOURCE_NOT_FOUND', `Page ${pageId} was not found`);
+    }
+    assertMcpIdentifier(page.id, 'Page ID');
+    assertMcpIdentifierList(page.rootIds, 'Page root ID', MAX_MCP_PROJECTED_NODES);
+    const nodeIds = [...reachableNodeIds(this.document, pageId)];
+    if (nodeIds.length > MAX_MCP_PROJECTED_NODES) {
+      throw new McpProjectionError(
+        'MCP_RESPONSE_TOO_LARGE',
+        `The page resource exceeds ${MAX_MCP_PROJECTED_NODES} nodes`,
+      );
+    }
+    return assertMcpProjectionSize({
+      revision: this.document.revision,
+      page: structuredClone(page),
+      nodes: nodeIds.flatMap((nodeId) => {
+        const node = this.document.nodes[nodeId];
+        return node === undefined ? [] : [structuredClone(node)];
+      }),
+    });
   }
 
   preflightImport(expectedRevision: number, pageId?: string): string {
@@ -197,6 +466,67 @@ export class DocumentService {
       }
       this.future.splice(0);
       return this.commit(projection.document, projection.changedNodeIds);
+    });
+  }
+
+  executeMcp(
+    command: DocumentCommand,
+    expectedRevision: number,
+    idempotencyKey?: string,
+  ): Promise<McpCommandResponse> {
+    return this.serializeMutation(async () => {
+      const fingerprint = createHash('sha256')
+        .update(JSON.stringify({ expectedRevision, command }))
+        .digest('hex');
+      if (idempotencyKey !== undefined) {
+        const cached = this.mcpIdempotency.get(idempotencyKey);
+        if (cached !== undefined) {
+          if (cached.fingerprint !== fingerprint) {
+            throw new IdempotencyConflictError(idempotencyKey);
+          }
+          this.mcpIdempotency.delete(idempotencyKey);
+          this.mcpIdempotency.set(idempotencyKey, cached);
+          return {
+            revision: cached.response.revision,
+            changedNodeIds: [...cached.response.changedNodeIds],
+            ...(cached.response.changedNodeIdsTruncated === true
+              ? {
+                  changedNodeCount: cached.response.changedNodeCount,
+                  changedNodeIdsTruncated: true as const,
+                }
+              : {}),
+          };
+        }
+      }
+      this.assertRevision(expectedRevision);
+      const projection = this.project(command);
+      this.past.push({
+        document: cloneDocument(this.document),
+        changedNodeIds: [...projection.changedNodeIds],
+      });
+      if (this.past.length > MAX_HISTORY_ENTRIES) this.past.shift();
+      this.future.splice(0);
+      const response = this.commitCompact(projection.document, projection.changedNodeIds);
+      if (idempotencyKey !== undefined) {
+        if (this.mcpIdempotency.size >= this.mcpIdempotencyLimit) {
+          const oldestKey = this.mcpIdempotency.keys().next().value as string | undefined;
+          if (oldestKey !== undefined) this.mcpIdempotency.delete(oldestKey);
+        }
+        this.mcpIdempotency.set(idempotencyKey, {
+          fingerprint,
+          response: {
+            revision: response.revision,
+            changedNodeIds: [...response.changedNodeIds],
+            ...(response.changedNodeIdsTruncated === true
+              ? {
+                  changedNodeCount: response.changedNodeCount,
+                  changedNodeIdsTruncated: true as const,
+                }
+              : {}),
+          },
+        });
+      }
+      return response;
     });
   }
 
@@ -336,6 +666,14 @@ export class DocumentService {
   }
 
   private commit(document: ProjectDocument, changedNodeIds: string[]): CommandResponse {
+    this.commitCompact(document, changedNodeIds);
+    return responseFor(document, changedNodeIds);
+  }
+
+  private commitCompact(
+    document: ProjectDocument,
+    changedNodeIds: string[],
+  ): McpCommandResponse {
     this.document = cloneDocument(document);
     this.schedulePersistence();
     const event = { revision: document.revision, changedNodeIds: [...changedNodeIds] };
@@ -346,7 +684,7 @@ export class DocumentService {
         // A disconnected observer must not roll back an already validated commit.
       }
     }
-    return responseFor(document, changedNodeIds);
+    return compactResponseFor(document, changedNodeIds);
   }
 
   private schedulePersistence(): void {

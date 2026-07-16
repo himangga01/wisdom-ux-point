@@ -14,7 +14,6 @@ import {
   getNodeInputSchema,
   listNodesInputSchema,
   type LocalServiceClient,
-  type McpTools,
 } from './mcpTools.js';
 
 const SERVICE_URL = process.env.LOCALFRAME_SERVICE_URL ?? 'http://127.0.0.1:4310';
@@ -51,38 +50,34 @@ async function toolResult<T extends object>(operation: () => Promise<T>) {
   }
 }
 
-function pageResource(document: Awaited<ReturnType<McpTools['getDocument']>>, pageId: string) {
-  const page = document.pages[pageId];
-  if (page === undefined) {
-    throw new McpToolError('PAGE_NOT_FOUND', `페이지 ${pageId}를 찾을 수 없습니다.`, { pageId });
-  }
-  const nodes = [];
-  const visited = new Set<string>();
-  const pending = [...page.rootIds];
-  while (pending.length > 0) {
-    const nodeId = pending.shift();
-    if (nodeId === undefined || visited.has(nodeId)) continue;
-    const node = document.nodes[nodeId];
-    if (node === undefined) continue;
-    visited.add(nodeId);
-    nodes.push(node);
-    pending.push(...node.children);
-  }
-  return { revision: document.revision, page, nodes };
-}
-
 function resourceError(uri: URL, error: unknown) {
   return {
     contents: [{ uri: uri.href, mimeType: 'application/json', text: jsonText(errorPayload(error)) }],
   };
 }
 
-function safeTemplateValue(value: string | string[] | undefined): string {
+function decodeTemplateIdentifier(value: string | string[] | undefined): string {
   const scalar = Array.isArray(value) ? value[0] : value;
-  if (scalar === undefined || scalar.length === 0 || scalar.length > 256) {
+  if (scalar === undefined || scalar.length === 0 || scalar.length > 2_304) {
     throw new McpToolError('INVALID_TOOL_INPUT', '리소스 식별자가 올바르지 않습니다.');
   }
-  return scalar;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(scalar);
+  } catch {
+    throw new McpToolError('INVALID_TOOL_INPUT', '리소스 식별자의 percent encoding이 올바르지 않습니다.');
+  }
+  const segments = decoded.split('/');
+  if (
+    decoded.length === 0 ||
+    decoded.length > 256 ||
+    /%[0-9A-Fa-f]{2}/.test(decoded) ||
+    /[\u0000-\u001f\u007f\\]/u.test(decoded) ||
+    segments.some((segment) => segment === '.' || segment === '..')
+  ) {
+    throw new McpToolError('INVALID_TOOL_INPUT', '리소스 식별자가 안전 규칙을 통과하지 못했습니다.');
+  }
+  return decoded;
 }
 
 export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): McpServer {
@@ -174,11 +169,11 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
     'pages',
     new ResourceTemplate('localframe://pages/{pageId}', {
       list: async () => {
-        const document = await tools.getDocument();
+        const summary = await tools.getDocumentSummary({});
         return {
-          resources: document.pageOrder.map((pageId) => ({
-            uri: `localframe://pages/${encodeURIComponent(pageId)}`,
-            name: document.pages[pageId]?.name ?? pageId,
+          resources: summary.pages.map((page) => ({
+            uri: `localframe://pages/${encodeURIComponent(page.id)}`,
+            name: page.name || page.id,
             mimeType: 'application/json',
           })),
         };
@@ -187,12 +182,12 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
     { title: 'LocalFrame 페이지', mimeType: 'application/json' },
     async (uri, variables) => {
       try {
-        const pageId = safeTemplateValue(variables.pageId);
+        const pageId = decodeTemplateIdentifier(variables.pageId);
         return {
           contents: [{
             uri: uri.href,
             mimeType: 'application/json',
-            text: jsonText(pageResource(await tools.getDocument(), pageId)),
+            text: jsonText(await tools.getPage(pageId)),
           }],
         };
       } catch (error) {
@@ -205,12 +200,12 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
     'nodes',
     new ResourceTemplate('localframe://nodes/{nodeId}', {
       list: async () => {
-        const document = await tools.getDocument();
+        const result = await tools.listNodes({});
         return {
-          resources: Object.values(document.nodes).map((node) => ({
-            uri: `localframe://nodes/${encodeURIComponent(node.id)}`,
-            name: node.name || node.id,
-            description: node.type,
+          resources: result.nodes.map((node) => ({
+            uri: `localframe://nodes/${encodeURIComponent(String(node.id))}`,
+            name: String(node.name || node.id),
+            description: String(node.type),
             mimeType: 'application/json',
           })),
         };
@@ -219,7 +214,7 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
     { title: 'LocalFrame 노드', mimeType: 'application/json' },
     async (uri, variables) => {
       try {
-        const result = await tools.getNode({ nodeId: safeTemplateValue(variables.nodeId) });
+        const result = await tools.getNode({ nodeId: decodeTemplateIdentifier(variables.nodeId) });
         return {
           contents: [{ uri: uri.href, mimeType: 'application/json', text: jsonText(result) }],
         };
@@ -235,7 +230,7 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
     { title: 'LocalFrame 내보내기 결과' },
     async (uri, variables) => {
       try {
-        const result = await tools.readExport(safeTemplateValue(variables.exportId));
+        const result = await tools.readExport(decodeTemplateIdentifier(variables.exportId));
         return {
           contents: [{
             uri: uri.href,
