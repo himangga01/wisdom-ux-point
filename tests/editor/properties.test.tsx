@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -163,7 +163,10 @@ describe('properties panel', () => {
     );
     expect(screen.getByLabelText('너비')).toHaveValue('333');
 
-    completion.resolve(undefined);
+    await act(async () => {
+      completion.resolve(undefined);
+      await completion.promise;
+    });
     view.rerender(
       <PropertiesPanel
         document={reloaded}
@@ -189,6 +192,99 @@ describe('properties panel', () => {
     for (const control of screen.getByLabelText('속성 패널').querySelectorAll('button,input,select,textarea')) {
       expect(control).toBeDisabled();
     }
+  });
+
+  it('resets only the submitted style draft and preserves dirty geometry after reload', async () => {
+    const user = userEvent.setup();
+    const document = autoLayoutDocument();
+    const completion = deferred<unknown>();
+    const execute = vi.fn(() => completion.promise);
+    const view = render(
+      <PropertiesPanel
+        document={document}
+        selectedId="frame-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    await user.clear(screen.getByLabelText('너비'));
+    await user.type(screen.getByLabelText('너비'), '333');
+    await user.clear(screen.getByLabelText('불투명도'));
+    await user.type(screen.getByLabelText('불투명도'), '0.8');
+    await user.click(screen.getByRole('button', { name: '스타일 적용' }));
+
+    const command = execute.mock.calls[0]?.[0] as DocumentCommand;
+    const reloaded = applyCommand(document, command).document;
+    reloaded.nodes['frame-1']!.opacity = 0.75;
+    view.rerender(
+      <PropertiesPanel
+        document={reloaded}
+        selectedId="frame-1"
+        mutationDisabled
+        execute={execute}
+      />,
+    );
+    await act(async () => {
+      completion.resolve(undefined);
+      await completion.promise;
+    });
+    view.rerender(
+      <PropertiesPanel
+        document={reloaded}
+        selectedId="frame-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByLabelText('불투명도')).toHaveValue('0.75'));
+    expect(screen.getByLabelText('너비')).toHaveValue('333');
+  });
+
+  it('preserves unrelated dirty drafts after a component action reload', async () => {
+    const user = userEvent.setup();
+    const document = rectDocument();
+    const completion = deferred<unknown>();
+    const execute = vi.fn(() => completion.promise);
+    const view = render(
+      <PropertiesPanel
+        document={document}
+        selectedId="frame-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    await user.clear(screen.getByLabelText('너비'));
+    await user.type(screen.getByLabelText('너비'), '333');
+    await user.click(screen.getByRole('button', { name: '컴포넌트 만들기' }));
+
+    const command = execute.mock.calls[0]?.[0] as DocumentCommand;
+    const reloaded = applyCommand(document, command).document;
+    view.rerender(
+      <PropertiesPanel
+        document={reloaded}
+        selectedId="frame-1"
+        mutationDisabled
+        execute={execute}
+      />,
+    );
+    await act(async () => {
+      completion.resolve(undefined);
+      await completion.promise;
+    });
+    view.rerender(
+      <PropertiesPanel
+        document={reloaded}
+        selectedId="frame-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '인스턴스 만들기' })).toBeEnabled());
+    expect(screen.getByLabelText('너비')).toHaveValue('333');
   });
 
   it('updates auto layout and sizing through one batch command', async () => {
@@ -400,6 +496,144 @@ describe('properties panel', () => {
     const detached = applyCommand(document, detachment as DocumentCommand).document;
     expect(detached.nodes['instance-1']).toMatchObject({ type: 'frame' });
     expect(detached.nodes['instance-1']?.children).toHaveLength(1);
+  });
+
+  it('synchronizes pristine Instance overrides after Undo while preserving dirty fields', async () => {
+    const user = userEvent.setup();
+    const document = componentDocument();
+    const { execute } = commandExecutor();
+    const view = render(
+      <PropertiesPanel
+        document={document}
+        selectedId="instance-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    const serverRevision = structuredClone(document);
+    serverRevision.revision = 1;
+    (serverRevision.nodes['instance-1'] as InstanceNode).overrides = {
+      'label-1': { text: '서버 제목', fill: '#123456' },
+    };
+    view.rerender(
+      <PropertiesPanel
+        document={serverRevision}
+        selectedId="instance-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+    expect(screen.getByLabelText('텍스트 오버라이드')).toHaveValue('서버 제목');
+    expect(screen.getByLabelText('채우기 오버라이드')).toHaveValue('#123456');
+
+    await user.clear(screen.getByLabelText('텍스트 오버라이드'));
+    await user.type(screen.getByLabelText('텍스트 오버라이드'), '로컬 초안');
+    const undoRevision = structuredClone(serverRevision);
+    undoRevision.revision = 2;
+    (undoRevision.nodes['instance-1'] as InstanceNode).overrides = {
+      'label-1': { text: 'Undo 제목', fill: '#abcdef' },
+    };
+    view.rerender(
+      <PropertiesPanel
+        document={undoRevision}
+        selectedId="instance-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    expect(screen.getByLabelText('텍스트 오버라이드')).toHaveValue('로컬 초안');
+    expect(screen.getByLabelText('채우기 오버라이드')).toHaveValue('#abcdef');
+  });
+
+  it('repairs the Instance override target when master descendants change', () => {
+    const document = componentDocument();
+    const { execute } = commandExecutor();
+    const view = render(
+      <PropertiesPanel
+        document={document}
+        selectedId="instance-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    const changedMaster = structuredClone(document);
+    changedMaster.revision = 1;
+    const oldLabel = changedMaster.nodes['label-1'] as TextNode;
+    const nextLabel: TextNode = {
+      ...oldLabel,
+      id: 'label-2',
+      name: '새 제목',
+      text: '새 마스터 제목',
+    };
+    (changedMaster.nodes['frame-1'] as ComponentNode).children = [nextLabel.id];
+    delete changedMaster.nodes['label-1'];
+    changedMaster.nodes[nextLabel.id] = nextLabel;
+    (changedMaster.nodes['instance-1'] as InstanceNode).overrides = {};
+    view.rerender(
+      <PropertiesPanel
+        document={changedMaster}
+        selectedId="instance-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    expect(screen.getByLabelText('오버라이드 대상')).toHaveValue('label-2');
+    expect(screen.getByLabelText('텍스트 오버라이드')).toHaveValue('새 마스터 제목');
+  });
+
+  it('reconciles only a submitted Instance override and keeps dirty geometry', async () => {
+    const user = userEvent.setup();
+    const document = componentDocument();
+    const completion = deferred<unknown>();
+    const execute = vi.fn(() => completion.promise);
+    const view = render(
+      <PropertiesPanel
+        document={document}
+        selectedId="instance-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    await user.clear(screen.getByLabelText('너비'));
+    await user.type(screen.getByLabelText('너비'), '333');
+    await user.clear(screen.getByLabelText('텍스트 오버라이드'));
+    await user.type(screen.getByLabelText('텍스트 오버라이드'), '보낼 제목');
+    await user.click(screen.getByRole('button', { name: '오버라이드 적용' }));
+
+    const command = execute.mock.calls[0]?.[0] as DocumentCommand;
+    const reloaded = applyCommand(document, command).document;
+    (reloaded.nodes['instance-1'] as InstanceNode).overrides['label-1'] = {
+      text: '저장된 제목', fill: '#654321', visible: true,
+    };
+    view.rerender(
+      <PropertiesPanel
+        document={reloaded}
+        selectedId="instance-1"
+        mutationDisabled
+        execute={execute}
+      />,
+    );
+    await act(async () => {
+      completion.resolve(undefined);
+      await completion.promise;
+    });
+    view.rerender(
+      <PropertiesPanel
+        document={reloaded}
+        selectedId="instance-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByLabelText('텍스트 오버라이드')).toHaveValue('저장된 제목'));
+    expect(screen.getByLabelText('채우기 오버라이드')).toHaveValue('#654321');
+    expect(screen.getByLabelText('너비')).toHaveValue('333');
   });
 
   it('updates prototype navigation and copies inspect CSS', async () => {

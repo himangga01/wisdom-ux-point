@@ -54,6 +54,7 @@ function SelectedProperties({
   const [isSubmitting, setSubmitting] = useState(false);
   const [awaitingReconcile, setAwaitingReconcile] = useState(false);
   const submittedRevision = useRef<number | null>(null);
+  const pendingReset = useRef<(() => void) | null>(null);
   const geometrySource = useMemo(() => ({
     x: String(node.x),
     y: String(node.y),
@@ -113,6 +114,24 @@ function SelectedProperties({
       : document.pageOrder[0] ?? '',
   }), [document.pageOrder, initialInteraction]);
   const [prototype, setPrototype, resetPrototype] = usePropertyDraft(prototypeSource);
+  const draftSources = useRef({
+    geometry: geometrySource,
+    appearance: appearanceSource,
+    sizing: sizingSource,
+    typography: typographySource,
+    layoutMode: layoutModeSource,
+    layout: layoutSource,
+    prototype: prototypeSource,
+  });
+  draftSources.current = {
+    geometry: geometrySource,
+    appearance: appearanceSource,
+    sizing: sizingSource,
+    typography: typographySource,
+    layoutMode: layoutModeSource,
+    layout: layoutSource,
+    prototype: prototypeSource,
+  };
   const inspection = useMemo(() => inspectNode(document, node.id), [document, node.id]);
   const disabled = mutationDisabled || isSubmitting || node.locked;
 
@@ -122,35 +141,19 @@ function SelectedProperties({
       submittedRevision.current === null ||
       submittedRevision.current === document.revision
     ) return;
-    resetGeometry(geometrySource);
-    resetAppearance(appearanceSource);
-    resetSizing(sizingSource);
-    resetTypography(typographySource);
-    resetLayoutMode(layoutModeSource);
-    resetLayout(layoutSource);
-    resetPrototype(prototypeSource);
+    pendingReset.current?.();
+    pendingReset.current = null;
     submittedRevision.current = null;
     setAwaitingReconcile(false);
   }, [
-    appearanceSource,
     awaitingReconcile,
     document.revision,
-    geometrySource,
-    layoutModeSource,
-    layoutSource,
-    prototypeSource,
-    resetAppearance,
-    resetGeometry,
-    resetLayout,
-    resetLayoutMode,
-    resetPrototype,
-    resetSizing,
-    resetTypography,
-    sizingSource,
-    typographySource,
   ]);
 
-  const submit = async (makeCommand: () => DocumentCommand): Promise<void> => {
+  const submit = async (
+    makeCommand: () => DocumentCommand,
+    resetSubmittedDraft?: () => void,
+  ): Promise<void> => {
     if (disabled) return;
     setNotice(null);
     let command: DocumentCommand;
@@ -164,6 +167,7 @@ function SelectedProperties({
     try {
       await execute(command, document.revision);
       submittedRevision.current = document.revision;
+      pendingReset.current = resetSubmittedDraft ?? null;
       setAwaitingReconcile(true);
     } catch (error) {
       setNotice({
@@ -176,29 +180,51 @@ function SelectedProperties({
   };
 
   const applyGeometry = (): void => {
-    void submit(() => buildGeometryCommand(node.id, geometry));
+    void submit(
+      () => buildGeometryCommand(node.id, geometry),
+      () => resetGeometry(draftSources.current.geometry),
+    );
   };
 
   const applyAppearance = (): void => {
-    void submit(() => buildAppearanceCommand(node.id, appearance));
+    void submit(
+      () => buildAppearanceCommand(node.id, appearance),
+      () => resetAppearance(draftSources.current.appearance),
+    );
   };
 
   const applySizing = (): void => {
-    void submit(() => buildSizingCommand(node.id, sizing));
+    void submit(
+      () => buildSizingCommand(node.id, sizing),
+      () => resetSizing(draftSources.current.sizing),
+    );
   };
 
   const applyTypography = (): void => {
     if (textNode === null) return;
-    void submit(() => buildTypographyCommand(node.id, typography));
+    void submit(
+      () => buildTypographyCommand(node.id, typography),
+      () => resetTypography(draftSources.current.typography),
+    );
   };
 
   const applyAutoLayout = (): void => {
     if (!supportsAutoLayout) return;
-    void submit(() => buildAutoLayoutCommand(node.id, layoutMode.enabled, sizing, layout));
+    void submit(
+      () => buildAutoLayoutCommand(node.id, layoutMode.enabled, sizing, layout),
+      () => {
+        resetSizing(draftSources.current.sizing);
+        resetLayoutMode(draftSources.current.layoutMode);
+        resetLayout(draftSources.current.layout);
+      },
+    );
   };
 
   const applyPrototype = (): void => {
-    void submit(() => buildPrototypeCommand(node.id, prototype.action, prototype.destinationPageId, document));
+    void submit(
+      () => buildPrototypeCommand(node.id, prototype.action, prototype.destinationPageId, document),
+      () => resetPrototype(draftSources.current.prototype),
+    );
   };
 
   const copyCss = async (): Promise<void> => {
@@ -405,7 +431,7 @@ function ComponentGroup({
   document: ProjectDocument;
   node: SceneNode;
   disabled: boolean;
-  submit(makeCommand: () => DocumentCommand): Promise<void>;
+  submit(makeCommand: () => DocumentCommand, resetSubmittedDraft?: () => void): Promise<void>;
 }) {
   if (node.type === 'frame') {
     return (
@@ -442,30 +468,20 @@ function InstanceControls({
   document: ProjectDocument;
   instance: InstanceNode;
   disabled: boolean;
-  submit(makeCommand: () => DocumentCommand): Promise<void>;
+  submit(makeCommand: () => DocumentCommand, resetSubmittedDraft?: () => void): Promise<void>;
 }) {
-  const targets = componentDescendants(document, instance.componentId);
-  const [targetId, setTargetId] = useState(targets[0]?.id ?? '');
-  const target = document.nodes[targetId];
-  const currentOverride = instance.overrides[targetId];
-  const [text, setText] = useState(
-    target?.type === 'text' ? currentOverride?.text ?? target.text : '',
+  const targets = useMemo(
+    () => componentDescendants(document, instance.componentId),
+    [document, instance.componentId],
   );
-  const [fill, setFill] = useState(currentOverride?.fill ?? target?.fill ?? '');
-  const [visible, setVisible] = useState(currentOverride?.visible ?? target?.visible ?? true);
+  const [targetId, setTargetId] = useState(targets[0]?.id ?? '');
+  const target = targets.find((candidate) => candidate.id === targetId);
 
-  const selectTarget = (nextTargetId: string): void => {
-    setTargetId(nextTargetId);
-    const nextTarget = document.nodes[nextTargetId];
-    const override = instance.overrides[nextTargetId];
-    setText(nextTarget?.type === 'text' ? override?.text ?? nextTarget.text : '');
-    setFill(override?.fill ?? nextTarget?.fill ?? '');
-    setVisible(override?.visible ?? nextTarget?.visible ?? true);
-  };
-
-  const applyOverride = (): void => {
-    void submit(() => buildOverrideCommand(instance, target, { text, fill, visible }));
-  };
+  useEffect(() => {
+    if (!targets.some((candidate) => candidate.id === targetId)) {
+      setTargetId(targets[0]?.id ?? '');
+    }
+  }, [targetId, targets]);
 
   return (
     <Group title="컴포넌트">
@@ -475,27 +491,82 @@ function InstanceControls({
       ) : (
         <>
           <Field label="오버라이드 대상">
-            <select aria-label="오버라이드 대상" value={targetId} onChange={(event) => selectTarget(event.target.value)}>
+            <select aria-label="오버라이드 대상" value={targetId} onChange={(event) => setTargetId(event.target.value)}>
               {targets.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.name}</option>)}
             </select>
           </Field>
-          {target?.type === 'text' && (
-            <Field label="텍스트 오버라이드">
-              <input aria-label="텍스트 오버라이드" value={text} onChange={(event) => setText(event.target.value)} />
-            </Field>
+          {target !== undefined && (
+            <InstanceOverrideEditor
+              key={target.id}
+              instance={instance}
+              target={target}
+              disabled={disabled}
+              submit={submit}
+            />
           )}
-          <Field label="채우기 오버라이드">
-            <input aria-label="채우기 오버라이드" value={fill} onChange={(event) => setFill(event.target.value)} />
-          </Field>
-          <label className="property-toggle">
-            <input type="checkbox" checked={visible} onChange={(event) => setVisible(event.target.checked)} />
-            보이기 오버라이드
-          </label>
-          <button className="property-apply" type="button" disabled={disabled} onClick={applyOverride}>오버라이드 적용</button>
         </>
       )}
       <button className="property-secondary" type="button" disabled={disabled} onClick={() => void submit(() => buildDetachCommand(document, instance))}>인스턴스 분리</button>
     </Group>
+  );
+}
+
+function InstanceOverrideEditor({
+  instance,
+  target,
+  disabled,
+  submit,
+}: {
+  instance: InstanceNode;
+  target: SceneNode;
+  disabled: boolean;
+  submit(makeCommand: () => DocumentCommand, resetSubmittedDraft?: () => void): Promise<void>;
+}) {
+  const currentOverride = instance.overrides[target.id];
+  const source = useMemo(() => ({
+    text: target.type === 'text' ? currentOverride?.text ?? target.text : '',
+    fill: currentOverride?.fill ?? target.fill,
+    visible: currentOverride?.visible ?? target.visible,
+  }), [currentOverride, target]);
+  const [draft, setDraft, resetDraft] = usePropertyDraft(source);
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
+
+  const applyOverride = (): void => {
+    void submit(
+      () => buildOverrideCommand(instance, target, draft),
+      () => resetDraft(sourceRef.current),
+    );
+  };
+
+  return (
+    <>
+      {target.type === 'text' && (
+        <Field label="텍스트 오버라이드">
+          <input
+            aria-label="텍스트 오버라이드"
+            value={draft.text}
+            onChange={(event) => setDraft({ ...draft, text: event.target.value })}
+          />
+        </Field>
+      )}
+      <Field label="채우기 오버라이드">
+        <input
+          aria-label="채우기 오버라이드"
+          value={draft.fill}
+          onChange={(event) => setDraft({ ...draft, fill: event.target.value })}
+        />
+      </Field>
+      <label className="property-toggle">
+        <input
+          type="checkbox"
+          checked={draft.visible}
+          onChange={(event) => setDraft({ ...draft, visible: event.target.checked })}
+        />
+        보이기 오버라이드
+      </label>
+      <button className="property-apply" type="button" disabled={disabled} onClick={applyOverride}>오버라이드 적용</button>
+    </>
   );
 }
 

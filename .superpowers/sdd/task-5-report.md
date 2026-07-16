@@ -156,7 +156,7 @@ The controller review requested five follow-up changes. All Important findings a
 
 - Extracted all numeric validation and semantic command construction into pure `propertyCommands.ts` builders.
 - Extracted reusable `Field`, `NumberField`, and `Group` presentation components into `PropertyControls.tsx`.
-- Added reducer-backed pure-builder tests for geometry validation, Auto Layout, prototype whitelisting, Component conversion, Instance creation, and detach materialization.
+- Added pure-builder tests for geometry validation and prototype rejection, plus reducer-backed tests for Component conversion, Instance creation, and detach materialization.
 - Reduced `PropertiesPanel.tsx` from 758 to 527 lines; it now owns orchestration and section composition instead of reducer command algorithms.
 
 ### Complete Preview modal behavior
@@ -263,3 +263,78 @@ The controller review requested five follow-up changes. All Important findings a
 - `NodeView.tsx`, model, server, import/export, asset, and MCP code remain unchanged.
 - No external destination is accepted by Preview or the Prototype command builder.
 - Work remains intentionally single-selection and uses the approved App mutation queue/revision capture.
+
+## Draft-isolation review follow-up
+
+The remaining review findings were addressed without changing the canonical command or service boundary.
+
+### Scoped successful-submit reconciliation
+
+- `submit()` now accepts an optional reset callback for the draft group represented by that command.
+- Geometry, appearance, sizing, typography, Auto Layout, Prototype, and Instance override actions register only their own reset callback. Auto Layout intentionally resets its three jointly submitted groups: sizing, enabled mode, and layout values.
+- Component conversion, Instance creation, and detach actions register no draft reset, so unrelated dirty property drafts survive their authoritative reload.
+- The callback reads the latest authoritative source at reconciliation time. It therefore adopts service-normalized values for the submitted group without clearing unrelated dirty geometry, style, text, layout, or prototype fields.
+
+### Dirty-aware Instance reconciliation
+
+- The selected override target is repaired to the first current Component descendant when the previous target disappears.
+- Each current target owns a `usePropertyDraft` source derived from its master values plus stored Instance override.
+- Pristine override fields track Undo, SSE, and Component-master changes; dirty fields remain local until their own successful submission.
+- A successful override clears only that target's override draft and reconciles to the authoritative stored override.
+
+### Reducer-backed command coverage
+
+- Valid Auto Layout, valid page navigation, and valid Instance override commands are now applied through the real reducer and asserted against the resulting document.
+- The earlier report claim was corrected to distinguish pure validation/rejection coverage from reducer-backed valid-command coverage.
+
+### Follow-up RED evidence
+
+1. Scoped reset regressions:
+
+   ```text
+   npm.cmd test -- tests/editor/properties.test.tsx -t "resets only|component action"
+   # 2 failed
+   # successful style/component actions cleared the unrelated dirty width draft
+   ```
+
+2. Instance reconciliation regressions:
+
+   ```text
+   npm.cmd test -- tests/editor/properties.test.tsx -t "synchronizes pristine Instance|repairs the Instance|reconciles only"
+   # 3 failed, 11 skipped
+   # pristine source updates were stale, an invalid target was not repaired,
+   # and a submitted override did not adopt the authoritative stored value
+   ```
+
+### Follow-up GREEN and final verification
+
+- Focused command and Properties coverage:
+
+  ```text
+  npm.cmd test -- tests/editor/propertyCommands.test.ts tests/editor/properties.test.tsx
+  # 2 files, 19 tests passed
+  ```
+
+- Required model/editor regression gate:
+
+  ```text
+  npm.cmd test -- tests/model tests/editor
+  # 12 files, 124 tests passed
+  ```
+
+- Complete repository suite:
+
+  ```text
+  npm.cmd test
+  # 18 files, 188 tests passed
+  ```
+
+- Compiler and production build:
+
+  ```text
+  npm.cmd run typecheck
+  # app and server TypeScript projects exited 0
+
+  npm.cmd run build
+  # tsc build, Vite client build (114 modules), and server build exited 0
+  ```

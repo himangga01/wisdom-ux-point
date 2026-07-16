@@ -6,11 +6,12 @@ import {
   buildDetachCommand,
   buildGeometryCommand,
   buildInstanceCommand,
+  buildOverrideCommand,
   buildPrototypeCommand,
 } from '../../src/editor/propertyCommands.js';
 import { applyCommand } from '../../src/model/reducer.js';
 import type { ComponentNode, FrameNode, InstanceNode, ProjectDocument, TextNode } from '../../src/model/types.js';
-import { rectDocument } from './fixtures.js';
+import { rectDocument, twoPageDocument } from './fixtures.js';
 
 function componentDocument(): ProjectDocument {
   const document = rectDocument();
@@ -65,33 +66,66 @@ describe('pure property command builders', () => {
   });
 
   it('builds Auto Layout and prototype commands only from valid semantic values', () => {
-    expect(buildAutoLayoutCommand(
-      'frame-1',
-      true,
-      { horizontal: 'hug', vertical: 'fixed' },
-      {
-        direction: 'vertical',
-        paddingTop: '8',
-        paddingRight: '12',
-        paddingBottom: '8',
-        paddingLeft: '12',
-        gap: '24',
-        mainAxisAlignment: 'center',
-        crossAxisAlignment: 'start',
-      },
-    )).toMatchObject({
-      type: 'batch',
-      operations: [{
-        type: 'updateNode',
-        nodeId: 'frame-1',
-        patch: { horizontalSizing: 'hug', autoLayout: { gap: 24 } },
-      }],
+    const autoLayoutDocument = rectDocument();
+    const withAutoLayout = applyCommand(
+      autoLayoutDocument,
+      buildAutoLayoutCommand(
+        'frame-1',
+        true,
+        { horizontal: 'hug', vertical: 'fixed' },
+        {
+          direction: 'vertical',
+          paddingTop: '8',
+          paddingRight: '12',
+          paddingBottom: '8',
+          paddingLeft: '12',
+          gap: '24',
+          mainAxisAlignment: 'center',
+          crossAxisAlignment: 'start',
+        },
+      ),
+    ).document;
+    expect(withAutoLayout.nodes['frame-1']).toMatchObject({
+      horizontalSizing: 'hug',
+      verticalSizing: 'fixed',
+      autoLayout: { direction: 'vertical', gap: 24, mainAxisAlignment: 'center' },
     });
 
     const document = rectDocument();
     expect(() => buildPrototypeCommand('rect-1', 'navigate', 'outside', document)).toThrow(
       '문서 페이지',
     );
+
+    const prototypeDocument = twoPageDocument();
+    const withPrototype = applyCommand(
+      prototypeDocument,
+      buildPrototypeCommand('rect-1', 'navigate', 'page-2', prototypeDocument),
+    ).document;
+    expect(withPrototype.nodes['rect-1']?.prototypeInteraction).toEqual({
+      trigger: 'click',
+      action: 'navigate',
+      destinationPageId: 'page-2',
+    });
+  });
+
+  it('applies an Instance override through the reducer', () => {
+    const document = componentDocument();
+    const instance = document.nodes['instance-1'] as InstanceNode;
+    const target = document.nodes['label-1'];
+    const withOverride = applyCommand(
+      document,
+      buildOverrideCommand(instance, target, {
+        text: '저장된 제목',
+        fill: '#123456',
+        visible: false,
+      }),
+    ).document;
+
+    expect((withOverride.nodes['instance-1'] as InstanceNode).overrides['label-1']).toEqual({
+      text: '저장된 제목',
+      fill: '#123456',
+      visible: false,
+    });
   });
 
   it('converts a Frame and creates an Instance with reducer-valid commands', () => {
