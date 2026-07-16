@@ -236,6 +236,113 @@ export const projectDocumentSchema = z
             });
           }
         }
+
+        const component = document.nodes[node.componentId];
+        if (component?.type === 'component') {
+          const descendants = new Map<string, (typeof document.nodes)[string]>();
+          const pending = [...component.children];
+          while (pending.length > 0) {
+            const descendantId = pending.pop();
+            if (descendantId === undefined || descendants.has(descendantId)) {
+              continue;
+            }
+            const descendant = document.nodes[descendantId];
+            if (descendant !== undefined) {
+              descendants.set(descendantId, descendant);
+              pending.push(...descendant.children);
+            }
+          }
+
+          for (const [masterNodeId, override] of Object.entries(node.overrides)) {
+            const target = descendants.get(masterNodeId);
+            if (target === undefined) {
+              context.addIssue({
+                code: 'custom',
+                message: `Override target ${masterNodeId} is outside component ${component.id}`,
+                path: ['nodes', nodeKey, 'overrides', masterNodeId],
+              });
+              continue;
+            }
+            if (override.text !== undefined && target.type !== 'text') {
+              context.addIssue({
+                code: 'custom',
+                message: `Text override cannot target ${target.type} node ${target.id}`,
+                path: ['nodes', nodeKey, 'overrides', masterNodeId, 'text'],
+              });
+            }
+            if (
+              override.assetId !== undefined &&
+              target.type !== 'image' &&
+              target.type !== 'svg'
+            ) {
+              context.addIssue({
+                code: 'custom',
+                message: `assetId override cannot target ${target.type} node ${target.id}`,
+                path: ['nodes', nodeKey, 'overrides', masterNodeId, 'assetId'],
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const componentVisitState = new Map<string, 'visiting' | 'visited'>();
+    const componentStack: string[] = [];
+    const reportedComponentCycles = new Set<string>();
+    const visitComponent = (componentId: string): void => {
+      const state = componentVisitState.get(componentId);
+      if (state === 'visiting') {
+        if (!reportedComponentCycles.has(componentId)) {
+          const cycleStart = componentStack.indexOf(componentId);
+          const cycle = [...componentStack.slice(Math.max(0, cycleStart)), componentId];
+          context.addIssue({
+            code: 'custom',
+            message: `Component reference cycle detected: ${cycle.join(' -> ')}`,
+            path: ['nodes', componentId, 'componentId'],
+          });
+          reportedComponentCycles.add(componentId);
+        }
+        return;
+      }
+      if (state === 'visited') {
+        return;
+      }
+
+      const component = document.nodes[componentId];
+      if (component?.type !== 'component') {
+        return;
+      }
+
+      componentVisitState.set(componentId, 'visiting');
+      componentStack.push(componentId);
+      const pending = [...component.children];
+      const visitedDescendants = new Set<string>();
+      const dependencies = new Set<string>();
+      while (pending.length > 0) {
+        const descendantId = pending.pop();
+        if (descendantId === undefined || visitedDescendants.has(descendantId)) {
+          continue;
+        }
+        visitedDescendants.add(descendantId);
+        const descendant = document.nodes[descendantId];
+        if (descendant !== undefined) {
+          if (descendant.type === 'instance') {
+            dependencies.add(descendant.componentId);
+          }
+          pending.push(...descendant.children);
+        }
+      }
+
+      for (const dependencyId of dependencies) {
+        visitComponent(dependencyId);
+      }
+      componentStack.pop();
+      componentVisitState.set(componentId, 'visited');
+    };
+
+    for (const node of Object.values(document.nodes)) {
+      if (node.type === 'component') {
+        visitComponent(node.id);
       }
     }
 

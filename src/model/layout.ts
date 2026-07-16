@@ -1,0 +1,347 @@
+import type {
+  AutoLayout,
+  ComponentNode,
+  FrameNode,
+  ProjectDocument,
+  SceneNode,
+} from './types.js';
+
+type LayoutContainer = (FrameNode | ComponentNode) & { autoLayout: AutoLayout };
+
+interface Size {
+  width: number;
+  height: number;
+}
+
+export type LayoutErrorCode =
+  | 'NODE_MISSING'
+  | 'LAYOUT_CYCLE'
+  | 'CYCLIC_MEASUREMENT'
+  | 'INVALID_GEOMETRY';
+
+export class LayoutError extends Error {
+  constructor(
+    public readonly code: LayoutErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'LayoutError';
+  }
+}
+
+function isLayoutContainer(node: SceneNode): node is LayoutContainer {
+  return (node.type === 'frame' || node.type === 'component') && node.autoLayout !== null;
+}
+
+function nodeOrThrow(document: ProjectDocument, nodeId: string): SceneNode {
+  const node = document.nodes[nodeId];
+  if (node === undefined) {
+    throw new LayoutError('NODE_MISSING', `Layout node ${nodeId} is missing`);
+  }
+  return node;
+}
+
+function assertFiniteNonnegative(value: number, label: string): void {
+  if (!Number.isFinite(value) || value < 0) {
+    throw new LayoutError('INVALID_GEOMETRY', `${label} must be finite and nonnegative`);
+  }
+}
+
+function assertFiniteGeometry(node: SceneNode): void {
+  for (const [name, value] of [
+    ['x', node.x],
+    ['y', node.y],
+    ['width', node.width],
+    ['height', node.height],
+    ['rotation', node.rotation],
+    ['opacity', node.opacity],
+    ['strokeWidth', node.strokeWidth],
+    ['cornerRadius', node.cornerRadius],
+  ] as const) {
+    const mustBeNonnegative =
+      name === 'width' ||
+      name === 'height' ||
+      name === 'strokeWidth' ||
+      name === 'cornerRadius';
+    if (
+      !Number.isFinite(value) ||
+      (mustBeNonnegative && value < 0) ||
+      (name === 'opacity' && (value < 0 || value > 1))
+    ) {
+      throw new LayoutError(
+        'INVALID_GEOMETRY',
+        `Node ${node.id} has non-finite or invalid ${name} geometry`,
+      );
+    }
+  }
+
+  if (isLayoutContainer(node)) {
+    for (const [name, value] of Object.entries(node.autoLayout)) {
+      if (typeof value === 'number') {
+        assertFiniteNonnegative(value, `Node ${node.id} Auto layout ${name}`);
+      }
+    }
+  }
+}
+
+function gapTotal(layout: AutoLayout, childCount: number): number {
+  return Math.max(0, childCount - 1) * layout.gap;
+}
+
+function measureDocument(document: ProjectDocument): Map<string, Size> {
+  const measured = new Map<string, Size>();
+  const visiting = new Set<string>();
+
+  const measureNode = (nodeId: string): Size => {
+    const cached = measured.get(nodeId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    if (visiting.has(nodeId)) {
+      throw new LayoutError('LAYOUT_CYCLE', `Layout child cycle detected at ${nodeId}`);
+    }
+
+    const node = nodeOrThrow(document, nodeId);
+    assertFiniteGeometry(node);
+    visiting.add(nodeId);
+
+    const childSizes = node.children.map((childId) => ({
+      node: nodeOrThrow(document, childId),
+      size: measureNode(childId),
+    }));
+
+    let width = node.width;
+    let height = node.height;
+
+    if (isLayoutContainer(node)) {
+      const layout = node.autoLayout;
+      const hugsMainAxis =
+        layout.direction === 'horizontal'
+          ? node.horizontalSizing === 'hug'
+          : node.verticalSizing === 'hug';
+      const hugsCrossAxis =
+        layout.direction === 'horizontal'
+          ? node.verticalSizing === 'hug'
+          : node.horizontalSizing === 'hug';
+
+      for (const child of childSizes) {
+        const childMainSizing =
+          layout.direction === 'horizontal'
+            ? child.node.horizontalSizing
+            : child.node.verticalSizing;
+        const childCrossSizing =
+          layout.direction === 'horizontal'
+            ? child.node.verticalSizing
+            : child.node.horizontalSizing;
+
+        if (hugsMainAxis && childMainSizing === 'fill') {
+          throw new LayoutError(
+            'CYCLIC_MEASUREMENT',
+            `Cyclic measurement: fill child ${child.node.id} depends on hug parent ${node.id}`,
+          );
+        }
+        if (hugsCrossAxis && childCrossSizing === 'fill') {
+          throw new LayoutError(
+            'CYCLIC_MEASUREMENT',
+            `Cyclic measurement: fill child ${child.node.id} depends on hug parent ${node.id}`,
+          );
+        }
+      }
+
+      const contentWidth =
+        layout.direction === 'horizontal'
+          ? childSizes.reduce((sum, child) => sum + child.size.width, 0) +
+            gapTotal(layout, childSizes.length)
+          : childSizes.reduce((maximum, child) => Math.max(maximum, child.size.width), 0);
+      const contentHeight =
+        layout.direction === 'vertical'
+          ? childSizes.reduce((sum, child) => sum + child.size.height, 0) +
+            gapTotal(layout, childSizes.length)
+          : childSizes.reduce((maximum, child) => Math.max(maximum, child.size.height), 0);
+
+      if (node.horizontalSizing === 'hug') {
+        width = layout.paddingLeft + contentWidth + layout.paddingRight;
+      }
+      if (node.verticalSizing === 'hug') {
+        height = layout.paddingTop + contentHeight + layout.paddingBottom;
+      }
+    }
+
+    assertFiniteNonnegative(width, `Measured width for ${node.id}`);
+    assertFiniteNonnegative(height, `Measured height for ${node.id}`);
+    node.width = width;
+    node.height = height;
+
+    const size = { width, height };
+    measured.set(nodeId, size);
+    visiting.delete(nodeId);
+    return size;
+  };
+
+  for (const nodeId of Object.keys(document.nodes)) {
+    measureNode(nodeId);
+  }
+
+  return measured;
+}
+
+function mainSize(node: SceneNode, direction: AutoLayout['direction']): number {
+  return direction === 'horizontal' ? node.width : node.height;
+}
+
+function crossSize(node: SceneNode, direction: AutoLayout['direction']): number {
+  return direction === 'horizontal' ? node.height : node.width;
+}
+
+function setMainSize(node: SceneNode, direction: AutoLayout['direction'], value: number): void {
+  if (direction === 'horizontal') {
+    node.width = value;
+  } else {
+    node.height = value;
+  }
+}
+
+function setCrossSize(node: SceneNode, direction: AutoLayout['direction'], value: number): void {
+  if (direction === 'horizontal') {
+    node.height = value;
+  } else {
+    node.width = value;
+  }
+}
+
+function mainSizing(node: SceneNode, direction: AutoLayout['direction']) {
+  return direction === 'horizontal' ? node.horizontalSizing : node.verticalSizing;
+}
+
+function crossSizing(node: SceneNode, direction: AutoLayout['direction']) {
+  return direction === 'horizontal' ? node.verticalSizing : node.horizontalSizing;
+}
+
+function assignDocument(document: ProjectDocument): void {
+  const assigned = new Set<string>();
+  const assigning = new Set<string>();
+
+  const assignNode = (nodeId: string): void => {
+    if (assigned.has(nodeId)) {
+      return;
+    }
+    if (assigning.has(nodeId)) {
+      throw new LayoutError('LAYOUT_CYCLE', `Layout child cycle detected at ${nodeId}`);
+    }
+
+    const node = nodeOrThrow(document, nodeId);
+    assigning.add(nodeId);
+
+    if (isLayoutContainer(node)) {
+      const layout = node.autoLayout;
+      const children = node.children.map((childId) => nodeOrThrow(document, childId));
+      const horizontal = layout.direction === 'horizontal';
+      const innerMain = Math.max(
+        0,
+        mainSize(node, layout.direction) -
+          (horizontal
+            ? layout.paddingLeft + layout.paddingRight
+            : layout.paddingTop + layout.paddingBottom),
+      );
+      const innerCross = Math.max(
+        0,
+        crossSize(node, layout.direction) -
+          (horizontal
+            ? layout.paddingTop + layout.paddingBottom
+            : layout.paddingLeft + layout.paddingRight),
+      );
+      const fillChildren = children.filter(
+        (child) => mainSizing(child, layout.direction) === 'fill',
+      );
+      const nonFillMain = children.reduce(
+        (sum, child) =>
+          sum + (mainSizing(child, layout.direction) === 'fill' ? 0 : mainSize(child, layout.direction)),
+        0,
+      );
+      const baseGapTotal = gapTotal(layout, children.length);
+      const fillSize =
+        fillChildren.length === 0
+          ? 0
+          : Math.max(0, innerMain - nonFillMain - baseGapTotal) / fillChildren.length;
+
+      for (const child of children) {
+        if (mainSizing(child, layout.direction) === 'fill') {
+          setMainSize(child, layout.direction, fillSize);
+        }
+        if (crossSizing(child, layout.direction) === 'fill') {
+          setCrossSize(child, layout.direction, innerCross);
+        }
+      }
+
+      const occupiedMain =
+        children.reduce((sum, child) => sum + mainSize(child, layout.direction), 0) + baseGapTotal;
+      const freeMain = Math.max(0, innerMain - occupiedMain);
+      let effectiveGap = layout.gap;
+      let mainOffset = 0;
+
+      switch (layout.mainAxisAlignment) {
+        case 'center':
+          mainOffset = freeMain / 2;
+          break;
+        case 'end':
+          mainOffset = freeMain;
+          break;
+        case 'space-between':
+          if (children.length > 1) {
+            effectiveGap += freeMain / (children.length - 1);
+          }
+          break;
+        case 'start':
+          break;
+      }
+
+      let cursor =
+        (horizontal ? layout.paddingLeft : layout.paddingTop) + mainOffset;
+      const crossStart = horizontal ? layout.paddingTop : layout.paddingLeft;
+
+      for (const child of children) {
+        const remainingCross = innerCross - crossSize(child, layout.direction);
+        const crossOffset =
+          layout.crossAxisAlignment === 'center'
+            ? remainingCross / 2
+            : layout.crossAxisAlignment === 'end'
+              ? remainingCross
+              : 0;
+
+        if (horizontal) {
+          child.x = cursor;
+          child.y = crossStart + crossOffset;
+        } else {
+          child.x = crossStart + crossOffset;
+          child.y = cursor;
+        }
+
+        assertFiniteGeometry(child);
+        cursor += mainSize(child, layout.direction) + effectiveGap;
+      }
+    }
+
+    for (const childId of node.children) {
+      assignNode(childId);
+    }
+
+    assigning.delete(nodeId);
+    assigned.add(nodeId);
+  };
+
+  for (const page of Object.values(document.pages)) {
+    for (const rootId of page.rootIds) {
+      assignNode(rootId);
+    }
+  }
+  for (const nodeId of Object.keys(document.nodes)) {
+    assignNode(nodeId);
+  }
+}
+
+export function layoutDocument(inputDocument: ProjectDocument): ProjectDocument {
+  const document = structuredClone(inputDocument);
+  measureDocument(document);
+  assignDocument(document);
+  return document;
+}

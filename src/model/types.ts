@@ -123,6 +123,41 @@ export type SceneNode =
   | ComponentNode
   | InstanceNode;
 
+export interface ResolvedBaseNode extends Omit<BaseNode, 'children'> {
+  sourceId: string;
+  children: ResolvedNode[];
+}
+
+type ResolvedNodeVariant<Node extends SceneNode> = ResolvedBaseNode &
+  Pick<Node, 'type'> &
+  Omit<Node, keyof BaseNode>;
+
+export type ResolvedNode =
+  | ResolvedNodeVariant<FrameNode>
+  | ResolvedNodeVariant<RectNode>
+  | ResolvedNodeVariant<EllipseNode>
+  | ResolvedNodeVariant<TextNode>
+  | ResolvedNodeVariant<ImageNode>
+  | ResolvedNodeVariant<SvgNode>
+  | ResolvedNodeVariant<ComponentNode>
+  | ResolvedNodeVariant<InstanceNode>;
+
+export type InspectPropertyValue = string | number | boolean | null;
+
+export interface InspectPropertyGroup {
+  id: string;
+  label: string;
+  properties: Record<string, InspectPropertyValue>;
+}
+
+export interface NodeInspection {
+  nodeId: string;
+  type: NodeType;
+  name: string;
+  groups: InspectPropertyGroup[];
+  css: string;
+}
+
 export interface DocumentPage {
   id: string;
   name: string;
