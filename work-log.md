@@ -1,5 +1,6 @@
 # Work Log
 
+- Task 7 final Unicode review added one shared well-formed identifier schema, rejects lone UTF-16 surrogates as MCP `INVALID_TOOL_INPUT` or HTTP `COMMAND_VALIDATION_ERROR` before commit, preserves emoji/Korean/opaque ID round-trip, and skips malformed legacy list entries without aborting all MCP resources. Focused 78 tests, all 277 tests, typecheck, build, and real npm stdio smoke passed.
 - Task 7 final re-review closed listed `%xx`/dot-segment/backslash ID round-trip with a canonical opaque resource codec, routed the current-document resource through the typed 8 MiB MCP projection boundary, and made dry-run use the same bounded changed-ID metadata as commit. Real loopback regressions, all 269 tests, typecheck, production build, and npm stdio smoke passed.
 - Task 7 review hardening added compact MCP projections/commands/export, service-lifetime idempotency, exactly-once resource ID decoding, a shared 1,000,000-byte command boundary with typed HTTP 413, and a real loopback export-resource E2E. Project-wide npm silence was removed in favor of `npm.cmd --silent run mcp`.
 - Independent Task 7 review closed maximum-length encoded IDs, truncated retry metadata, compact legacy projection mismatches, and permanent idempotency-cache exhaustion with focused RED/GREEN regressions.

@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto';
 
 import { z } from 'zod';
 
-import { projectDocumentSchema, sceneNodeSchema } from '../src/model/schema.js';
+import {
+  documentIdentifierSchema,
+  isWellFormedUnicode,
+  projectDocumentSchema,
+  sceneNodeSchema,
+} from '../src/model/schema.js';
 import type {
   AtomicDocumentCommand,
   DocumentCommand,
@@ -22,7 +27,7 @@ const MAX_JSON_RESPONSE_BYTES = 12 * 1024 * 1024;
 const MAX_BINARY_RESPONSE_BYTES = 50 * 1024 * 1024;
 const MAX_IDEMPOTENCY_ENTRIES = 1_000;
 
-const identifierSchema = z.string().min(1).max(256);
+const identifierSchema = documentIdentifierSchema.max(256);
 export const getDocumentSummaryInputSchema = z.object({}).strict();
 export const listNodesInputSchema = z.object({
   pageId: identifierSchema.optional(),
@@ -77,12 +82,12 @@ const documentSummarySchema = z.object({
   }).strict()),
 }).strict();
 
-const publicNodeSchema = z.object({
-  id: identifierSchema,
+const listableNodeSchema = z.object({
+  id: z.string().min(1).max(256),
   type: z.enum(['frame', 'rect', 'ellipse', 'text', 'image', 'svg', 'component', 'instance']),
   name: z.string().max(1_024),
-  parentId: identifierSchema.nullable(),
-  children: z.array(identifierSchema).max(500),
+  parentId: z.string().min(1).max(256).nullable(),
+  children: z.array(z.string().min(1).max(256)).max(500),
   x: z.number().finite(),
   y: z.number().finite(),
   width: z.number().finite().nonnegative(),
@@ -93,7 +98,7 @@ const publicNodeSchema = z.object({
 
 const listNodesResponseSchema = z.object({
   revision: z.number().int().nonnegative(),
-  nodes: z.array(publicNodeSchema).max(500),
+  nodes: z.array(listableNodeSchema).max(500),
 }).strict();
 
 const getNodeResponseSchema = z.object({
@@ -476,11 +481,24 @@ export function createMcpTools(client: LocalServiceClient): McpTools {
 
     async listNodes(input) {
       const parsed = parseInput(listNodesInputSchema, input);
-      return parseServiceResponse(
+      const result = parseServiceResponse(
         listNodesResponseSchema,
         await client.post('/api/mcp/nodes/list', parsed),
         'node list',
       );
+      return {
+        revision: result.revision,
+        nodes: result.nodes.flatMap((node) => {
+          if (!isWellFormedUnicode(node.id)) return [];
+          return [{
+            ...node,
+            parentId: node.parentId !== null && isWellFormedUnicode(node.parentId)
+              ? node.parentId
+              : null,
+            children: node.children.filter(isWellFormedUnicode),
+          }];
+        }),
+      };
     },
 
     async getNode(input) {

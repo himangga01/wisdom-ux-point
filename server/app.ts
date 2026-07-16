@@ -8,6 +8,7 @@ import { z } from 'zod';
 
 import { CommandError } from '../src/model/reducer.js';
 import { LayoutError } from '../src/model/layout.js';
+import { documentIdentifierSchema } from '../src/model/schema.js';
 import type { DocumentCommand } from '../src/model/types.js';
 import { AssetError, MAX_ASSET_BYTES, sanitizeSvgDetailed, type AssetStore } from './assets.js';
 import {
@@ -42,7 +43,27 @@ const mcpCommandRequestSchema = commandRequestSchema.extend({
   idempotencyKey: z.string().min(1).max(200).regex(/^[A-Za-z0-9._:-]+$/).optional(),
 }).strict();
 
-const mcpIdentifierSchema = z.string().min(1).max(256);
+class CommandValidationError extends Error {
+  readonly code = 'COMMAND_VALIDATION_ERROR';
+
+  constructor(readonly issues: Array<{ path: string; code: string }>) {
+    super('Public command payload does not satisfy the command contract');
+    this.name = 'CommandValidationError';
+  }
+}
+
+function parseCommandPayload<T>(schema: z.ZodType<T>, input: unknown): T {
+  const result = schema.safeParse(input);
+  if (!result.success) {
+    throw new CommandValidationError(result.error.issues.map((issue) => ({
+      path: issue.path.map(String).join('.'),
+      code: issue.code,
+    })));
+  }
+  return result.data;
+}
+
+const mcpIdentifierSchema = documentIdentifierSchema.max(256);
 const mcpNodeTypes = z.enum([
   'frame', 'rect', 'ellipse', 'text', 'image', 'svg', 'component', 'instance',
 ]);
@@ -65,20 +86,20 @@ const historyRequestSchema = z
 
 const assetImportRequestSchema = z.object({
   expectedRevision: z.coerce.number().int().nonnegative(),
-  pageId: z.string().min(1),
+  pageId: documentIdentifierSchema,
 }).strict();
 
 const figmaImportRequestSchema = z.object({
   url: z.string().min(1).max(2048),
   token: z.string().min(1).max(4096),
   expectedRevision: z.number().int().nonnegative(),
-  pageId: z.string().min(1).optional(),
+  pageId: documentIdentifierSchema.optional(),
 }).strict();
 
 const exportRequestSchema = z.object({
   expectedRevision: z.number().int().nonnegative(),
-  pageId: z.string().min(1),
-  nodeIds: z.array(z.string().min(1)).min(1).max(500).optional(),
+  pageId: documentIdentifierSchema,
+  nodeIds: z.array(documentIdentifierSchema).min(1).max(500).optional(),
   format: z.enum(['svg', 'png', 'jpg']),
 }).strict();
 
@@ -257,7 +278,7 @@ export function createApp(options: CreateAppOptions): express.Express {
   app.post(
     '/api/commands',
     asyncRoute(async (request, response) => {
-      const input = commandRequestSchema.parse(request.body);
+      const input = parseCommandPayload(commandRequestSchema, request.body);
       const result = await options.service.execute(
         input.command as DocumentCommand,
         input.expectedRevision,
@@ -273,7 +294,7 @@ export function createApp(options: CreateAppOptions): express.Express {
         response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
         return;
       }
-      const input = mcpCommandRequestSchema.parse(request.body);
+      const input = parseCommandPayload(mcpCommandRequestSchema, request.body);
       response.json(await options.service.executeMcp(
         input.command as DocumentCommand,
         input.expectedRevision,
@@ -285,7 +306,7 @@ export function createApp(options: CreateAppOptions): express.Express {
   app.post(
     '/api/commands/validate',
     asyncRoute(async (request, response) => {
-      const input = commandRequestSchema.parse(request.body);
+      const input = parseCommandPayload(commandRequestSchema, request.body);
       response.json(await options.service.validateCommand(
         input.command as DocumentCommand,
         input.expectedRevision,
@@ -300,7 +321,7 @@ export function createApp(options: CreateAppOptions): express.Express {
         response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
         return;
       }
-      const input = commandRequestSchema.parse(request.body);
+      const input = parseCommandPayload(commandRequestSchema, request.body);
       response.json(await options.service.validateMcpCommand(
         input.command as DocumentCommand,
         input.expectedRevision,
@@ -606,6 +627,14 @@ export function createApp(options: CreateAppOptions): express.Express {
     }
     if (error instanceof McpProjectionError) {
       response.status(error.status).json({ error: error.code, message: error.message });
+      return;
+    }
+    if (error instanceof CommandValidationError) {
+      response.status(400).json({
+        error: error.code,
+        message: error.message,
+        issues: error.issues,
+      });
       return;
     }
     if (

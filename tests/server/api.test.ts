@@ -103,6 +103,27 @@ describe('Local Document Service API', () => {
     await expect(repository.load()).resolves.toMatchObject({ revision: 1 });
   });
 
+  it.each(['\uD800', '\uDC00'])(
+    'rejects an isolated surrogate command ID before commit with a typed error',
+    async (invalidId) => {
+      const { app, service } = await createHarness();
+
+      const response = await request(app).post('/api/commands').send({
+        expectedRevision: 0,
+        command: {
+          type: 'createNode',
+          pageId: 'page-product',
+          node: rect(invalidId),
+        },
+      });
+
+      expect(response.status).toBe(400);
+      expect(response.body).toMatchObject({ error: 'COMMAND_VALIDATION_ERROR' });
+      expect(service.getDocument()).toMatchObject({ revision: 0 });
+      expect(service.getDocument().nodes[invalidId]).toBeUndefined();
+    },
+  );
+
   it('rejects stale revisions without mutating history', async () => {
     const { app, service } = await createHarness();
     const command = {
@@ -336,7 +357,7 @@ describe('Local Document Service API', () => {
     });
 
     expect(response.status).toBe(400);
-    expect(response.body.error).toBe('INVALID_REQUEST');
+    expect(response.body.error).toBe('COMMAND_VALIDATION_ERROR');
     expect(service.getDocument().revision).toBe(0);
   });
 
@@ -349,7 +370,7 @@ describe('Local Document Service API', () => {
     const response = await request(app).post('/api/commands').send({ expectedRevision: 0, command });
 
     expect(response.status).toBe(400);
-    expect(response.body.error).toBe('INVALID_REQUEST');
+    expect(response.body.error).toBe('COMMAND_VALIDATION_ERROR');
     expect(service.getDocument().assets).toEqual({});
   });
 

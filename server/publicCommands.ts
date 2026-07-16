@@ -1,11 +1,11 @@
 import { z } from 'zod';
 
-import { sceneNodeSchema } from '../src/model/schema.js';
+import { documentIdentifierSchema, sceneNodeSchema } from '../src/model/schema.js';
 
 export const MAX_PUBLIC_COMMAND_REQUEST_BYTES = 1_000_000;
 export const MAX_PUBLIC_TEXT_LENGTH = 100_000;
 
-const identifierSchema = z.string().min(1).max(256);
+const identifierSchema = documentIdentifierSchema.max(256);
 const finiteSchema = z.number().finite();
 const nonnegativeSchema = finiteSchema.nonnegative();
 const sizingSchema = z.enum(['fixed', 'hug', 'fill']);

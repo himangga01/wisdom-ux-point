@@ -2,6 +2,25 @@ import { z } from 'zod';
 
 import type { ProjectDocument } from './types.js';
 
+export function isWellFormedUnicode(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const codeUnit = value.charCodeAt(index);
+    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+      if (index + 1 >= value.length) return false;
+      const next = value.charCodeAt(index + 1);
+      if (next < 0xdc00 || next > 0xdfff) return false;
+      index += 1;
+    } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export const documentIdentifierSchema = z.string().min(1).refine(isWellFormedUnicode, {
+  message: 'Identifier must contain well-formed Unicode',
+});
+
 const nodeTypeSchema = z.enum([
   'frame',
   'rect',
@@ -30,7 +49,7 @@ const prototypeInteractionSchema = z.discriminatedUnion('action', [
   z.object({
     trigger: z.literal('click'),
     action: z.literal('navigate'),
-    destinationPageId: z.string().min(1),
+    destinationPageId: documentIdentifierSchema,
   }).strict(),
   z.object({
     trigger: z.literal('click'),
@@ -42,19 +61,19 @@ const importProvenanceSchema = z.object({
   source: z.enum(['local-asset', 'figma-rest-render']),
   sourceName: z.string().min(1).optional(),
   sourceUrl: z.string().url().optional(),
-  fileKey: z.string().min(1).optional(),
-  nodeId: z.string().min(1).optional(),
+  fileKey: documentIdentifierSchema.optional(),
+  nodeId: documentIdentifierSchema.optional(),
   version: z.string().min(1).optional(),
   fetchedAt: z.string().datetime({ offset: true }),
   lossWarnings: z.array(z.string().min(1)),
 }).strict();
 
 const baseNodeShape = {
-  id: z.string().min(1),
+  id: documentIdentifierSchema,
   type: nodeTypeSchema,
   name: z.string(),
-  parentId: z.string().min(1).nullable(),
-  children: z.array(z.string().min(1)),
+  parentId: documentIdentifierSchema.nullable(),
+  children: z.array(documentIdentifierSchema),
   x: z.number().finite(),
   y: z.number().finite(),
   width: z.number().finite().nonnegative(),
@@ -104,20 +123,20 @@ const textNodeSchema = z.object({
 const imageNodeSchema = z.object({
   ...baseNodeShape,
   type: z.literal('image'),
-  assetId: z.string().min(1),
+  assetId: documentIdentifierSchema,
   fit: z.enum(['fill', 'fit', 'crop']),
 }).strict();
 
 const svgNodeSchema = z.object({
   ...baseNodeShape,
   type: z.literal('svg'),
-  assetId: z.string().min(1),
+  assetId: documentIdentifierSchema,
 }).strict();
 
 const componentNodeSchema = z.object({
   ...baseNodeShape,
   type: z.literal('component'),
-  componentKey: z.string().min(1),
+  componentKey: documentIdentifierSchema,
   autoLayout: autoLayoutSchema.nullable(),
   clipContent: z.boolean().optional(),
 }).strict();
@@ -126,14 +145,14 @@ const instanceOverrideSchema = z.object({
   text: z.string().optional(),
   fill: z.string().optional(),
   visible: z.boolean().optional(),
-  assetId: z.string().min(1).optional(),
+  assetId: documentIdentifierSchema.optional(),
 }).strict();
 
 const instanceNodeSchema = z.object({
   ...baseNodeShape,
   type: z.literal('instance'),
-  componentId: z.string().min(1),
-  overrides: z.record(z.string(), instanceOverrideSchema),
+  componentId: documentIdentifierSchema,
+  overrides: z.record(documentIdentifierSchema, instanceOverrideSchema),
 }).strict();
 
 export const sceneNodeSchema = z.discriminatedUnion('type', [
@@ -148,14 +167,14 @@ export const sceneNodeSchema = z.discriminatedUnion('type', [
 ]);
 
 const documentPageSchema = z.object({
-  id: z.string().min(1),
+  id: documentIdentifierSchema,
   name: z.string(),
-  rootIds: z.array(z.string().min(1)),
+  rootIds: z.array(documentIdentifierSchema),
   flowStart: z.boolean().optional(),
 }).strict();
 
 export const assetMetadataSchema = z.object({
-  id: z.string().min(1),
+  id: documentIdentifierSchema,
   mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml']),
   size: z.number().int().nonnegative(),
   relativePath: z.string().min(1),
@@ -166,13 +185,13 @@ export const assetMetadataSchema = z.object({
 export const projectDocumentSchema = z
   .object({
     schemaVersion: z.literal(1),
-    id: z.string().min(1),
+    id: documentIdentifierSchema,
     name: z.string(),
     revision: z.number().int().nonnegative(),
-    pageOrder: z.array(z.string().min(1)),
-    pages: z.record(z.string(), documentPageSchema),
-    nodes: z.record(z.string(), sceneNodeSchema),
-    assets: z.record(z.string(), assetMetadataSchema),
+    pageOrder: z.array(documentIdentifierSchema),
+    pages: z.record(documentIdentifierSchema, documentPageSchema),
+    nodes: z.record(documentIdentifierSchema, sceneNodeSchema),
+    assets: z.record(documentIdentifierSchema, assetMetadataSchema),
   })
   .strict()
   .superRefine((document, context) => {

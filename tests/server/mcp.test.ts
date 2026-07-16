@@ -222,6 +222,20 @@ function clientFor(document = createDefaultDocument('MCP 테스트')): LocalServ
 }
 
 describe('LocalFrame MCP tools', () => {
+  it.each(['\uD800', '\uDC00'])(
+    'rejects an isolated surrogate ID as typed tool input before HTTP',
+    async (invalidId) => {
+      const client = clientFor();
+      const tools = createMcpTools(client);
+
+      await expect(tools.applyCommands({
+        expectedRevision: 0,
+        operations: [{ type: 'createNode', pageId: 'page-product', node: rect(invalidId) }],
+      })).rejects.toMatchObject({ code: 'INVALID_TOOL_INPUT' });
+      expect(client.post).not.toHaveBeenCalled();
+    },
+  );
+
   it('aligns single-node and serialized command payload limits before HTTP', async () => {
     expect(publicAtomicCommandSchema.safeParse({
       type: 'createNode',
@@ -427,7 +441,7 @@ describe('MCP dry-run service boundary', () => {
     expect(stale.status).toBe(409);
     expect(stale.body).toEqual({ error: 'REVISION_CONFLICT', currentRevision: 0 });
     expect(invalid.status).toBe(400);
-    expect(invalid.body.error).toBe('INVALID_REQUEST');
+    expect(invalid.body.error).toBe('COMMAND_VALIDATION_ERROR');
     expect(service.getDocument()).toMatchObject({ revision: 0 });
     expect(service.canUndo()).toBe(false);
   });
@@ -779,7 +793,9 @@ describe('MCP protocol registration', () => {
     const client = new Client({ name: 'localframe-opaque-uri-test', version: '1.0.0' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-    const ids = ['percent%2Fid', '..', 'folder/../node', 'back\\slash'];
+    const opaqueIds = ['percent%2Fid', '..', 'folder/../node', 'back\\slash'];
+    const readableIds = ['emoji-😀', '한글'];
+    const ids = [...opaqueIds, ...readableIds];
 
     try {
       const applied = await client.callTool({
@@ -798,7 +814,11 @@ describe('MCP protocol registration', () => {
       const listed = await client.listResources();
       for (const id of ids) {
         const resource = listed.resources.find((candidate) => candidate.name === id);
-        expect(resource?.uri).toMatch(/^localframe:\/\/nodes\/~lf1~[A-Za-z0-9_-]+$/);
+        if (opaqueIds.includes(id)) {
+          expect(resource?.uri).toMatch(/^localframe:\/\/nodes\/~lf1~[A-Za-z0-9_-]+$/);
+        } else {
+          expect(resource?.uri).toBe(`localframe://nodes/${encodeURIComponent(id)}`);
+        }
         const read = await client.readResource({ uri: resource!.uri });
         expect(JSON.parse(textResource(read.contents[0]!))).toMatchObject({ node: { id } });
       }
@@ -813,6 +833,28 @@ describe('MCP protocol registration', () => {
           error: { code: 'INVALID_TOOL_INPUT' },
         });
       }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('skips a malformed legacy identifier without aborting the resource list', async () => {
+    const document = createDefaultDocument('Legacy Unicode IDs');
+    const invalidId = 'legacy-\uD800';
+    document.nodes[invalidId] = { ...rect(invalidId), parentId: 'frame-product' };
+    document.nodes['frame-product']!.children.push(invalidId);
+    const server = createLocalFrameMcpServer(clientFor(document));
+    const client = new Client({ name: 'localframe-legacy-unicode-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const listed = await client.listResources();
+      expect(listed.resources.map((resource) => resource.uri)).toContain(
+        'localframe://nodes/frame-product',
+      );
+      expect(listed.resources.map((resource) => resource.name)).not.toContain(invalidId);
     } finally {
       await client.close();
       await server.close();

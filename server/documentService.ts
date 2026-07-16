@@ -4,7 +4,7 @@ import { createDefaultDocument } from '../src/model/factory.js';
 import { validateInvariants } from '../src/model/invariants.js';
 import { layoutDocument } from '../src/model/layout.js';
 import { applyCommand, CommandError } from '../src/model/reducer.js';
-import { parseDocument } from '../src/model/schema.js';
+import { isWellFormedUnicode, parseDocument } from '../src/model/schema.js';
 import type {
   DocumentCommand,
   DocumentPage,
@@ -192,7 +192,7 @@ function assertMcpProjectionSize<T>(value: T): T {
 }
 
 function assertMcpIdentifier(value: string, label: string): void {
-  if (value.length === 0 || value.length > 256) {
+  if (value.length === 0 || value.length > 256 || !isWellFormedUnicode(value)) {
     throw new McpProjectionError(
       'MCP_RESPONSE_TOO_LARGE',
       `${label} is outside the MCP identifier contract`,

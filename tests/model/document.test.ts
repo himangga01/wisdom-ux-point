@@ -82,6 +82,26 @@ describe('document schema', () => {
     expect(() => parseDocument(document)).toThrow(/schema version 1/i);
   });
 
+  it.each(['\uD800', '\uDC00'])(
+    'rejects an isolated UTF-16 surrogate in a canonical identifier',
+    (invalidId) => {
+      const document = createDefaultDocument('Unicode identifiers');
+      document.nodes[invalidId] = baseNode(invalidId, null) as RectNode;
+      document.pages['page-product']!.rootIds.push(invalidId);
+
+      expect(() => parseDocument(document)).toThrow(/well-formed Unicode/i);
+    },
+  );
+
+  it('accepts a valid surrogate pair in a canonical identifier', () => {
+    const document = createDefaultDocument('Unicode identifiers');
+    const emojiId = 'emoji-😀';
+    document.nodes[emojiId] = baseNode(emojiId, null) as RectNode;
+    document.pages['page-product']!.rootIds.push(emojiId);
+
+    expect(parseDocument(document).nodes[emojiId]).toMatchObject({ id: emojiId });
+  });
+
   it('rejects more than 500 nodes on one page', () => {
     const document = createDefaultDocument('상품 화면');
     const page = document.pages['page-product'];

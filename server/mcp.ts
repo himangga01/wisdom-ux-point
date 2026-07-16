@@ -4,6 +4,8 @@ import { pathToFileURL } from 'node:url';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 
+import { isWellFormedUnicode } from '../src/model/schema.js';
+
 import {
   HttpLocalServiceClient,
   McpToolError,
@@ -66,7 +68,8 @@ function requiresOpaqueIdentifier(value: string): boolean {
     segments.some((segment) => segment === '.' || segment === '..');
 }
 
-function encodeTemplateIdentifier(value: string): string {
+function encodeTemplateIdentifier(value: string): string | undefined {
+  if (!isWellFormedUnicode(value)) return undefined;
   return requiresOpaqueIdentifier(value)
     ? `${OPAQUE_IDENTIFIER_PREFIX}${Buffer.from(value, 'utf8').toString('base64url')}`
     : encodeURIComponent(value);
@@ -103,6 +106,7 @@ function decodeTemplateIdentifier(value: string | string[] | undefined): string 
   if (
     decoded.length === 0 ||
     decoded.length > 256 ||
+    !isWellFormedUnicode(decoded) ||
     (!scalar.startsWith(OPAQUE_IDENTIFIER_PREFIX) && (
       /%[0-9A-Fa-f]{2}/.test(decoded) ||
       /[\u0000-\u001f\u007f\\]/u.test(decoded) ||
@@ -205,11 +209,14 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
       list: async () => {
         const summary = await tools.getDocumentSummary({});
         return {
-          resources: summary.pages.map((page) => ({
-            uri: `localframe://pages/${encodeTemplateIdentifier(page.id)}`,
-            name: page.name || page.id,
-            mimeType: 'application/json',
-          })),
+          resources: summary.pages.flatMap((page) => {
+            const encodedId = encodeTemplateIdentifier(page.id);
+            return encodedId === undefined ? [] : [{
+              uri: `localframe://pages/${encodedId}`,
+              name: page.name || page.id,
+              mimeType: 'application/json',
+            }];
+          }),
         };
       },
     }),
@@ -236,12 +243,16 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
       list: async () => {
         const result = await tools.listNodes({});
         return {
-          resources: result.nodes.map((node) => ({
-            uri: `localframe://nodes/${encodeTemplateIdentifier(String(node.id))}`,
-            name: String(node.name || node.id),
-            description: String(node.type),
-            mimeType: 'application/json',
-          })),
+          resources: result.nodes.flatMap((node) => {
+            const nodeId = String(node.id);
+            const encodedId = encodeTemplateIdentifier(nodeId);
+            return encodedId === undefined ? [] : [{
+              uri: `localframe://nodes/${encodedId}`,
+              name: String(node.name || node.id),
+              description: String(node.type),
+              mimeType: 'application/json',
+            }];
+          }),
         };
       },
     }),
