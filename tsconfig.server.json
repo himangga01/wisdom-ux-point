@@ -14,5 +14,5 @@
     "esModuleInterop": true,
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "server/**/*.ts", "src/model/**/*.ts", "tests/server/**/*.ts"]
+  "include": ["vite.config.ts", "server/**/*.ts", "src/model/**/*.ts", "tests/server/**/*.ts", "tests/integration/**/*.ts"]
 }

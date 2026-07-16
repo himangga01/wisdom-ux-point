@@ -14,6 +14,16 @@ export interface CommandResponse {
   document: ProjectDocument;
 }
 
+export interface CommandValidationResponse {
+  revision: number;
+  changedNodeIds: string[];
+}
+
+interface CommandProjection {
+  document: ProjectDocument;
+  changedNodeIds: string[];
+}
+
 export interface RevisionEvent {
   revision: number;
   changedNodeIds: string[];
@@ -162,23 +172,30 @@ export class DocumentService {
   execute(command: DocumentCommand, expectedRevision: number): Promise<CommandResponse> {
     return this.serializeMutation(async () => {
       this.assertRevision(expectedRevision);
-      const applied = applyCommand(this.document, command);
-      const candidate = this.validateAndLayout(applied.document);
-      const changedNodeIds = [
-        ...new Set([
-          ...applied.changedNodeIds,
-          ...layoutChangedNodeIds(applied.document, candidate),
-        ]),
-      ];
+      const projection = this.project(command);
       this.past.push({
         document: cloneDocument(this.document),
-        changedNodeIds: [...changedNodeIds],
+        changedNodeIds: [...projection.changedNodeIds],
       });
       if (this.past.length > MAX_HISTORY_ENTRIES) {
         this.past.shift();
       }
       this.future.splice(0);
-      return this.commit(candidate, changedNodeIds);
+      return this.commit(projection.document, projection.changedNodeIds);
+    });
+  }
+
+  validateCommand(
+    command: DocumentCommand,
+    expectedRevision: number,
+  ): Promise<CommandValidationResponse> {
+    return this.serializeMutation(async () => {
+      this.assertRevision(expectedRevision);
+      const projection = this.project(command);
+      return {
+        revision: this.document.revision,
+        changedNodeIds: [...projection.changedNodeIds],
+      };
     });
   }
 
@@ -268,6 +285,20 @@ export class DocumentService {
       throw new Error(`Document invariant violation: ${issues[0]?.message ?? 'unknown error'}`);
     }
     return cloneDocument(validated);
+  }
+
+  private project(command: DocumentCommand): CommandProjection {
+    const applied = applyCommand(this.document, command);
+    const document = this.validateAndLayout(applied.document);
+    return {
+      document,
+      changedNodeIds: [
+        ...new Set([
+          ...applied.changedNodeIds,
+          ...layoutChangedNodeIds(applied.document, document),
+        ]),
+      ],
+    };
   }
 
   private assertRevision(expectedRevision: number): void {

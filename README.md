@@ -1,11 +1,114 @@
 # LocalFrame
 
-Figma Design의 핵심 UI 설계 흐름을 로컬에서 제공하는 독립 오픈 소스형 에디터입니다. Frame, Auto layout, Component, 간단한 Prototype, Figma 공식 API 기반 가져오기, 외부 MCP를 중심으로 구현합니다.
+LocalFrame은 Figma Design의 핵심 UI 설계 흐름을 로컬에서 제공하는 단일 사용자 에디터입니다. React SVG 캔버스, revision 기반 Local Document Service, 외부 stdio MCP가 하나의 canonical 문서를 공유합니다.
 
-현재 상태와 실행 방법은 구현이 진행되면서 이 문서에 갱신합니다.
+## 구현된 핵심 기능
 
-- 설계: `docs/superpowers/specs/2026-07-16-localframe-core-design.md`
-- 구현 계획: `docs/superpowers/plans/2026-07-16-localframe-core.md`
-- 작업 기록: `work-log.md`
+- 두 개 이상의 페이지, 무한형 pan/zoom 캔버스, 레이어 선택·순서·숨김·잠금
+- Frame, Rectangle, Ellipse, Text, Image, SVG와 이동·8방향 크기 조절·undo/redo
+- 수평/수직 Auto layout, padding·gap·정렬, fixed/hug/fill과 중첩 layout
+- 로컬 Component master, Instance override, detach
+- click navigate/back Prototype preview와 Inspect/CSS 복사
+- 안전한 SVG·PNG·JPG·WebP import, SVG·PNG·JPG export
+- Figma Design/FigJam node URL의 공식 REST render import와 provenance·손실 경고
+- 동일 HTTP Command API를 사용하는 조회·편집·export MCP 도구와 문서 리소스
 
-LocalFrame은 Figma, Inc.와 관련이 없으며 Figma의 비공개 파일 형식을 복제하지 않습니다.
+실시간 다중 사용자 협업, 고급 Pen/vector network, variants, Smart Animate, variable modes는 현재 범위가 아닙니다.
+
+## 설치와 실행
+
+Node.js 24 환경에서 다음 명령을 실행합니다.
+
+```powershell
+npm install
+npm run dev
+# editor: http://127.0.0.1:5173
+# service: http://127.0.0.1:4310
+```
+
+검증과 production build 명령은 다음과 같습니다.
+
+```powershell
+npm test
+npm run typecheck
+npm run build
+```
+
+production service는 build 후 `npm start`로 실행할 수 있습니다. 서비스와 editor는 로컬 loopback 주소만 사용합니다.
+
+## 로컬 데이터
+
+서비스의 단일 writer가 프로젝트 루트의 `workspace-data`를 관리합니다.
+
+```text
+workspace-data/
+├── document.json
+├── document.backup.json
+├── assets/
+└── exports/
+```
+
+문서 저장은 atomic replace와 마지막 정상 backup 복구를 사용합니다. asset은 SHA-256 ID로 중복 제거하며, export는 임의 경로가 아닌 `workspace-data/exports`에만 저장합니다. 이 폴더는 로컬 작업 데이터이므로 필요한 경우 별도로 백업하세요.
+
+## Figma와 파일 교환
+
+- 로컬 import: SVG, PNG, JPG/JPEG, WebP
+- 로컬 export: SVG, PNG, JPG
+- Figma link import: `figma.com/design`, `figma.com/file`, `figma.com/board`의 node URL
+- LocalFrame JSON: 서비스의 versioned canonical document
+
+Figma link import의 Personal Access Token은 요청 메모리에서만 사용하고 문서, 브라우저 저장소, 로그, MCP 응답에 저장하지 않습니다. 가져온 Figma 노드는 편집 가능한 원본 tree가 아니라 공식 REST API가 반환한 안전한 렌더 asset이며, provenance와 손실 경고를 함께 기록합니다.
+
+`.fig`, `.jam`, `.deck`은 Figma의 비공개 파일 형식이므로 직접 파싱하지 않습니다. 해당 파일은 Figma에서 연 뒤 SVG/PNG/JPG로 export하거나, node URL과 일회성 PAT로 가져오세요.
+
+## 외부 MCP 연결
+
+MCP를 사용하기 전에 Local Document Service가 `http://127.0.0.1:4310`에서 실행 중이어야 합니다.
+
+```powershell
+npm run dev
+# 별도 MCP client가 다음 명령을 실행
+npm run mcp
+```
+
+Windows MCP client 설정 예시입니다. `cwd`는 이 로컬 workspace의 절대 경로입니다.
+
+```json
+{
+  "mcpServers": {
+    "localframe": {
+      "command": "npm.cmd",
+      "args": ["run", "mcp"],
+      "cwd": "C:\\Users\\루루체\\Documents\\아이디어 1",
+      "env": {
+        "LOCALFRAME_SERVICE_URL": "http://127.0.0.1:4310"
+      }
+    }
+  }
+}
+```
+
+제공 도구:
+
+- `get_document_summary()`
+- `list_nodes({ pageId?, parentId?, types? })`
+- `get_node({ nodeId })`
+- `apply_commands({ expectedRevision, operations, dryRun?, idempotencyKey? })`
+- `export_document({ pageId?, nodeIds?, format })`
+
+제공 리소스:
+
+- `localframe://document/current`
+- `localframe://pages/{pageId}`
+- `localframe://nodes/{nodeId}`
+- `localframe://exports/{exportId}`
+
+MCP는 임의 파일 경로·URL fetch·script·raw token 입력을 받지 않으며, 직접 파일을 수정하지 않습니다. 모든 mutation은 service의 revision/validation/history 경계를 통과합니다. 서비스가 실행되지 않았으면 `SERVICE_UNAVAILABLE`과 시작 명령을 구조화해 반환합니다. Figma PAT import는 MCP에 노출하지 않습니다.
+
+## 프로젝트 문서
+
+- [핵심 설계](docs/superpowers/specs/2026-07-16-localframe-core-design.md)
+- [구현 계획](docs/superpowers/plans/2026-07-16-localframe-core.md)
+- [작업 기록](work-log.md)
+
+LocalFrame은 Figma, Inc.와 관련이 없으며 Figma의 상표·비공개 파일 형식을 복제하지 않습니다.

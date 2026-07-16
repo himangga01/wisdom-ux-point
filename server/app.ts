@@ -8,7 +8,6 @@ import { z } from 'zod';
 
 import { CommandError } from '../src/model/reducer.js';
 import { LayoutError } from '../src/model/layout.js';
-import { sceneNodeSchema } from '../src/model/schema.js';
 import type { DocumentCommand } from '../src/model/types.js';
 import { AssetError, MAX_ASSET_BYTES, sanitizeSvgDetailed, type AssetStore } from './assets.js';
 import {
@@ -24,56 +23,12 @@ import {
   ProprietaryFigmaFileError,
 } from './figma.js';
 import { ExportError, type Exporter } from './exporter.js';
-
-const nodePatchSchema = z.record(z.string(), z.unknown());
-
-const atomicCommandSchema = z.discriminatedUnion('type', [
-  z
-    .object({
-      type: z.literal('createNode'),
-      pageId: z.string().min(1),
-      node: sceneNodeSchema,
-      index: z.number().int().nonnegative().optional(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('updateNode'),
-      nodeId: z.string().min(1),
-      patch: nodePatchSchema,
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('deleteNode'),
-      nodeId: z.string().min(1),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('reorderNode'),
-      nodeId: z.string().min(1),
-      pageId: z.string().min(1),
-      parentId: z.string().min(1).nullable(),
-      index: z.number().int().nonnegative(),
-    })
-    .strict(),
-]);
-
-const documentCommandSchema = z.union([
-  atomicCommandSchema,
-  z
-    .object({
-      type: z.literal('batch'),
-      operations: z.array(atomicCommandSchema).min(1),
-    })
-    .strict(),
-]);
+import { publicDocumentCommandSchema } from './publicCommands.js';
 
 const commandRequestSchema = z
   .object({
     expectedRevision: z.number().int().nonnegative(),
-    command: documentCommandSchema,
+    command: publicDocumentCommandSchema,
   })
   .strict();
 
@@ -239,6 +194,17 @@ export function createApp(options: CreateAppOptions): express.Express {
         input.expectedRevision,
       );
       response.json(result);
+    }),
+  );
+
+  app.post(
+    '/api/commands/validate',
+    asyncRoute(async (request, response) => {
+      const input = commandRequestSchema.parse(request.body);
+      response.json(await options.service.validateCommand(
+        input.command as DocumentCommand,
+        input.expectedRevision,
+      ));
     }),
   );
 
