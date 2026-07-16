@@ -75,6 +75,8 @@ const mcpNodeListRequestSchema = z.object({
   pageId: mcpIdentifierSchema.optional(),
   parentId: mcpIdentifierSchema.nullable().optional(),
   types: z.array(mcpNodeTypes).min(1).max(8).optional(),
+  limit: z.number().int().min(1).max(500).optional(),
+  cursor: z.string().min(1).max(1_024).optional(),
 }).strict();
 const mcpNodeRequestSchema = z.object({ nodeId: mcpIdentifierSchema }).strict();
 const mcpPageRequestSchema = z.object({ pageId: mcpIdentifierSchema }).strict();
@@ -120,6 +122,20 @@ export interface CreateAppOptions {
   exporter?: Exporter;
   staticDirectory?: string;
   requestRegistry?: AsyncRequestRegistry;
+  logger?: SafeLogger;
+  requestIdFactory?: () => string;
+}
+
+export interface UnexpectedHttpErrorLog {
+  requestId: string;
+  method: string;
+  route: string;
+  status: 500;
+  stack: string;
+}
+
+export interface SafeLogger {
+  error(event: UnexpectedHttpErrorLog): void;
 }
 
 export class AsyncRequestRegistry {
@@ -144,21 +160,87 @@ export class AsyncRequestRegistry {
   }
 }
 
-export class SseClientRegistry {
-  private readonly responses = new Set<express.Response>();
+export interface SseClientRegistryOptions {
+  blockedTimeoutMs?: number;
+  maxPendingBytes?: number;
+}
 
-  add(response: express.Response): () => void {
-    this.responses.add(response);
-    return () => {
-      this.responses.delete(response);
+export interface SseClient {
+  send(frame: string): void;
+  remove(): void;
+}
+
+interface SseClientState {
+  response: express.Response;
+  blocked: boolean;
+  pending?: string;
+  timer?: ReturnType<typeof setTimeout>;
+  drain(): void;
+}
+
+export class SseClientRegistry {
+  private readonly clients = new Set<SseClientState>();
+  private readonly blockedTimeoutMs: number;
+  private readonly maxPendingBytes: number;
+
+  constructor(options: SseClientRegistryOptions = {}) {
+    this.blockedTimeoutMs = Math.max(10, Math.min(options.blockedTimeoutMs ?? 10_000, 60_000));
+    this.maxPendingBytes = Math.max(1_024, Math.min(options.maxPendingBytes ?? 128 * 1_024, 1024 * 1024));
+  }
+
+  add(response: express.Response): SseClient {
+    const state: SseClientState = {
+      response,
+      blocked: false,
+      drain: () => {
+        if (!this.clients.has(state)) return;
+        state.blocked = false;
+        if (state.timer !== undefined) clearTimeout(state.timer);
+        state.timer = undefined;
+        const pending = state.pending;
+        state.pending = undefined;
+        if (pending !== undefined) send(pending);
+      },
     };
+    const remove = (): void => {
+      if (!this.clients.delete(state)) return;
+      if (state.timer !== undefined) clearTimeout(state.timer);
+      state.timer = undefined;
+      state.pending = undefined;
+      response.off('drain', state.drain);
+    };
+    const close = (): void => {
+      remove();
+      if (!response.writableEnded && !response.destroyed) response.end();
+    };
+    const markBlocked = (): void => {
+      state.blocked = true;
+      response.once('drain', state.drain);
+      state.timer = setTimeout(close, this.blockedTimeoutMs);
+    };
+    const send = (frame: string): void => {
+      if (!this.clients.has(state) || response.destroyed || response.closed) return;
+      if (Buffer.byteLength(frame, 'utf8') > this.maxPendingBytes) {
+        close();
+        return;
+      }
+      if (state.blocked) {
+        state.pending = frame;
+        return;
+      }
+      if (!response.write(frame)) markBlocked();
+    };
+    this.clients.add(state);
+    return { send, remove };
   }
 
   closeAll(): void {
-    for (const response of this.responses) {
-      response.end();
+    for (const state of [...this.clients]) {
+      if (state.timer !== undefined) clearTimeout(state.timer);
+      state.response.off('drain', state.drain);
+      this.clients.delete(state);
+      if (!state.response.writableEnded && !state.response.destroyed) state.response.end();
     }
-    this.responses.clear();
   }
 }
 
@@ -253,6 +335,11 @@ export function createApp(options: CreateAppOptions): express.Express {
     });
   }
   const sseClients = options.sseClients ?? new SseClientRegistry();
+  const logger = options.logger ?? {
+    error: (event: UnexpectedHttpErrorLog): void => {
+      process.stderr.write(`${JSON.stringify(event)}\n`);
+    },
+  };
   const allowedHosts = new Set(
     (options.allowedHosts ?? ['127.0.0.1', 'localhost', '::1'])
       .map((host) => normalizedHost(host) ?? host.toLowerCase()),
@@ -310,6 +397,8 @@ export function createApp(options: CreateAppOptions): express.Express {
   app.get('/api/status', (_request, response) => {
     response.json({
       revision: options.service.getDocument().revision,
+      canUndo: options.service.canUndo(),
+      canRedo: options.service.canRedo(),
       recovery: options.service.getRecoveryStatus(),
     });
   });
@@ -472,6 +561,7 @@ export function createApp(options: CreateAppOptions): express.Express {
   app.get('/api/events', (request, response) => {
     let cleaned = false;
     let removeClient = (): void => undefined;
+    let sendEvent = (_frame: string): void => undefined;
     let unsubscribe = (): void => undefined;
     const cleanup = (): void => {
       if (cleaned) return;
@@ -496,14 +586,16 @@ export function createApp(options: CreateAppOptions): express.Express {
       cleanup();
       return;
     }
-    removeClient = sseClients.add(response);
+    const client = sseClients.add(response);
+    removeClient = client.remove;
+    sendEvent = client.send;
     if (cleaned || request.destroyed || response.destroyed || response.closed) {
       removeClient();
       return;
     }
     const subscribed = options.service.subscribe((event) => {
       if (cleaned || response.destroyed || response.closed) return;
-      response.write(`id: ${event.revision}\nevent: revision\ndata: ${JSON.stringify(event)}\n\n`);
+      sendEvent(`id: ${event.revision}\nevent: revision\ndata: ${JSON.stringify(event)}\n\n`);
     });
     if (cleaned || request.destroyed || response.destroyed || response.closed) {
       subscribed();
@@ -580,6 +672,7 @@ export function createApp(options: CreateAppOptions): express.Express {
           const result = await options.service.execute(
             createImportedAssetCommand({
               asset,
+              document: options.service.getDocumentAtRevision(input.expectedRevision),
               pageId,
               nodeId,
               name: request.file.originalname,
@@ -874,7 +967,24 @@ export function createApp(options: CreateAppOptions): express.Express {
       });
       return;
     }
-    response.status(500).json({ error: 'INTERNAL_ERROR' });
+    let requestId: string;
+    try {
+      const candidate = (options.requestIdFactory ?? randomUUID)();
+      requestId = /^[A-Za-z0-9._:-]{1,128}$/.test(candidate) ? candidate : randomUUID();
+    } catch {
+      requestId = randomUUID();
+    }
+    const stack = error instanceof Error && typeof error.stack === 'string'
+      ? error.stack.split(/\r?\n/).slice(1).join('\n') || error.name
+      : 'Non-Error thrown value';
+    const route = typeof request.route?.path === 'string' ? request.route.path : request.path;
+    try {
+      logger.error({ requestId, method: request.method, route, status: 500, stack });
+    } catch {
+      // Observability must never replace the safe client response.
+    }
+    response.set('X-Request-ID', requestId);
+    response.status(500).json({ error: 'INTERNAL_ERROR', requestId });
   };
   app.use(errorHandler);
 

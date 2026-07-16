@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { inspectNode } from '../model/inspect.js';
+import { resolveNode } from '../model/components.js';
 import type {
   AutoLayout,
   DocumentCommand,
@@ -16,6 +17,8 @@ import {
   buildComponentCommand,
   buildDetachCommand,
   buildGeometryCommand,
+  buildInstanceAppearanceCommand,
+  buildInstanceGeometryCommand,
   buildInstanceCommand,
   buildOverrideCommand,
   buildPrototypeCommand,
@@ -59,21 +62,25 @@ function SelectedProperties({
   const [awaitingReconcile, setAwaitingReconcile] = useState(false);
   const submittedRevision = useRef<number | null>(null);
   const pendingReset = useRef<(() => void) | null>(null);
+  const resolvedRoot = useMemo(
+    () => node.type === 'instance' ? resolveNode(document, node.id) : node,
+    [document, node],
+  );
   const geometrySource = useMemo(() => ({
     x: String(node.x),
     y: String(node.y),
-    width: String(node.width),
-    height: String(node.height),
+    width: String(resolvedRoot.width),
+    height: String(resolvedRoot.height),
     rotation: String(node.rotation),
-  }), [node]);
+  }), [node, resolvedRoot.height, resolvedRoot.width]);
   const [geometry, setGeometry, resetGeometry] = usePropertyDraft(geometrySource);
   const appearanceSource = useMemo(() => ({
-    fill: node.fill,
-    stroke: node.stroke,
-    strokeWidth: String(node.strokeWidth),
-    opacity: String(node.opacity),
-    cornerRadius: String(node.cornerRadius),
-  }), [node]);
+    fill: resolvedRoot.fill,
+    stroke: resolvedRoot.stroke,
+    strokeWidth: String(resolvedRoot.strokeWidth),
+    opacity: String(resolvedRoot.opacity),
+    cornerRadius: String(resolvedRoot.cornerRadius),
+  }), [resolvedRoot]);
   const [appearance, setAppearance, resetAppearance] = usePropertyDraft(appearanceSource);
   const sizingSource = useMemo(() => ({
     horizontal: node.horizontalSizing,
@@ -188,14 +195,18 @@ function SelectedProperties({
 
   const applyGeometry = (): void => {
     void submit(
-      () => buildGeometryCommand(node.id, geometry, { includePosition: !isAutoLayoutChild }),
+      () => node.type === 'instance'
+        ? buildInstanceGeometryCommand(node, geometry, { includePosition: !isAutoLayoutChild })
+        : buildGeometryCommand(node.id, geometry, { includePosition: !isAutoLayoutChild }),
       () => resetGeometry(draftSources.current.geometry),
     );
   };
 
   const applyAppearance = (): void => {
     void submit(
-      () => buildAppearanceCommand(node.id, appearance),
+      () => node.type === 'instance'
+        ? buildInstanceAppearanceCommand(node, appearance)
+        : buildAppearanceCommand(node.id, appearance),
       () => resetAppearance(draftSources.current.appearance),
     );
   };

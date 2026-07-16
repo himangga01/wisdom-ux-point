@@ -10,10 +10,14 @@ export interface RevisionEvent {
   revision: number;
   changedNodeIds: string[];
   kind?: 'snapshot' | 'commit';
+  canUndo?: boolean;
+  canRedo?: boolean;
 }
 
 export interface ServiceStatus {
   revision: number;
+  canUndo?: boolean;
+  canRedo?: boolean;
   recovery: {
     state: 'clean' | 'recovered-from-backup' | 'started-fresh-after-corruption';
     message: string;

@@ -14,6 +14,26 @@ import { WorkspaceStorageCoordinator } from './storageQuota.js';
 export const LOOPBACK_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4310;
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+export const DEFAULT_STARTUP_TIMEOUT_MS = 10_000;
+
+export class ServerStartupError extends Error {
+  readonly code: string = 'SERVER_STARTUP_FAILED';
+
+  constructor(readonly phase: string, options?: ErrorOptions) {
+    super(`LocalFrame startup phase ${phase} failed.`, options);
+    this.name = 'ServerStartupError';
+  }
+}
+
+export class ServerStartupTimeoutError extends ServerStartupError {
+  override readonly code = 'SERVER_STARTUP_TIMEOUT';
+
+  constructor(readonly timeoutMs: number, phase: string) {
+    super(phase);
+    this.name = 'ServerStartupTimeoutError';
+    this.message = `LocalFrame startup phase ${phase} exceeded the ${timeoutMs} ms deadline.`;
+  }
+}
 
 export class ServerShutdownTimeoutError extends Error {
   readonly code = 'SERVER_SHUTDOWN_TIMEOUT';
@@ -34,6 +54,7 @@ export interface StartLocalFrameServerOptions {
   editorOrigin?: string;
   staticDirectory?: string;
   shutdownTimeoutMs?: number;
+  startupTimeoutMs?: number;
 }
 
 export interface RunningLocalFrameServer {
@@ -111,27 +132,130 @@ function waitForShutdownPhase<T>(
   });
 }
 
+function runStartupPhase<T>(
+  phase: string,
+  beginOperation: () => Promise<T>,
+  deadline: number,
+  timeoutMs: number,
+): Promise<T> {
+  const remainingMs = deadline - performance.now();
+  if (remainingMs <= 0) {
+    return Promise.reject(new ServerStartupTimeoutError(timeoutMs, phase));
+  }
+  let operation: Promise<T>;
+  try {
+    operation = beginOperation();
+  } catch (error) {
+    return Promise.reject(new ServerStartupError(phase, { cause: error }));
+  }
+  return new Promise<T>((resolveOperation, rejectOperation) => {
+    let settled = false;
+    const finish = (settle: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      settle();
+    };
+    const timer = setTimeout(() => {
+      finish(() => rejectOperation(new ServerStartupTimeoutError(timeoutMs, phase)));
+    }, Math.ceil(remainingMs));
+    void operation.then(
+      (value) => finish(() => resolveOperation(value)),
+      (error: unknown) => finish(() => rejectOperation(
+        error instanceof ServerStartupError
+          ? error
+          : new ServerStartupError(phase, { cause: error }),
+      )),
+    );
+  });
+}
+
 export async function startLocalFrameServer(
   options: StartLocalFrameServerOptions = {},
 ): Promise<RunningLocalFrameServer> {
   const workspaceDirectory = resolve(
     options.workspaceDirectory ?? resolve(process.cwd(), 'workspace-data'),
   );
-  await Promise.all([
-    mkdir(resolve(workspaceDirectory, 'assets'), { recursive: true }),
-    mkdir(resolve(workspaceDirectory, 'exports'), { recursive: true }),
-  ]);
-  const storage = new WorkspaceStorageCoordinator(workspaceDirectory);
-  await storage.cleanupOrphanedAtomicTemps();
+  const startupTimeoutMs = Math.max(
+    10,
+    Math.min(options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS, 60_000),
+  );
+  const startupDeadline = performance.now() + startupTimeoutMs;
+  let service: DocumentService | undefined;
+  let server: Server | undefined;
+  let startupCleanupStarted = false;
+  const cleanupStartup = async (): Promise<void> => {
+    if (startupCleanupStarted) return;
+    startupCleanupStarted = true;
+    if (server !== undefined) {
+      try {
+        server.closeAllConnections();
+        await new Promise<void>((resolveClose) => {
+          try {
+            server!.close(() => resolveClose());
+          } catch {
+            resolveClose();
+          }
+        });
+      } catch {
+        // Best-effort idempotent cleanup; the startup error remains authoritative.
+      }
+    }
+    await service?.close().catch(() => undefined);
+  };
 
-  const repository = new JsonRepository(workspaceDirectory);
-  const service = await DocumentService.open(repository);
+  try {
+    await runStartupPhase('directory-setup', () => Promise.all([
+      mkdir(resolve(workspaceDirectory, 'assets'), { recursive: true }),
+      mkdir(resolve(workspaceDirectory, 'exports'), { recursive: true }),
+    ]).then(() => undefined), startupDeadline, startupTimeoutMs);
+  } catch (error) {
+    await cleanupStartup();
+    throw error;
+  }
+  const storage = new WorkspaceStorageCoordinator(workspaceDirectory);
+  try {
+    await runStartupPhase(
+      'atomic-temp-cleanup',
+      () => storage.cleanupOrphanedAtomicTemps(),
+      startupDeadline,
+      startupTimeoutMs,
+    );
+    const repository = new JsonRepository(workspaceDirectory);
+    service = await runStartupPhase(
+      'repository-open',
+      () => DocumentService.open(repository).then(async (openedService) => {
+        if (startupCleanupStarted) await openedService.close();
+        else service = openedService;
+        return openedService;
+      }),
+      startupDeadline,
+      startupTimeoutMs,
+    );
+  } catch (error) {
+    await cleanupStartup();
+    throw error;
+  }
+  const activeService = service;
+  if (activeService === undefined) {
+    throw new ServerStartupError('repository-open');
+  }
   const assetStore = new AssetStore(workspaceDirectory, storage);
   try {
-    await assetStore.collectGarbage(service.getRetainedAssetIds());
-    await assetStore.waitForLeaseCleanup();
+    await runStartupPhase(
+      'asset-garbage-collection',
+      () => assetStore.collectGarbage(activeService.getRetainedAssetIds()),
+      startupDeadline,
+      startupTimeoutMs,
+    );
+    await runStartupPhase(
+      'asset-lease-cleanup',
+      () => assetStore.waitForLeaseCleanup(),
+      startupDeadline,
+      startupTimeoutMs,
+    );
   } catch (error) {
-    await service.close().catch(() => undefined);
+    await cleanupStartup();
     throw error;
   }
   const exporter = new Exporter(workspaceDirectory, assetStore);
@@ -147,7 +271,7 @@ export async function startLocalFrameServer(
     development ? 'http://127.0.0.1:5173' : `http://${LOOPBACK_HOST}:${port}`
   );
   const app = createApp({
-    service,
+    service: activeService,
     assetStore,
     exporter,
     requestRegistry,
@@ -158,15 +282,16 @@ export async function startLocalFrameServer(
     allowedOrigins: [editorOrigin],
     staticDirectory: options.staticDirectory ?? (development ? undefined : resolve(process.cwd(), 'dist')),
   });
-  const server = app.listen(port, LOOPBACK_HOST);
+  server = app.listen(port, LOOPBACK_HOST);
+  const activeServer = server;
 
   try {
-    await new Promise<void>((resolveListening, reject) => {
-      server.once('listening', resolveListening);
-      server.once('error', reject);
-    });
+    await runStartupPhase('listen', () => new Promise<void>((resolveListening, reject) => {
+      activeServer.once('listening', resolveListening);
+      activeServer.once('error', reject);
+    }), startupDeadline, startupTimeoutMs);
   } catch (error) {
-    await service.close();
+    await cleanupStartup();
     throw error;
   }
 
@@ -181,7 +306,7 @@ export async function startLocalFrameServer(
     const errors: unknown[] = [];
     if (!httpShutdownStarted) {
       httpShutdownStarted = true;
-      httpShutdown = closeServer(server, shutdownTimeoutMs);
+      httpShutdown = closeServer(activeServer, shutdownTimeoutMs);
       void httpShutdown.catch(() => undefined);
     }
     if (!sseClosed) {
@@ -193,7 +318,7 @@ export async function startLocalFrameServer(
       }
     }
     try {
-      server.closeIdleConnections();
+      activeServer.closeIdleConnections();
     } catch (error) {
       errors.push(error);
     }
@@ -235,7 +360,7 @@ export async function startLocalFrameServer(
     }
     try {
       await waitForShutdownPhase(
-        () => service.close(),
+        () => activeService.close(),
         deadline,
         shutdownTimeoutMs,
         'service-close',
@@ -249,8 +374,8 @@ export async function startLocalFrameServer(
   };
 
   return {
-    server,
-    service,
+    server: activeServer,
+    service: activeService,
     assetStore,
     close() {
       if (closePromise !== undefined) return closePromise;

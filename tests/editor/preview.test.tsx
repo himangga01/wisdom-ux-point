@@ -119,6 +119,30 @@ function clippedInstanceDocument(): ProjectDocument {
 afterEach(cleanup);
 
 describe('prototype preview', () => {
+  it('renders only each page designated start root across navigation', async () => {
+    const document = prototypeDocument();
+    const alternateA = structuredClone(document.nodes['frame-a'] as FrameNode);
+    alternateA.id = 'frame-a-alt';
+    alternateA.name = '숨겨진 A 루트';
+    alternateA.children = [];
+    const alternateB = structuredClone(document.nodes['frame-b'] as FrameNode);
+    alternateB.id = 'frame-b-alt';
+    alternateB.name = '숨겨진 B 루트';
+    alternateB.children = [];
+    document.nodes[alternateA.id] = alternateA;
+    document.nodes[alternateB.id] = alternateB;
+    document.pages['page-a']!.rootIds.push(alternateA.id);
+    document.pages['page-a']!.flowStartNodeId = 'frame-a';
+    document.pages['page-b']!.rootIds.push(alternateB.id);
+    document.pages['page-b']!.flowStartNodeId = 'frame-b';
+
+    render(<Preview document={document} startPageId="page-a" onClose={() => {}} />);
+
+    expect(screen.queryByTestId('node-frame-a-alt')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByTestId('preview-hotspot'));
+    expect(screen.getByTestId('node-frame-b')).toBeInTheDocument();
+    expect(screen.queryByTestId('node-frame-b-alt')).not.toBeInTheDocument();
+  });
   it('focuses inside, traps Tab, and closes with Escape', async () => {
     const onClose = vi.fn();
     render(<Preview document={prototypeDocument()} startPageId="page-a" onClose={onClose} />);

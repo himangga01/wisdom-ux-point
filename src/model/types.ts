@@ -119,10 +119,23 @@ export interface InstanceOverride {
   assetId?: string;
 }
 
+export interface InstanceRootOverride {
+  width?: number;
+  height?: number;
+  visible?: boolean;
+  opacity?: number;
+  fill?: string;
+  stroke?: string;
+  strokeWidth?: number;
+  cornerRadius?: number;
+}
+
 export interface InstanceNode extends BaseNode {
   type: 'instance';
   componentId: string;
   overrides: Record<string, InstanceOverride>;
+  /** Present on normalized documents; absent only while accepting legacy schema-v1 input. */
+  rootOverrides?: InstanceRootOverride;
 }
 
 export type SceneNode =
@@ -175,6 +188,7 @@ export interface DocumentPage {
   name: string;
   rootIds: string[];
   flowStart?: boolean;
+  flowStartNodeId?: string;
 }
 
 export interface AssetMetadata {
@@ -212,6 +226,7 @@ export type NodePatch = Partial<
     componentKey: string;
     componentId: string;
     overrides: Record<string, InstanceOverride>;
+    rootOverrides: InstanceRootOverride;
   }
 >;
 
@@ -262,6 +277,7 @@ export interface UpdatePageCommand {
   patch: {
     name?: string;
     flowStart?: boolean;
+    flowStartNodeId?: string | null;
   };
 }
 

@@ -36,6 +36,8 @@ export const listNodesInputSchema = z.object({
   types: z.array(z.enum([
     'frame', 'rect', 'ellipse', 'text', 'image', 'svg', 'component', 'instance',
   ])).min(1).max(8).optional(),
+  limit: z.number().int().min(1).max(500).optional(),
+  cursor: z.string().min(1).max(1_024).optional(),
 }).strict();
 export const getNodeInputSchema = z.object({ nodeId: identifierSchema }).strict();
 export const applyCommandsInputSchema = z.object({
@@ -100,6 +102,7 @@ const listableNodeSchema = z.object({
 const listNodesResponseSchema = z.object({
   revision: z.number().int().nonnegative(),
   nodes: z.array(listableNodeSchema).max(500),
+  nextCursor: z.string().min(1).max(1_024).optional(),
 }).strict();
 
 const getNodeResponseSchema = z.object({
@@ -137,7 +140,13 @@ export type McpToolErrorCode =
   | 'PERSISTENCE_FAILED'
   | 'WORKSPACE_QUOTA_EXCEEDED'
   | 'MCP_RESOURCE_NOT_FOUND'
-  | 'MCP_RESPONSE_TOO_LARGE';
+  | 'MCP_RESPONSE_TOO_LARGE'
+  | 'INVALID_MCP_CURSOR'
+  | 'INVALID_EXPORT'
+  | 'EXPORT_LIMIT_EXCEEDED'
+  | 'EXPORT_TOO_LARGE'
+  | 'EXPORT_NOT_FOUND'
+  | 'EXPORT_ABORTED';
 
 export class McpToolError extends Error {
   constructor(
@@ -168,6 +177,7 @@ export interface LocalServiceClient {
 export interface HttpLocalServiceClientOptions {
   fetch?: typeof fetch;
   timeoutMs?: number;
+  startCommand?: 'npm run dev' | 'npm start';
 }
 
 function serviceUrl(input: string): URL {
@@ -228,6 +238,7 @@ export class HttpLocalServiceClient implements LocalServiceClient {
   private readonly baseUrl: URL;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly startCommand: 'npm run dev' | 'npm start';
 
   constructor(
     baseUrl = DEFAULT_SERVICE_URL,
@@ -236,6 +247,7 @@ export class HttpLocalServiceClient implements LocalServiceClient {
     this.baseUrl = serviceUrl(baseUrl);
     this.fetchImpl = options.fetch ?? fetch;
     this.timeoutMs = Math.max(100, Math.min(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 60_000));
+    this.startCommand = options.startCommand ?? 'npm run dev';
   }
 
   get(path: string): Promise<unknown> {
@@ -316,8 +328,11 @@ export class HttpLocalServiceClient implements LocalServiceClient {
         const publicCodes: ReadonlySet<McpToolErrorCode> = new Set([
           'IDEMPOTENCY_CONFLICT', 'REVISION_CONFLICT', 'PERSISTENCE_FAILED',
           'WORKSPACE_QUOTA_EXCEEDED', 'MCP_RESOURCE_NOT_FOUND', 'MCP_RESPONSE_TOO_LARGE',
+          'INVALID_MCP_CURSOR',
           'NODE_NOT_FOUND', 'PAGE_NOT_FOUND', 'PAGE_ALREADY_EXISTS', 'LAST_PAGE_REQUIRED',
           'NODE_ALREADY_EXISTS', 'NODE_LOCKED', 'INVALID_COMMAND', 'INVALID_DOCUMENT',
+          'INVALID_EXPORT', 'EXPORT_LIMIT_EXCEEDED', 'EXPORT_TOO_LARGE', 'EXPORT_NOT_FOUND',
+          'EXPORT_ABORTED',
         ]);
         const code = typeof serviceCode === 'string' &&
           publicCodes.has(serviceCode as McpToolErrorCode)
@@ -342,8 +357,8 @@ export class HttpLocalServiceClient implements LocalServiceClient {
   private unavailableError(): McpToolError {
     return new McpToolError(
       'SERVICE_UNAVAILABLE',
-      'LocalFrame 문서 서비스에 연결할 수 없습니다. 먼저 npm run dev를 실행하세요.',
-      { serviceUrl: this.baseUrl.origin, startCommand: 'npm run dev' },
+      `LocalFrame 문서 서비스에 연결할 수 없습니다. 먼저 ${this.startCommand}를 실행하세요.`,
+      { serviceUrl: this.baseUrl.origin, startCommand: this.startCommand },
     );
   }
 
@@ -465,7 +480,11 @@ interface IdempotencyEntry {
 
 export interface McpTools {
   getDocumentSummary(input: unknown): Promise<DocumentSummary>;
-  listNodes(input: unknown): Promise<{ revision: number; nodes: Record<string, unknown>[] }>;
+  listNodes(input: unknown): Promise<{
+    revision: number;
+    nodes: Record<string, unknown>[];
+    nextCursor?: string;
+  }>;
   getNode(input: unknown): Promise<{ revision: number; node: SceneNode }>;
   applyCommands(input: unknown): Promise<ApplyCommandsResult>;
   exportDocument(input: unknown): Promise<McpExportResult>;
@@ -513,6 +532,7 @@ export function createMcpTools(client: LocalServiceClient): McpTools {
       );
       return {
         revision: result.revision,
+        ...(result.nextCursor === undefined ? {} : { nextCursor: result.nextCursor }),
         nodes: result.nodes.flatMap((node) => {
           if (!isWellFormedUnicode(node.id)) return [];
           return [{

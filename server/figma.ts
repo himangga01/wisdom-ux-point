@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 
-import type { AssetMetadata, ImportProvenance, SceneNode } from '../src/model/types.js';
+import type {
+  AssetMetadata,
+  ImportProvenance,
+  ProjectDocument,
+  SceneNode,
+} from '../src/model/types.js';
 import { MAX_ASSET_BYTES, type AssetStore } from './assets.js';
 import type { CommandResponse, DocumentService } from './documentService.js';
 
@@ -42,6 +47,7 @@ export class ProprietaryFigmaFileError extends Error {
 
 export interface ImportedAssetNodeOptions {
   asset: AssetMetadata;
+  document: ProjectDocument;
   pageId: string;
   nodeId: string;
   name: string;
@@ -50,14 +56,59 @@ export interface ImportedAssetNodeOptions {
   provenance: ImportProvenance;
 }
 
+const IMPORT_ORIGIN = 40;
+const IMPORT_GAP = 24;
+const MAX_IMPORT_COORDINATE = 1_000_000;
+const MAX_IMPORT_PLACEMENT_CANDIDATES = 10_000;
+
+function findImportPlacement(
+  document: ProjectDocument,
+  pageId: string,
+  width: number,
+  height: number,
+): { x: number; y: number } {
+  const page = document.pages[pageId];
+  if (page === undefined) {
+    throw new FigmaImportError('PAGE_NOT_FOUND', `Page ${pageId} was not found`, 404);
+  }
+  const occupied = page.rootIds.flatMap((nodeId) => {
+    const node = document.nodes[nodeId];
+    return node === undefined ? [] : [{ x: node.x, y: node.y, width: node.width, height: node.height }];
+  });
+  const stepX = Math.max(1, width) + IMPORT_GAP;
+  const stepY = Math.max(1, height) + IMPORT_GAP;
+  const columns = Math.max(1, Math.floor((MAX_IMPORT_COORDINATE - IMPORT_ORIGIN) / stepX) + 1);
+  for (let index = 0; index < MAX_IMPORT_PLACEMENT_CANDIDATES; index += 1) {
+    const x = IMPORT_ORIGIN + (index % columns) * stepX;
+    const y = IMPORT_ORIGIN + Math.floor(index / columns) * stepY;
+    if (x > MAX_IMPORT_COORDINATE || y > MAX_IMPORT_COORDINATE) break;
+    const overlaps = occupied.some((box) =>
+      x < box.x + box.width && x + width > box.x &&
+      y < box.y + box.height && y + height > box.y,
+    );
+    if (!overlaps) return { x, y };
+  }
+  throw new FigmaImportError(
+    'IMPORT_PLACEMENT_UNAVAILABLE',
+    '가져온 자산을 배치할 빈 공간을 찾지 못했습니다.',
+    409,
+  );
+}
+
 export function createImportedAssetCommand(options: ImportedAssetNodeOptions) {
+  const position = findImportPlacement(
+    options.document,
+    options.pageId,
+    options.width,
+    options.height,
+  );
   const common = {
     id: options.nodeId,
     name: options.name,
     parentId: null,
     children: [],
-    x: 40,
-    y: 40,
+    x: position.x,
+    y: position.y,
     width: options.width,
     height: options.height,
     rotation: 0,
@@ -556,6 +607,7 @@ export async function importFigmaRender(
     const response = await dependencies.service.execute(
       createImportedAssetCommand({
         asset,
+        document: dependencies.service.getDocumentAtRevision(input.expectedRevision),
         pageId,
         nodeId,
         name: typeof nodeMetadata.name === 'string' && nodeMetadata.name !== ''

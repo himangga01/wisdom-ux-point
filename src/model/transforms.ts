@@ -5,7 +5,7 @@ export interface Point {
   y: number;
 }
 
-interface AffineTransform {
+export interface AffineTransform {
   a: number;
   b: number;
   c: number;
@@ -72,7 +72,7 @@ function invert(transform: AffineTransform): AffineTransform {
   };
 }
 
-function parentWorldTransform(
+export function parentWorldTransform(
   document: ProjectDocument,
   parentId: string | null,
 ): AffineTransform {
@@ -90,6 +90,15 @@ function parentWorldTransform(
     (world, node) => multiply(world, nodeTransform(node)),
     identity,
   );
+}
+
+/** Serializes the complete future-parent coordinate system for an SVG transform. */
+export function parentWorldTransformMatrix(
+  document: ProjectDocument,
+  parentId: string | null,
+): string {
+  const transform = parentWorldTransform(document, parentId);
+  return `matrix(${transform.a} ${transform.b} ${transform.c} ${transform.d} ${transform.e} ${transform.f})`;
 }
 
 /** Maps a page/world point into the local coordinate system of a future parent. */

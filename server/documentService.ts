@@ -32,6 +32,8 @@ export const MAX_MCP_CHANGED_NODE_IDS = 500;
 export interface CommandResponse {
   revision: number;
   changedNodeIds: string[];
+  canUndo: boolean;
+  canRedo: boolean;
   document: ProjectDocument;
 }
 
@@ -78,6 +80,8 @@ export interface McpNodeFilters {
   pageId?: string;
   parentId?: string | null;
   types?: NodeType[];
+  limit?: number;
+  cursor?: string;
 }
 
 interface McpIdempotencyEntry {
@@ -94,6 +98,8 @@ export interface RevisionEvent {
   revision: number;
   changedNodeIds: string[];
   kind: 'snapshot' | 'commit';
+  canUndo: boolean;
+  canRedo: boolean;
 }
 
 export interface DocumentServiceOptions {
@@ -168,14 +174,18 @@ export class RequestAbortedError extends Error {
 }
 
 export class McpProjectionError extends Error {
-  readonly code: 'MCP_RESOURCE_NOT_FOUND' | 'MCP_RESPONSE_TOO_LARGE';
-  readonly status: 404 | 413;
+  readonly code: 'MCP_RESOURCE_NOT_FOUND' | 'MCP_RESPONSE_TOO_LARGE' | 'INVALID_MCP_CURSOR';
+  readonly status: 400 | 404 | 413;
 
   constructor(code: McpProjectionError['code'], message: string) {
     super(message);
     this.name = 'McpProjectionError';
     this.code = code;
-    this.status = code === 'MCP_RESOURCE_NOT_FOUND' ? 404 : 413;
+    this.status = code === 'MCP_RESOURCE_NOT_FOUND'
+      ? 404
+      : code === 'INVALID_MCP_CURSOR'
+        ? 400
+        : 413;
   }
 }
 
@@ -212,10 +222,17 @@ function pruneUnusedAssetMetadata(document: ProjectDocument): void {
   }
 }
 
-function responseFor(document: ProjectDocument, changedNodeIds: string[]): CommandResponse {
+function responseFor(
+  document: ProjectDocument,
+  changedNodeIds: string[],
+  canUndo: boolean,
+  canRedo: boolean,
+): CommandResponse {
   return {
     revision: document.revision,
     changedNodeIds: [...changedNodeIds],
+    canUndo,
+    canRedo,
     document: cloneDocument(document),
   };
 }
@@ -307,6 +324,96 @@ function mcpNodeSummary(node: SceneNode): McpNodeSummary {
     visible: node.visible,
     locked: node.locked,
   };
+}
+
+interface McpNodeCursorPayload {
+  version: 1;
+  revision: number;
+  offset: number;
+  fingerprint: string;
+  checksum: string;
+}
+
+function mcpFilterFingerprint(filters: McpNodeFilters): string {
+  return createHash('sha256').update(JSON.stringify({
+    pageId: filters.pageId ?? null,
+    parentId: filters.parentId === undefined ? '__undefined__' : filters.parentId,
+    types: filters.types === undefined ? null : [...filters.types].sort(),
+  })).digest('hex').slice(0, 24);
+}
+
+function mcpCursorChecksum(
+  revision: number,
+  offset: number,
+  fingerprint: string,
+): string {
+  return createHash('sha256')
+    .update(`1:${revision}:${offset}:${fingerprint}`)
+    .digest('hex')
+    .slice(0, 24);
+}
+
+function encodeMcpNodeCursor(revision: number, offset: number, fingerprint: string): string {
+  const payload: McpNodeCursorPayload = {
+    version: 1,
+    revision,
+    offset,
+    fingerprint,
+    checksum: mcpCursorChecksum(revision, offset, fingerprint),
+  };
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+function invalidMcpCursor(): never {
+  throw new McpProjectionError(
+    'INVALID_MCP_CURSOR',
+    'The MCP pagination cursor is invalid or no longer matches this document revision',
+  );
+}
+
+function decodeMcpNodeCursor(
+  cursor: string,
+  revision: number,
+  fingerprint: string,
+): number {
+  if (cursor.length === 0 || cursor.length > 1_024 || !/^[A-Za-z0-9_-]+$/.test(cursor)) {
+    return invalidMcpCursor();
+  }
+  try {
+    const json = Buffer.from(cursor, 'base64url').toString('utf8');
+    if (Buffer.from(json, 'utf8').toString('base64url') !== cursor) return invalidMcpCursor();
+    const value = JSON.parse(json) as Partial<McpNodeCursorPayload>;
+    if (
+      value.version !== 1 ||
+      value.revision !== revision ||
+      !Number.isInteger(value.offset) ||
+      (value.offset ?? -1) < 0 ||
+      value.fingerprint !== fingerprint ||
+      value.checksum !== mcpCursorChecksum(revision, value.offset!, fingerprint)
+    ) return invalidMcpCursor();
+    return value.offset!;
+  } catch (error) {
+    if (error instanceof McpProjectionError) throw error;
+    return invalidMcpCursor();
+  }
+}
+
+function canonicalNodeIds(document: ProjectDocument, pageId?: string): string[] {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const visit = (nodeId: string): void => {
+    if (seen.has(nodeId)) return;
+    const node = document.nodes[nodeId];
+    if (node === undefined) return;
+    seen.add(nodeId);
+    ordered.push(nodeId);
+    node.children.forEach(visit);
+  };
+  const pageIds = pageId === undefined ? document.pageOrder : [pageId];
+  for (const candidatePageId of pageIds) {
+    document.pages[candidatePageId]?.rootIds.forEach(visit);
+  }
+  return ordered;
 }
 
 function reachableNodeIds(document: ProjectDocument, pageId: string): Set<string> {
@@ -444,13 +551,18 @@ export class DocumentService {
     });
   }
 
-  listMcpNodes(filters: McpNodeFilters): { revision: number; nodes: McpNodeSummary[] } {
+  listMcpNodes(filters: McpNodeFilters): {
+    revision: number;
+    nodes: McpNodeSummary[];
+    nextCursor?: string;
+  } {
     const inPage = filters.pageId === undefined
       ? undefined
       : reachableNodeIds(this.document, filters.pageId);
-    let candidates: SceneNode[];
+    let candidateIds: string[];
     if (filters.parentId === null) {
-      candidates = Object.values(this.document.nodes).filter((node) => node.parentId === null);
+      candidateIds = canonicalNodeIds(this.document, filters.pageId)
+        .filter((nodeId) => this.document.nodes[nodeId]?.parentId === null);
     } else if (filters.parentId !== undefined) {
       const parent = this.document.nodes[filters.parentId];
       if (parent === undefined) {
@@ -459,27 +571,32 @@ export class DocumentService {
           `Parent node ${filters.parentId} was not found`,
         );
       }
-      candidates = parent.children.flatMap((nodeId) => {
-        const node = this.document.nodes[nodeId];
-        return node === undefined ? [] : [node];
-      });
+      candidateIds = [...parent.children];
     } else {
-      candidates = Object.values(this.document.nodes);
+      candidateIds = canonicalNodeIds(this.document, filters.pageId);
     }
     const typeFilter = filters.types === undefined ? undefined : new Set(filters.types);
-    const nodes = candidates.filter((node) =>
+    const candidates = candidateIds.flatMap((nodeId) => {
+      const node = this.document.nodes[nodeId];
+      return node === undefined ? [] : [node];
+    }).filter((node) =>
       (inPage === undefined || inPage.has(node.id)) &&
-      (typeFilter === undefined || typeFilter.has(node.type)),
+      (typeFilter === undefined || typeFilter.has(node.type))
     );
-    if (nodes.length > MAX_MCP_PROJECTED_NODES) {
-      throw new McpProjectionError(
-        'MCP_RESPONSE_TOO_LARGE',
-        `The node list exceeds ${MAX_MCP_PROJECTED_NODES} nodes`,
-      );
-    }
+    const limit = filters.limit ?? MAX_MCP_PROJECTED_NODES;
+    const fingerprint = mcpFilterFingerprint(filters);
+    const offset = filters.cursor === undefined
+      ? 0
+      : decodeMcpNodeCursor(filters.cursor, this.document.revision, fingerprint);
+    if (offset > candidates.length) return invalidMcpCursor();
+    const nodes = candidates.slice(offset, offset + limit);
+    const nextOffset = offset + nodes.length;
     return assertMcpProjectionSize({
       revision: this.document.revision,
       nodes: nodes.map(mcpNodeSummary),
+      ...(nextOffset < candidates.length
+        ? { nextCursor: encodeMcpNodeCursor(this.document.revision, nextOffset, fingerprint) }
+        : {}),
     });
   }
 
@@ -577,7 +694,13 @@ export class DocumentService {
 
   subscribe(listener: (event: RevisionEvent) => void): () => void {
     this.listeners.add(listener);
-    listener({ revision: this.document.revision, changedNodeIds: [], kind: 'snapshot' });
+    listener({
+      revision: this.document.revision,
+      changedNodeIds: [],
+      kind: 'snapshot',
+      canUndo: this.canUndo(),
+      canRedo: this.canRedo(),
+    });
     return () => {
       this.listeners.delete(listener);
     };
@@ -599,7 +722,12 @@ export class DocumentService {
       await this.persistCandidate(projection.document);
       this.publishCommit(projection.document, projection.changedNodeIds, bounded);
       await this.collectAssetsBestEffort();
-      return responseFor(projection.document, projection.changedNodeIds);
+      return responseFor(
+        projection.document,
+        projection.changedNodeIds,
+        this.canUndo(),
+        this.canRedo(),
+      );
     });
   }
 
@@ -629,7 +757,7 @@ export class DocumentService {
       this.publishCommit(candidate, changedNodeIds, bounded);
       await this.collectAssetsBestEffort();
       return {
-        ...responseFor(candidate, changedNodeIds),
+        ...responseFor(candidate, changedNodeIds, this.canUndo(), this.canRedo()),
         lossWarnings: localFrameImportWarnings(candidate),
       };
     });
@@ -745,7 +873,7 @@ export class DocumentService {
       await this.persistCandidate(validated);
       this.publishCommit(validated, entry.changedNodeIds, bounded);
       await this.collectAssetsBestEffort();
-      return responseFor(validated, entry.changedNodeIds);
+      return responseFor(validated, entry.changedNodeIds, this.canUndo(), this.canRedo());
     });
   }
 
@@ -773,7 +901,7 @@ export class DocumentService {
       await this.persistCandidate(validated);
       this.publishCommit(validated, entry.changedNodeIds, bounded);
       await this.collectAssetsBestEffort();
-      return responseFor(validated, entry.changedNodeIds);
+      return responseFor(validated, entry.changedNodeIds, this.canUndo(), this.canRedo());
     });
   }
 
@@ -852,6 +980,8 @@ export class DocumentService {
       revision: document.revision,
       changedNodeIds: [...changedNodeIds],
       kind: 'commit',
+      canUndo: this.canUndo(),
+      canRedo: this.canRedo(),
     };
     for (const listener of this.listeners) {
       try {

@@ -65,6 +65,7 @@ button:focus-visible {
 }
 
 .toolbar-group { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: #111218; border: 1px solid var(--border); }
+.layers-control { display: none; }
 .toolbar-group button, .export-menu button {
   min-width: 34px;
   height: 30px;
@@ -88,6 +89,7 @@ button:focus-visible {
 .workspace { display: grid; grid-template-columns: 264px minmax(360px, 1fr) 292px; min-height: 0; }
 .left-panel, .properties-panel { min-width: 0; background: var(--surface-1); }
 .left-panel { border-right: 1px solid var(--border); overflow: auto; }
+.layers-drawer-close { display: none; }
 .properties-panel { display: flex; min-height: 0; flex-direction: column; border-left: 1px solid var(--border); overflow: hidden; }
 .pages-section { padding-bottom: 10px; border-bottom: 1px solid var(--border); }
 .layers-section { padding-top: 2px; }
@@ -287,4 +289,12 @@ button:focus-visible {
   .tool-switcher button span { font-size: 13px; }
   .modal-backdrop { padding: 8px; }
   .import-dialog { max-height: calc(100vh - 16px); }
+}
+
+@media (max-width: 640px) {
+  .layers-control { display: flex; }
+  .workspace { grid-template-columns: minmax(220px, 1fr); }
+  .left-panel { position: fixed; z-index: 45; top: 52px; bottom: 0; left: 0; display: none; width: min(300px, 100vw); border: 1px solid var(--border); box-shadow: 18px 0 55px rgba(0,0,0,.45); }
+  .left-panel.is-drawer-open { display: block; }
+  .layers-drawer-close { position: sticky; z-index: 1; top: 6px; float: right; display: block; width: 30px; height: 30px; margin: 6px 8px -36px 0; border: 1px solid var(--border); border-radius: 7px; color: var(--muted); background: #242630; cursor: pointer; }
 }

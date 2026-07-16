@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import type { ProjectDocument } from './types.js';
+import type { InstanceRootOverride, ProjectDocument } from './types.js';
 
 export function isWellFormedUnicode(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -148,11 +148,23 @@ const instanceOverrideSchema = z.object({
   assetId: documentIdentifierSchema.optional(),
 }).strict();
 
+const instanceRootOverrideSchema = z.object({
+  width: z.number().finite().nonnegative().optional(),
+  height: z.number().finite().nonnegative().optional(),
+  visible: z.boolean().optional(),
+  opacity: z.number().finite().min(0).max(1).optional(),
+  fill: z.string().optional(),
+  stroke: z.string().optional(),
+  strokeWidth: z.number().finite().nonnegative().optional(),
+  cornerRadius: z.number().finite().nonnegative().optional(),
+}).strict();
+
 const instanceNodeSchema = z.object({
   ...baseNodeShape,
   type: z.literal('instance'),
   componentId: documentIdentifierSchema,
   overrides: z.record(documentIdentifierSchema, instanceOverrideSchema),
+  rootOverrides: instanceRootOverrideSchema.optional(),
 }).strict();
 
 export const sceneNodeSchema = z.discriminatedUnion('type', [
@@ -171,6 +183,7 @@ const documentPageSchema = z.object({
   name: z.string(),
   rootIds: z.array(documentIdentifierSchema),
   flowStart: z.boolean().optional(),
+  flowStartNodeId: documentIdentifierSchema.optional(),
 }).strict();
 
 export const assetMetadataSchema = z.object({
@@ -219,6 +232,20 @@ export const projectDocumentSchema = z
           message: `Page ${pageKey} contains duplicate root ids`,
           path: ['pages', pageKey, 'rootIds'],
         });
+      }
+
+      if (page.flowStartNodeId !== undefined) {
+        const startNode = document.nodes[page.flowStartNodeId];
+        if (
+          !page.rootIds.includes(page.flowStartNodeId) ||
+          (startNode?.type !== 'frame' && startNode?.type !== 'component' && startNode?.type !== 'instance')
+        ) {
+          context.addIssue({
+            code: 'custom',
+            message: `Page ${pageKey} start node must be a root frame, component, or instance`,
+            path: ['pages', pageKey, 'flowStartNodeId'],
+          });
+        }
       }
 
       const visited = new Set<string>();
@@ -415,5 +442,29 @@ export function parseDocument(input: unknown): ProjectDocument {
     throw new Error('Only schema version 1 is supported');
   }
 
-  return projectDocumentSchema.parse(input) as ProjectDocument;
+  const document = projectDocumentSchema.parse(input) as ProjectDocument;
+  const rootKeys = [
+    'width',
+    'height',
+    'visible',
+    'opacity',
+    'fill',
+    'stroke',
+    'strokeWidth',
+    'cornerRadius',
+  ] as const;
+  for (const node of Object.values(document.nodes)) {
+    if (node.type !== 'instance' || node.rootOverrides !== undefined) continue;
+    const component = document.nodes[node.componentId];
+    const rootOverrides: InstanceRootOverride = {};
+    if (component?.type === 'component') {
+      for (const key of rootKeys) {
+        if (node[key] !== component[key]) {
+          Object.assign(rootOverrides, { [key]: node[key] });
+        }
+      }
+    }
+    node.rootOverrides = rootOverrides;
+  }
+  return document;
 }

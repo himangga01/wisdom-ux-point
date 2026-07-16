@@ -7,6 +7,8 @@ import { exportFormatLabel, type ExportFormat } from './export.js';
 interface ToolbarProps {
   revision: number;
   mutationDisabled: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
   onUndo(): void;
   onRedo(): void;
   onOpenPreview(): void;
@@ -14,11 +16,15 @@ interface ToolbarProps {
   onExport(format: ExportFormat): void;
   propertiesOpen: boolean;
   onToggleProperties(): void;
+  layersOpen: boolean;
+  onToggleLayers(): void;
 }
 
 export function Toolbar({
   revision,
   mutationDisabled,
+  canUndo,
+  canRedo,
   onUndo,
   onRedo,
   onOpenPreview,
@@ -26,6 +32,8 @@ export function Toolbar({
   onExport,
   propertiesOpen,
   onToggleProperties,
+  layersOpen,
+  onToggleLayers,
 }: ToolbarProps) {
   const [isExportMenuOpen, setExportMenuOpen] = useState(false);
   const [exportMenuPosition, setExportMenuPosition] = useState({ top: 0, left: 0 });
@@ -114,6 +122,14 @@ export function Toolbar({
         <span className="brand-mark" aria-hidden="true">L</span>
         <span className="brand-name">LocalFrame</span>
         <span className="document-badge">로컬</span>
+      </div>
+      <div className="toolbar-group layers-control">
+        <button
+          type="button"
+          aria-label={layersOpen ? '레이어 패널 접기' : '레이어 패널 열기'}
+          aria-expanded={layersOpen}
+          onClick={onToggleLayers}
+        >레이어</button>
       </div>
       <div className="toolbar-group tool-switcher" aria-label="캔버스 도구">
         <button
@@ -218,8 +234,8 @@ export function Toolbar({
         </button>
       </div>
       <div className="toolbar-group history-controls" aria-label="편집 기록">
-        <button type="button" aria-label="실행 취소" disabled={mutationDisabled} onClick={onUndo}>↶</button>
-        <button type="button" aria-label="다시 실행" disabled={mutationDisabled} onClick={onRedo}>↷</button>
+        <button type="button" aria-label="실행 취소" disabled={mutationDisabled || !canUndo} onClick={onUndo}>↶</button>
+        <button type="button" aria-label="다시 실행" disabled={mutationDisabled || !canRedo} onClick={onRedo}>↷</button>
       </div>
       <div className="toolbar-group zoom-controls" aria-label="확대 및 축소">
         <button type="button" aria-label="선택 영역에 맞추기" onClick={requestFitToSelection}>⌖</button>

@@ -143,6 +143,47 @@ function findResolved(root: ResolvedNode, sourceId: string): ResolvedNode {
 }
 
 describe('component instances', () => {
+  it('inherits master root size and appearance unless explicitly overridden', () => {
+    const document = componentFixture();
+    const instance = document.nodes['instance-1'] as InstanceNode;
+    instance.rootOverrides = {};
+    const changed = applyCommand(document, updateNode('component-button', {
+      width: 220,
+      height: 88,
+      fill: '#f8fafc',
+      stroke: '#0f172a',
+      strokeWidth: 3,
+      opacity: 0.75,
+      cornerRadius: 16,
+    })).document;
+
+    expect(resolveNode(changed, instance.id)).toMatchObject({
+      id: instance.id,
+      name: instance.name,
+      parentId: instance.parentId,
+      x: 240,
+      y: 80,
+      rotation: instance.rotation,
+      width: 220,
+      height: 88,
+      fill: '#f8fafc',
+      stroke: '#0f172a',
+      strokeWidth: 3,
+      opacity: 0.75,
+      cornerRadius: 16,
+    });
+
+    (changed.nodes[instance.id] as InstanceNode).rootOverrides = {
+      width: 190,
+      fill: '#22c55e',
+    };
+    expect(resolveNode(changed, instance.id)).toMatchObject({
+      width: 190,
+      height: 88,
+      fill: '#22c55e',
+      stroke: '#0f172a',
+    });
+  });
   it('propagates master changes while keeping instance text and fill overrides', () => {
     const changed = applyCommand(
       componentFixture(),

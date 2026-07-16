@@ -18,7 +18,7 @@ async function durableTemporaryWrite(path: string, bytes: Uint8Array): Promise<v
   }
 }
 
-async function syncDirectory(path: string): Promise<void> {
+export async function syncDirectoryDurably(path: string): Promise<void> {
   const handle = await open(path, 'r');
   try {
     try {
@@ -47,7 +47,7 @@ export async function writeFileAtomically(
     await (options.writeTemporary ?? durableTemporaryWrite)(temporaryPath, bytes);
     await rename(temporaryPath, path);
     published = true;
-    await syncDirectory(directory);
+    await syncDirectoryDurably(directory);
   } finally {
     if (!published) await rm(temporaryPath, { force: true }).catch(() => undefined);
   }

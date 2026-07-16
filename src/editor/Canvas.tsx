@@ -9,7 +9,7 @@ import {
 } from 'react';
 
 import { resolveNode } from '../model/components.js';
-import { worldPointToParent } from '../model/transforms.js';
+import { parentWorldTransformMatrix, worldPointToParent } from '../model/transforms.js';
 import type { ProjectDocument, SceneNode } from '../model/types.js';
 import type { DocumentCommand } from '../model/types.js';
 import type { ApiClient } from './api.js';
@@ -83,13 +83,14 @@ type Gesture =
       captureTarget: SVGSVGElement | null;
     };
 
-function previewFor(node: SceneNode): TransformPreview {
+function previewFor(document: ProjectDocument, node: SceneNode): TransformPreview {
+  const resolved = node.type === 'instance' ? resolveNode(document, node.id) : node;
   return {
     nodeId: node.id,
     x: node.x,
     y: node.y,
-    width: node.width,
-    height: node.height,
+    width: resolved.width,
+    height: resolved.height,
   };
 }
 
@@ -100,7 +101,8 @@ function worldGeometry(
 ): SelectionGeometry | null {
   const node = document.nodes[nodeId];
   if (node === undefined) return null;
-  const geometry = previews.find((candidate) => candidate.nodeId === nodeId) ?? node;
+  const resolved = node.type === 'instance' ? resolveNode(document, node.id) : node;
+  const geometry = previews.find((candidate) => candidate.nodeId === nodeId) ?? resolved;
   let x = geometry.x;
   let y = geometry.y;
   let parentId = node.parentId;
@@ -303,7 +305,9 @@ export function Canvas({
   const gesture = useRef<Gesture | null>(null);
   const canvasRef = useRef<SVGSVGElement>(null);
   const spacePressed = useRef(false);
-  const [creationPreview, setCreationPreview] = useState<SelectionGeometry | null>(null);
+  const [creationPreview, setCreationPreview] = useState<(
+    SelectionGeometry & { parentId: string | null }
+  ) | null>(null);
 
   const page = document.pages[pageId];
   const roots = useMemo(
@@ -417,7 +421,7 @@ export function Canvas({
         : document.nodes[target.parentId])
         ? target!.parentId
         : null;
-    const start = canvasPoint(event);
+    const start = worldPointToParent(document, parentId, canvasPoint(event));
     const captureTarget = capturePointer(event.currentTarget, event.pointerId);
     gesture.current = {
       kind: 'create',
@@ -431,7 +435,7 @@ export function Canvas({
       capturedRevision: document.revision,
       captureTarget,
     };
-    setCreationPreview({ x: start.x, y: start.y, width: 0, height: 0 });
+    setCreationPreview({ x: start.x, y: start.y, width: 0, height: 0, parentId });
   };
 
   const beginNodeGesture = (
@@ -471,7 +475,7 @@ export function Canvas({
         hasRotatedCoordinateSystem(document, movingNode.id) ||
         isAutoLayoutChild(document, movingNode))
     ) return;
-    const origins = movingNodes.map(previewFor);
+    const origins = movingNodes.map((movingNode) => previewFor(document, movingNode));
     setTransformPreviews(origins);
     const captureTarget = capturePointer(event.currentTarget, event.pointerId);
     gesture.current = {
@@ -495,7 +499,7 @@ export function Canvas({
     event.preventDefault();
     event.stopPropagation();
     if (selectedNode === undefined) return;
-    const origin = previewFor(selectedNode);
+    const origin = previewFor(document, selectedNode);
     setTransformPreview(origin);
     const captureTarget = capturePointer(event.currentTarget, event.pointerId);
     gesture.current = {
@@ -556,13 +560,14 @@ export function Canvas({
       return;
     }
     if (current.kind === 'create') {
-      const point = canvasPoint(event);
+      const point = worldPointToParent(document, current.parentId, canvasPoint(event));
       current.current = point;
       setCreationPreview({
         x: Math.min(current.start.x, point.x),
         y: Math.min(current.start.y, point.y),
         width: Math.abs(point.x - current.start.x),
         height: Math.abs(point.y - current.start.y),
+        parentId: current.parentId,
       });
       return;
     }
@@ -594,16 +599,14 @@ export function Canvas({
         : current.tool === 'text'
           ? { width: 160, height: 32 }
           : { width: 120, height: 80 };
-      const localStart = worldPointToParent(document, current.parentId, current.start);
-      const localCurrent = worldPointToParent(document, current.parentId, current.current);
       const localGeometry = wasDragged
         ? {
-            x: Math.min(localStart.x, localCurrent.x),
-            y: Math.min(localStart.y, localCurrent.y),
-            width: Math.max(1, Math.abs(localCurrent.x - localStart.x)),
-            height: Math.max(1, Math.abs(localCurrent.y - localStart.y)),
+            x: Math.min(current.start.x, current.current.x),
+            y: Math.min(current.start.y, current.current.y),
+            width: Math.max(1, Math.abs(current.current.x - current.start.x)),
+            height: Math.max(1, Math.abs(current.current.y - current.start.y)),
           }
-        : { x: localStart.x, y: localStart.y, ...defaults };
+        : { x: current.start.x, y: current.start.y, ...defaults };
       const node = createNodeForTool(current.tool, current.parentId, localGeometry);
       setCreationPreview(null);
       setSelectedIds([node.id]);
@@ -640,7 +643,17 @@ export function Canvas({
       command = {
         type: 'updateNode',
         nodeId: current.nodeId,
-        patch: { x: preview.x, y: preview.y, width: preview.width, height: preview.height },
+        patch: selectedNode?.type === 'instance'
+          ? {
+              x: preview.x,
+              y: preview.y,
+              rootOverrides: {
+                ...selectedNode.rootOverrides,
+                width: preview.width,
+                height: preview.height,
+              },
+            }
+          : { x: preview.x, y: preview.y, width: preview.width, height: preview.height },
       };
     }
     if (executeCommand !== undefined) {
@@ -737,7 +750,7 @@ export function Canvas({
     if (delta === undefined) return;
     event.preventDefault();
     const multiplier = event.shiftKey ? 10 : 1;
-    const origin = previewFor(selectedNode);
+    const origin = previewFor(document, selectedNode);
     const preview = resizedPreview(
       origin,
       handle,
@@ -747,12 +760,22 @@ export function Canvas({
     const command: DocumentCommand = {
       type: 'updateNode',
       nodeId: selectedNode.id,
-      patch: {
-        x: preview.x,
-        y: preview.y,
-        width: preview.width,
-        height: preview.height,
-      },
+      patch: selectedNode.type === 'instance'
+        ? {
+            x: preview.x,
+            y: preview.y,
+            rootOverrides: {
+              ...selectedNode.rootOverrides,
+              width: preview.width,
+              height: preview.height,
+            },
+          }
+        : {
+            x: preview.x,
+            y: preview.y,
+            width: preview.width,
+            height: preview.height,
+          },
     };
     if (executeCommand !== undefined) executeCommand(command, document.revision);
     else void api.execute(command, document.revision).catch(onMutationError);
@@ -834,14 +857,17 @@ export function Canvas({
             />
           )}
           {creationPreview !== null && (
-            <rect
-              className="creation-preview"
-              x={creationPreview.x}
-              y={creationPreview.y}
-              width={creationPreview.width}
-              height={creationPreview.height}
-              pointerEvents="none"
-            />
+            <g transform={parentWorldTransformMatrix(document, creationPreview.parentId)}>
+              <rect
+                data-testid="creation-preview"
+                className="creation-preview"
+                x={creationPreview.x}
+                y={creationPreview.y}
+                width={creationPreview.width}
+                height={creationPreview.height}
+                pointerEvents="none"
+              />
+            </g>
           )}
         </g>
       </svg>

@@ -23,6 +23,19 @@ afterEach(() => {
 });
 
 describe('layers panel', () => {
+  it('marks an eligible root container as the page start screen', async () => {
+    const user = userEvent.setup();
+    const api = fixtureApi();
+    render(<App api={api} />);
+
+    await user.click(await screen.findByLabelText('모바일 앱 시작 화면으로 설정'));
+
+    expect(api.execute).toHaveBeenCalledWith({
+      type: 'updatePage',
+      pageId: 'page-1',
+      patch: { flowStartNodeId: 'frame-1' },
+    }, 0);
+  });
   it('renames and reparents a layer through explicit controls', async () => {
     const user = userEvent.setup();
     const api = fixtureApi();

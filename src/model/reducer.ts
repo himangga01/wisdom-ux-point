@@ -5,6 +5,8 @@ import type {
   ApplyCommandResult,
   AtomicDocumentCommand,
   DocumentCommand,
+  InstanceNode,
+  InstanceRootOverride,
   ProjectDocument,
   SceneNode,
 } from './types.js';
@@ -56,8 +58,33 @@ const patchKeysByType: Record<SceneNode['type'], ReadonlySet<string>> = {
   image: new Set(['assetId', 'fit']),
   svg: new Set(['assetId']),
   component: new Set(['componentKey', 'autoLayout', 'clipContent']),
-  instance: new Set(['componentId', 'overrides']),
+  instance: new Set(['componentId', 'overrides', 'rootOverrides']),
 };
+
+const instanceRootKeys = [
+  'width',
+  'height',
+  'visible',
+  'opacity',
+  'fill',
+  'stroke',
+  'strokeWidth',
+  'cornerRadius',
+] as const;
+
+function normalizedRootOverrides(
+  document: ProjectDocument,
+  instance: InstanceNode,
+): InstanceRootOverride {
+  if (instance.rootOverrides !== undefined) return structuredClone(instance.rootOverrides);
+  const component = document.nodes[instance.componentId];
+  const overrides: InstanceRootOverride = {};
+  if (component?.type !== 'component') return overrides;
+  for (const key of instanceRootKeys) {
+    if (instance[key] !== component[key]) Object.assign(overrides, { [key]: instance[key] });
+  }
+  return overrides;
+}
 
 function nodeOrThrow(document: ProjectDocument, nodeId: string): SceneNode {
   const node = document.nodes[nodeId];
@@ -140,6 +167,9 @@ function applyCreate(
   }
 
   const node = structuredClone(command.node);
+  if (node.type === 'instance' && node.rootOverrides === undefined) {
+    node.rootOverrides = {};
+  }
   if (node.parentId === null) {
     insertAt(page.rootIds, node.id, command.index);
   } else {
@@ -188,7 +218,23 @@ function applyUpdate(
     }
   }
 
-  Object.assign(node, structuredClone(command.patch));
+  const patch = structuredClone(command.patch);
+  if (node.type === 'instance') {
+    const rootOverrides = {
+      ...normalizedRootOverrides(document, node),
+      ...(patch.rootOverrides ?? {}),
+    };
+    let updatesRoot = patch.rootOverrides !== undefined;
+    for (const key of instanceRootKeys) {
+      const value = patch[key];
+      if (value === undefined) continue;
+      Object.assign(rootOverrides, { [key]: value });
+      delete patch[key];
+      updatesRoot = true;
+    }
+    if (updatesRoot) patch.rootOverrides = rootOverrides;
+  }
+  Object.assign(node, patch);
   changedNodeIds.add(node.id);
 }
 
@@ -358,7 +404,37 @@ function applyUpdatePage(
   if (command.patch.flowStart === true) {
     for (const current of Object.values(document.pages)) current.flowStart = false;
   }
-  Object.assign(page, structuredClone(command.patch));
+  if (command.patch.flowStartNodeId !== undefined && command.patch.flowStartNodeId !== null) {
+    const startNode = document.nodes[command.patch.flowStartNodeId];
+    if (
+      !page.rootIds.includes(command.patch.flowStartNodeId) ||
+      (startNode?.type !== 'frame' && startNode?.type !== 'component' && startNode?.type !== 'instance')
+    ) {
+      throw new CommandError(
+        'INVALID_COMMAND',
+        `Page ${page.id} start node must be a root frame, component, or instance`,
+      );
+    }
+  }
+  const patch = structuredClone(command.patch);
+  if (patch.flowStartNodeId === null) {
+    delete page.flowStartNodeId;
+    delete patch.flowStartNodeId;
+  }
+  Object.assign(page, patch);
+}
+
+function clearInvalidStartNodes(document: ProjectDocument): void {
+  for (const page of Object.values(document.pages)) {
+    if (page.flowStartNodeId === undefined) continue;
+    const node = document.nodes[page.flowStartNodeId];
+    if (
+      !page.rootIds.includes(page.flowStartNodeId) ||
+      (node?.type !== 'frame' && node?.type !== 'component' && node?.type !== 'instance')
+    ) {
+      delete page.flowStartNodeId;
+    }
+  }
 }
 
 function applyDeletePage(
@@ -499,6 +575,8 @@ export function applyCommand(
   for (const operation of operations) {
     applyAtomicCommand(document, operation, changedNodeIds);
   }
+
+  clearInvalidStartNodes(document);
 
   document.revision = inputDocument.revision + 1;
 

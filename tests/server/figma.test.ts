@@ -73,6 +73,38 @@ describe('parseFigmaUrl', () => {
 });
 
 describe('asset import routes', () => {
+  it('places two consecutive imports deterministically without overlap', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(workspace),
+      createDefaultDocument('Import placement'),
+    );
+    const app = createApp({ service, assetStore: new AssetStore(workspace) });
+    const upload = (revision: number, name: string) => request(app)
+      .post('/api/import/assets')
+      .field('expectedRevision', String(revision))
+      .field('pageId', 'page-product')
+      .attach(
+        'file',
+        Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 40"><rect width="80" height="40"/></svg>'),
+        { filename: name, contentType: 'image/svg+xml' },
+      );
+
+    const first = await upload(0, 'first.svg').expect(201);
+    const second = await upload(1, 'second.svg').expect(201);
+    const firstNode = second.body.document.nodes[first.body.nodeId];
+    const secondNode = second.body.document.nodes[second.body.nodeId];
+
+    expect({ x: firstNode.x, y: firstNode.y }).not.toEqual({ x: secondNode.x, y: secondNode.y });
+    expect(
+      firstNode.x + firstNode.width <= secondNode.x ||
+      secondNode.x + secondNode.width <= firstNode.x ||
+      firstNode.y + firstNode.height <= secondNode.y ||
+      secondNode.y + secondNode.height <= firstNode.y,
+    ).toBe(true);
+    expect(Math.max(Math.abs(firstNode.x), Math.abs(firstNode.y), Math.abs(secondNode.x), Math.abs(secondNode.y)))
+      .toBeLessThanOrEqual(1_000_000);
+  });
   it('stores and registers a sanitized SVG as one revisioned node transaction', async () => {
     const workspace = await temporaryDirectory();
     const service = new DocumentService(

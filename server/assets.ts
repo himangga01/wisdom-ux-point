@@ -323,7 +323,9 @@ export function sanitizeSvgDetailed(source: string): SvgSanitizationResult {
           }
           if (lowerName === 'href' || lowerName === 'xlink:href') {
             const safeReference = safeSvgReference(value);
-            if (safeReference !== null) safeAttributes[name] = safeReference;
+            if (safeReference !== null) {
+              safeAttributes[lowerName === 'xlink:href' ? 'href' : name] = safeReference;
+            }
             else record('remote-reference');
             continue;
           }

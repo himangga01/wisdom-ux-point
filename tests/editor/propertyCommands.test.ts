@@ -142,7 +142,7 @@ describe('pure property command builders', () => {
       buildInstanceCommand(components, components.nodes['frame-1'] as ComponentNode),
     ).document;
     expect(Object.values(withInstance.nodes)).toContainEqual(
-      expect.objectContaining({ type: 'instance', componentId: 'frame-1' }),
+      expect.objectContaining({ type: 'instance', componentId: 'frame-1', rootOverrides: {} }),
     );
   });
 

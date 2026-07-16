@@ -1,8 +1,23 @@
 import { describe, expect, it } from 'vitest';
+import sharp from 'sharp';
 
 import { sanitizeSvg, sanitizeSvgDetailed } from '../../server/assets.js';
 
 describe('sanitizeSvg', () => {
+  it('canonicalizes safe fragment-only xlink references before Sharp parses the SVG', async () => {
+    const safe = sanitizeSvg(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><defs><rect id="shape" width="10" height="10"/></defs><use xlink:href="#shape"/></svg>',
+    );
+
+    expect(safe).toContain('href="#shape"');
+    expect(safe).not.toMatch(/xlink|xmlns:xlink/i);
+    await expect(sharp(Buffer.from(safe)).metadata()).resolves.toMatchObject({
+      format: 'svg',
+      width: 10,
+      height: 10,
+    });
+  });
+
   it('removes executable and remote SVG content', () => {
     const safe = sanitizeSvg(
       '<svg><script>alert(1)</script><image href="https://evil.test/a.png"/><path onclick="x()" d="M0 0L1 1"/></svg>',

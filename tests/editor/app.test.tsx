@@ -69,6 +69,45 @@ describe('editor shell', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByLabelText('속성 패널')).toHaveClass('is-drawer-open');
   });
+
+  it('toggles and closes the accessible narrow Layers drawer', async () => {
+    const user = userEvent.setup();
+    render(<App api={fixtureApi()} />);
+    await screen.findByText('Rectangle');
+
+    const toggle = screen.getByRole('button', { name: '레이어 패널 열기' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByLabelText('페이지와 레이어')).toHaveClass('is-drawer-open');
+
+    await user.click(screen.getByRole('button', { name: '레이어 패널 닫기' }));
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByLabelText('페이지와 레이어')).not.toHaveClass('is-drawer-open');
+  });
+
+  it('disables unavailable history actions and follows SSE capability state', async () => {
+    const api = fixtureApi();
+    render(<App api={api} />);
+    await screen.findByText('Rectangle');
+    const undo = screen.getByRole('button', { name: '실행 취소' });
+    const redo = screen.getByRole('button', { name: '다시 실행' });
+
+    expect(undo).toBeDisabled();
+    expect(redo).toBeDisabled();
+    fireEvent.click(undo);
+    expect(api.undo).not.toHaveBeenCalled();
+
+    api.emitRevision({
+      revision: 1,
+      changedNodeIds: [],
+      kind: 'commit',
+      canUndo: true,
+      canRedo: false,
+    } as Parameters<typeof api.emitRevision>[0] & { canUndo: boolean; canRedo: boolean });
+    await waitFor(() => expect(undo).not.toBeDisabled());
+    expect(redo).toBeDisabled();
+  });
   it('renders pages, layers, canvas, and inspect panel from the service document', async () => {
     render(<App api={fixtureApi()} />);
 

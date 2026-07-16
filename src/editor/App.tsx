@@ -41,6 +41,8 @@ export function App({ api }: AppProps) {
   const [isImportOpen, setImportOpen] = useState(false);
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [isPropertiesOpen, setPropertiesOpen] = useState(false);
+  const [isLayersOpen, setLayersOpen] = useState(false);
+  const [historyCapabilities, setHistoryCapabilities] = useState({ canUndo: false, canRedo: false });
   const activePageId = useEditorStore((state) => state.activePageId);
   const selectedIds = useEditorStore((state) => state.selectedIds);
   const isPreviewOpen = useEditorStore((state) => state.isPreviewOpen);
@@ -113,7 +115,11 @@ export function App({ api }: AppProps) {
     void reload();
     if (api.getServiceStatus !== undefined) {
       void api.getServiceStatus().then((status) => {
-        if (!active || status.recovery.state === 'clean') return;
+        if (!active) return;
+        if (typeof status.canUndo === 'boolean' && typeof status.canRedo === 'boolean') {
+          setHistoryCapabilities({ canUndo: status.canUndo, canRedo: status.canRedo });
+        }
+        if (status.recovery.state === 'clean') return;
         const quarantinedFile = status.recovery.quarantinedFile;
         setRecoveryWarning({
           message: status.recovery.message,
@@ -126,7 +132,11 @@ export function App({ api }: AppProps) {
       });
     }
     const unsubscribe = api.subscribeRevisions((event) => {
-      if (!active || event.revision <= (documentRef.current?.revision ?? -1)) return;
+      if (!active) return;
+      if (typeof event.canUndo === 'boolean' && typeof event.canRedo === 'boolean') {
+        setHistoryCapabilities({ canUndo: event.canUndo, canRedo: event.canRedo });
+      }
+      if (event.revision <= (documentRef.current?.revision ?? -1)) return;
       desiredRevisionRef.current = Math.max(desiredRevisionRef.current, event.revision);
       void reload();
     });
@@ -176,6 +186,13 @@ export function App({ api }: AppProps) {
         return;
       }
       const result = await mutate(capturedRevision ?? currentDocument.revision);
+      if (
+        typeof result === 'object' && result !== null &&
+        'canUndo' in result && typeof result.canUndo === 'boolean' &&
+        'canRedo' in result && typeof result.canRedo === 'boolean'
+      ) {
+        setHistoryCapabilities({ canUndo: result.canUndo, canRedo: result.canRedo });
+      }
       if (
         typeof result === 'object' &&
         result !== null &&
@@ -242,6 +259,9 @@ export function App({ api }: AppProps) {
       if (currentDocument === null) currentDocument = await reload();
       if (currentDocument === null) throw new Error('최신 문서를 불러오지 못했습니다.');
       const result = await operation(currentDocument.revision);
+      if (typeof result.canUndo === 'boolean' && typeof result.canRedo === 'boolean') {
+        setHistoryCapabilities({ canUndo: result.canUndo, canRedo: result.canRedo });
+      }
       acceptDocument(result.document);
       setError(null);
       setSelectedIds([result.nodeId]);
@@ -285,6 +305,9 @@ export function App({ api }: AppProps) {
       if (currentDocument === null) currentDocument = await reload();
       if (currentDocument === null) throw new Error('최신 문서를 불러오지 못했습니다.');
       const result = await api.importDocument(input, currentDocument.revision, signal);
+      if (typeof result.canUndo === 'boolean' && typeof result.canRedo === 'boolean') {
+        setHistoryCapabilities({ canUndo: result.canUndo, canRedo: result.canRedo });
+      }
       acceptDocument(result.document);
       setSelectedIds([]);
       setActivePageId(result.document.pageOrder[0] ?? null);
@@ -349,6 +372,8 @@ export function App({ api }: AppProps) {
       <Toolbar
         revision={document.revision}
         mutationDisabled={isMutationPending}
+        canUndo={historyCapabilities.canUndo}
+        canRedo={historyCapabilities.canRedo}
         onUndo={undo}
         onRedo={redo}
         onOpenPreview={() => setPreviewOpen(true)}
@@ -356,6 +381,8 @@ export function App({ api }: AppProps) {
         onExport={(format) => void exportDocument(format)}
         propertiesOpen={isPropertiesOpen}
         onToggleProperties={() => setPropertiesOpen((open) => !open)}
+        layersOpen={isLayersOpen}
+        onToggleLayers={() => setLayersOpen((open) => !open)}
       />
       {error !== null && <div className="error-banner" role="alert">{error}</div>}
       {error === null && recoveryWarning !== null && (
@@ -389,6 +416,8 @@ export function App({ api }: AppProps) {
           mutationDisabled={isMutationPending}
           onSelectPage={selectPage}
           execute={execute}
+          drawerOpen={isLayersOpen}
+          onCloseDrawer={() => setLayersOpen(false)}
         />
         <Canvas
           api={api}

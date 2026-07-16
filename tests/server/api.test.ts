@@ -1,5 +1,5 @@
 import { get } from 'node:http';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdir, mkdtemp, rm, stat, truncate, utimes, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { createApp } from '../../server/app.js';
+import { createApp, SseClientRegistry } from '../../server/app.js';
 import { AssetStore } from '../../server/assets.js';
 import { DocumentService } from '../../server/documentService.js';
 import { Exporter } from '../../server/exporter.js';
@@ -109,6 +109,93 @@ afterEach(async () => {
 });
 
 describe('Local Document Service API', () => {
+  it('coalesces a blocked SSE client to the latest revision and resumes on drain', () => {
+    class FakeResponse extends EventEmitter {
+      destroyed = false;
+      closed = false;
+      writableEnded = false;
+      write = vi.fn(() => false);
+      end = vi.fn(() => { this.writableEnded = true; });
+    }
+    const response = new FakeResponse();
+    const registry = new SseClientRegistry({ blockedTimeoutMs: 1_000, maxPendingBytes: 1_024 });
+    const client = registry.add(response as unknown as import('express').Response);
+
+    client.send('revision-0');
+    client.send('revision-1');
+    client.send('revision-2');
+    expect(response.write).toHaveBeenCalledTimes(1);
+    expect(response.listenerCount('drain')).toBe(1);
+
+    response.write.mockReturnValue(true);
+    response.emit('drain');
+    expect(response.write.mock.calls.map(([frame]) => frame)).toEqual([
+      'revision-0',
+      'revision-2',
+    ]);
+    client.remove();
+    expect(response.listenerCount('drain')).toBe(0);
+  });
+
+  it('closes an SSE client that stays blocked beyond the bounded policy', async () => {
+    class FakeResponse extends EventEmitter {
+      destroyed = false;
+      closed = false;
+      writableEnded = false;
+      write = vi.fn(() => false);
+      end = vi.fn(() => { this.writableEnded = true; });
+    }
+    const response = new FakeResponse();
+    const registry = new SseClientRegistry({ blockedTimeoutMs: 20, maxPendingBytes: 1_024 });
+    const client = registry.add(response as unknown as import('express').Response);
+
+    client.send('revision-0');
+
+    await vi.waitFor(() => expect(response.end).toHaveBeenCalledTimes(1), { timeout: 500 });
+    expect(response.listenerCount('drain')).toBe(0);
+  });
+
+  it('logs unexpected 500s with a safe request ID and no body or error message', async () => {
+    const { service } = await createHarness();
+    const logger = { error: vi.fn() };
+    const exporter = {
+      export: vi.fn(async () => { throw new Error('figma-secret-token'); }),
+    } as unknown as Exporter;
+    const app = createApp({
+      service,
+      exporter,
+      logger,
+      requestIdFactory: () => 'req-safe-123',
+    });
+
+    const response = await request(app).post('/api/export').send({
+      expectedRevision: 0,
+      pageId: 'page-product',
+      format: 'svg',
+      token: 'body-secret-token',
+    });
+
+    expect(response.status).toBe(400);
+    expect(logger.error).not.toHaveBeenCalled();
+
+    const unexpected = await request(app).post('/api/export').send({
+      expectedRevision: 0,
+      pageId: 'page-product',
+      format: 'svg',
+    });
+    expect(unexpected.status).toBe(500);
+    expect(unexpected.headers['x-request-id']).toBe('req-safe-123');
+    expect(unexpected.body).toEqual({ error: 'INTERNAL_ERROR', requestId: 'req-safe-123' });
+    expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: 'req-safe-123',
+      method: 'POST',
+      route: '/api/export',
+      status: 500,
+      stack: expect.any(String),
+    }));
+    expect(JSON.stringify(logger.error.mock.calls)).not.toMatch(/figma-secret-token|body-secret-token/);
+  });
+
   it('returns the current document', async () => {
     const { app } = await createHarness();
 
@@ -180,7 +267,7 @@ describe('Local Document Service API', () => {
     expect(service.getDocument().nodes['frame-product']).not.toMatchObject({ x: 99 });
     expect(service.canUndo()).toBe(false);
     expect(events).toEqual([
-      { revision: 0, changedNodeIds: [], kind: 'snapshot' },
+      { revision: 0, changedNodeIds: [], kind: 'snapshot', canUndo: false, canRedo: false },
     ]);
     await expect(service.executeMcp(
       { type: 'updateNode', nodeId: 'frame-product', patch: { x: 99 } },
@@ -412,6 +499,32 @@ describe('Local Document Service API', () => {
     expect(redone.body.document.nodes['frame-product'].x).toBe(48);
   });
 
+  it('reports accurate history capabilities in status, responses, and revision events', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(workspace),
+      createDefaultDocument('History capabilities'),
+    );
+    const events: unknown[] = [];
+    service.subscribe((event) => events.push(event));
+    const app = createApp({ service });
+
+    const status = await request(app).get('/api/status').expect(200);
+    expect(status.body).toEqual(expect.objectContaining({
+      canUndo: false,
+      canRedo: false,
+    }));
+    const committed = await request(app).post('/api/commands').send({
+      expectedRevision: 0,
+      command: { type: 'updateNode', nodeId: 'frame-product', patch: { x: 48 } },
+    }).expect(200);
+    expect(committed.body).toMatchObject({ canUndo: true, canRedo: false });
+    expect(events.at(-1)).toMatchObject({ canUndo: true, canRedo: false });
+
+    const undone = await request(app).post('/api/history/undo').send({ expectedRevision: 1 }).expect(200);
+    expect(undone.body).toMatchObject({ canUndo: false, canRedo: true });
+  });
+
   it('retains asset references across current, undo, and redo snapshots', async () => {
     const { service } = await createHarness();
     const asset = {
@@ -571,7 +684,13 @@ describe('Local Document Service API', () => {
 
     expect(service.getDocument().revision).toBe(0);
     expect(service.canUndo()).toBe(false);
-    expect(events).toEqual([{ revision: 0, changedNodeIds: [], kind: 'snapshot' }]);
+    expect(events).toEqual([{
+      revision: 0,
+      changedNodeIds: [],
+      kind: 'snapshot',
+      canUndo: false,
+      canRedo: false,
+    }]);
     await expect(repository.load()).resolves.toEqual(initial);
   });
 
@@ -798,7 +917,7 @@ describe('Local Document Service API', () => {
     unsubscribe();
 
     expect(events).toEqual([
-      { revision: 1, changedNodeIds: [], kind: 'snapshot' },
+      { revision: 1, changedNodeIds: [], kind: 'snapshot', canUndo: true, canRedo: false },
     ]);
   });
 
@@ -986,10 +1105,42 @@ describe('Local Document Service API', () => {
       );
       if ('running' in result) await result.running.close();
 
-      expect(result).toMatchObject({ error: failure });
+      expect(result).toMatchObject({
+        error: {
+          code: 'SERVER_STARTUP_FAILED',
+          phase: 'asset-garbage-collection',
+          cause: failure,
+        },
+      });
       expect(collect).toHaveBeenCalledTimes(1);
     } finally {
       collect.mockRestore();
+    }
+  });
+
+  it('uses one bounded startup deadline and cleans up before listening', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const collect = vi.spyOn(AssetStore.prototype, 'collectGarbage').mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 500));
+      throw new Error('late startup GC failure');
+    });
+    const close = vi.spyOn(DocumentService.prototype, 'close');
+    const startedAt = performance.now();
+
+    try {
+      await expect(startLocalFrameServer({
+        workspaceDirectory,
+        port: 0,
+        startupTimeoutMs: 200,
+      })).rejects.toMatchObject({
+        code: 'SERVER_STARTUP_TIMEOUT',
+        phase: 'asset-garbage-collection',
+      });
+      expect(performance.now() - startedAt).toBeLessThan(400);
+      expect(close).toHaveBeenCalled();
+    } finally {
+      collect.mockRestore();
+      close.mockRestore();
     }
   });
 

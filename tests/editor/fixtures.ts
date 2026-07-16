@@ -222,6 +222,8 @@ export function fixtureApi(initial = rectDocument()): FixtureApi {
       return {
         revision: document.revision,
         changedNodeIds: [],
+        canUndo: past.length > 0,
+        canRedo: future.length > 0,
         document: structuredClone(document),
       };
     }),
@@ -229,13 +231,25 @@ export function fixtureApi(initial = rectDocument()): FixtureApi {
       const previous = past.pop() ?? document;
       future.push(structuredClone(document));
       document = { ...structuredClone(previous), revision: document.revision + 1 };
-      return { revision: document.revision, changedNodeIds: [], document: structuredClone(document) };
+      return {
+        revision: document.revision,
+        changedNodeIds: [],
+        canUndo: past.length > 0,
+        canRedo: future.length > 0,
+        document: structuredClone(document),
+      };
     }),
     redo: vi.fn(async () => {
       const next = future.pop() ?? document;
       past.push(structuredClone(document));
       document = { ...structuredClone(next), revision: document.revision + 1 };
-      return { revision: document.revision, changedNodeIds: [], document: structuredClone(document) };
+      return {
+        revision: document.revision,
+        changedNodeIds: [],
+        canUndo: past.length > 0,
+        canRedo: future.length > 0,
+        document: structuredClone(document),
+      };
     }),
     importAsset: vi.fn(async (_file, expectedRevision) => {
       document = { ...document, revision: expectedRevision + 1 };

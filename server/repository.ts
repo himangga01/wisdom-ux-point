@@ -7,6 +7,7 @@ import { layoutDocument } from '../src/model/layout.js';
 import { parseDocument } from '../src/model/schema.js';
 import type { ProjectDocument } from '../src/model/types.js';
 import { assertDocumentLimits, MAX_SERIALIZED_DOCUMENT_BYTES } from './limits.js';
+import { syncDirectoryDurably } from './atomicFile.js';
 
 export const MAX_PERSISTED_DOCUMENT_BYTES = MAX_SERIALIZED_DOCUMENT_BYTES + 4 * 1024 * 1024;
 export const MAX_RECOVERY_METADATA_BYTES = 64 * 1024;
@@ -49,6 +50,7 @@ const cleanRecoveryStatus: RepositoryRecoveryStatus = {
 };
 
 export type DocumentValidator = (input: unknown) => ProjectDocument;
+export type DirectorySync = (path: string) => Promise<void>;
 
 export function validatePersistedDocument(input: unknown): ProjectDocument {
   const parsed = parseDocument(input);
@@ -155,6 +157,7 @@ export class JsonRepository {
   constructor(
     readonly workspaceDirectory: string,
     private readonly validator: DocumentValidator = validatePersistedDocument,
+    private readonly syncDirectory: DirectorySync = syncDirectoryDurably,
   ) {
     this.documentPath = join(workspaceDirectory, 'document.json');
     this.backupPath = join(workspaceDirectory, 'document.backup.json');
@@ -178,6 +181,12 @@ export class JsonRepository {
   }
 
   async load(): Promise<ProjectDocument | null> {
+    const document = await this.loadWithRecovery();
+    await this.cleanupCanonicalTemporaryFiles();
+    return document;
+  }
+
+  private async loadWithRecovery(): Promise<ProjectDocument | null> {
     try {
       const document = await readValidDocument(this.documentPath, this.validator);
       await this.loadPersistedRecoveryStatus();
@@ -266,6 +275,7 @@ export class JsonRepository {
         await rm(this.backupPath, { force: true });
         await rename(this.documentPath, this.backupPath);
         await rename(this.temporaryPath, this.documentPath);
+        await this.syncDirectory(this.workspaceDirectory);
         return;
       }
 
@@ -274,6 +284,7 @@ export class JsonRepository {
       await rm(this.documentPath, { force: true });
       await rename(this.temporaryPath, this.documentPath);
       await this.publishPreparedBackupBestEffort();
+      await this.syncDirectory(this.workspaceDirectory);
     } catch (error) {
       await rm(this.temporaryPath, { force: true }).catch(() => undefined);
       await rm(this.backupTemporaryPath, { force: true }).catch(() => undefined);
@@ -297,11 +308,13 @@ export class JsonRepository {
     await this.writeTemporary(this.temporaryPath, contents);
     await rm(this.documentPath, { force: true });
     await rename(this.temporaryPath, this.documentPath);
+    await this.syncDirectory(this.workspaceDirectory);
   }
 
   private async quarantine(sourcePath: string): Promise<string> {
     const fileName = `document.corrupt-${Date.now()}-${randomUUID()}.json`;
     await rename(sourcePath, join(this.workspaceDirectory, fileName));
+    await this.syncDirectory(this.workspaceDirectory);
     return fileName;
   }
 
@@ -402,6 +415,7 @@ export class JsonRepository {
       await handle.close();
     }
     await rename(this.recoveryTemporaryPath, this.recoveryPath);
+    await this.syncDirectory(this.workspaceDirectory);
     this.recoveryStatus = structuredClone(status);
     this.recoveryMetadataNeedsRefresh = false;
   }
@@ -475,5 +489,24 @@ export class JsonRepository {
         diagnostic: 'recovery-metadata-ignored',
       };
     }
+  }
+
+  private async cleanupCanonicalTemporaryFiles(): Promise<void> {
+    let removed = false;
+    for (const path of [
+      this.temporaryPath,
+      this.backupTemporaryPath,
+      this.recoveryTemporaryPath,
+    ]) {
+      try {
+        const metadata = await lstat(path);
+        if (!metadata.isFile() || metadata.isSymbolicLink()) continue;
+        await unlink(path);
+        removed = true;
+      } catch (error) {
+        if (!isMissing(error)) throw error;
+      }
+    }
+    if (removed) await this.syncDirectory(this.workspaceDirectory);
   }
 }

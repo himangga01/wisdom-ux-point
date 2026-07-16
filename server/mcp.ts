@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { ErrorCode, ListResourcesRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 
 import { isWellFormedUnicode } from '../src/model/schema.js';
 
@@ -52,10 +54,13 @@ async function toolResult<T extends object>(operation: () => Promise<T>) {
   }
 }
 
-function resourceError(uri: URL, error: unknown) {
-  return {
-    contents: [{ uri: uri.href, mimeType: 'application/json', text: jsonText(errorPayload(error)) }],
-  };
+function resourceError(error: unknown): never {
+  const payload = errorPayload(error).error;
+  throw new McpError(
+    ErrorCode.InvalidRequest,
+    'LocalFrame 리소스를 읽지 못했습니다.',
+    payload,
+  );
 }
 
 const OPAQUE_IDENTIFIER_PREFIX = '~lf1~';
@@ -116,6 +121,78 @@ function decodeTemplateIdentifier(value: string | string[] | undefined): string 
     throw new McpToolError('INVALID_TOOL_INPUT', '리소스 식별자가 안전 규칙을 통과하지 못했습니다.');
   }
   return decoded;
+}
+
+interface ResourceCursorPayload {
+  version: 1;
+  revision: number;
+  fixedOffset: number;
+  nodeCursor?: string;
+  checksum: string;
+}
+
+function resourceCursorChecksum(
+  revision: number,
+  fixedOffset: number,
+  nodeCursor?: string,
+): string {
+  return createHash('sha256')
+    .update(`1:${revision}:${fixedOffset}:${nodeCursor ?? ''}`)
+    .digest('hex')
+    .slice(0, 24);
+}
+
+function encodeResourceCursor(
+  revision: number,
+  fixedOffset: number,
+  nodeCursor?: string,
+): string {
+  const payload: ResourceCursorPayload = {
+    version: 1,
+    revision,
+    fixedOffset,
+    ...(nodeCursor === undefined ? {} : { nodeCursor }),
+    checksum: resourceCursorChecksum(revision, fixedOffset, nodeCursor),
+  };
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+function invalidResourceCursor(): never {
+  throw new McpError(ErrorCode.InvalidParams, 'MCP resource cursor가 올바르지 않습니다.', {
+    code: 'INVALID_MCP_CURSOR',
+    details: {},
+  });
+}
+
+function decodeResourceCursor(cursor: string, revision: number): ResourceCursorPayload {
+  if (cursor.length === 0 || cursor.length > 2_048 || !/^[A-Za-z0-9_-]+$/.test(cursor)) {
+    return invalidResourceCursor();
+  }
+  try {
+    const json = Buffer.from(cursor, 'base64url').toString('utf8');
+    if (Buffer.from(json, 'utf8').toString('base64url') !== cursor) return invalidResourceCursor();
+    const value = JSON.parse(json) as Partial<ResourceCursorPayload>;
+    if (
+      value.version !== 1 ||
+      value.revision !== revision ||
+      !Number.isInteger(value.fixedOffset) ||
+      (value.fixedOffset ?? -1) < 0 ||
+      (value.nodeCursor !== undefined && (
+        typeof value.nodeCursor !== 'string' || value.nodeCursor.length > 1_024
+      )) ||
+      value.checksum !== resourceCursorChecksum(revision, value.fixedOffset!, value.nodeCursor)
+    ) return invalidResourceCursor();
+    return value as ResourceCursorPayload;
+  } catch (error) {
+    if (error instanceof McpError) throw error;
+    return invalidResourceCursor();
+  }
+}
+
+export function mcpRecoveryStartCommand(moduleUrl = import.meta.url): 'npm run dev' | 'npm start' {
+  return /(?:^|\/)dist-server\/server\/mcp\.js$/u.test(new URL(moduleUrl).pathname)
+    ? 'npm start'
+    : 'npm run dev';
 }
 
 export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): McpServer {
@@ -198,7 +275,7 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
           }],
         };
       } catch (error) {
-        return resourceError(uri, error);
+        return resourceError(error);
       }
     },
   );
@@ -232,7 +309,7 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
           }],
         };
       } catch (error) {
-        return resourceError(uri, error);
+        return resourceError(error);
       }
     },
   );
@@ -285,7 +362,7 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
           contents: [{ uri: uri.href, mimeType: 'application/json', text: jsonText(result) }],
         };
       } catch (error) {
-        return resourceError(uri, error);
+        return resourceError(error);
       }
     },
   );
@@ -305,16 +382,82 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
           }],
         };
       } catch (error) {
-        return resourceError(uri, error);
+        return resourceError(error);
       }
     },
   );
+
+  server.server.removeRequestHandler('resources/list');
+  server.server.setRequestHandler(ListResourcesRequestSchema, async (request) => {
+    const summary = await tools.getDocumentSummary({});
+    const cursor = request.params?.cursor === undefined
+      ? undefined
+      : decodeResourceCursor(request.params.cursor, summary.revision);
+    const fixedResources = [
+      {
+        uri: 'localframe://document/current',
+        name: 'current-document',
+        title: '현재 LocalFrame 문서',
+        mimeType: 'application/json',
+      },
+      ...summary.pages.flatMap((page) => {
+        const encodedId = encodeTemplateIdentifier(page.id);
+        return encodedId === undefined ? [] : [{
+          uri: `localframe://pages/${encodedId}`,
+          name: page.name || page.id,
+          title: 'LocalFrame 페이지',
+          mimeType: 'application/json',
+        }];
+      }),
+    ];
+    const fixedOffset = cursor?.fixedOffset ?? 0;
+    if (fixedOffset > fixedResources.length) return invalidResourceCursor();
+    const resources = fixedResources.slice(fixedOffset, fixedOffset + 500);
+    const nextFixedOffset = fixedOffset + resources.length;
+    if (resources.length === 500) {
+      return {
+        resources,
+        ...(nextFixedOffset < fixedResources.length || summary.nodeCount > 0
+          ? { nextCursor: encodeResourceCursor(summary.revision, nextFixedOffset) }
+          : {}),
+      };
+    }
+    const nodePage = await tools.listNodes({
+      limit: 500 - resources.length,
+      ...(cursor?.nodeCursor === undefined ? {} : { cursor: cursor.nodeCursor }),
+    });
+    resources.push(...nodePage.nodes.flatMap((node) => {
+      const nodeId = String(node.id);
+      const encodedId = encodeTemplateIdentifier(nodeId);
+      return encodedId === undefined ? [] : [{
+        uri: `localframe://nodes/${encodedId}`,
+        name: String(node.name || node.id),
+        title: 'LocalFrame 노드',
+        description: String(node.type),
+        mimeType: 'application/json',
+      }];
+    }));
+    return {
+      resources,
+      ...(nodePage.nextCursor === undefined
+        ? {}
+        : {
+            nextCursor: encodeResourceCursor(
+              summary.revision,
+              fixedResources.length,
+              nodePage.nextCursor,
+            ),
+          }),
+    };
+  });
 
   return server;
 }
 
 export async function runMcpStdio(): Promise<void> {
-  const client = new HttpLocalServiceClient(SERVICE_URL);
+  const client = new HttpLocalServiceClient(SERVICE_URL, {
+    startCommand: mcpRecoveryStartCommand(),
+  });
   const server = createLocalFrameMcpServer(client);
   await server.connect(new StdioServerTransport());
 }

@@ -368,6 +368,50 @@ describe('properties panel', () => {
     );
   });
 
+  it('writes instance sizing and appearance edits into root overrides', async () => {
+    const user = userEvent.setup();
+    const document = componentDocument();
+    const instance = document.nodes['instance-1'] as InstanceNode;
+    instance.rootOverrides = {};
+    const execute = vi.fn().mockResolvedValue(undefined);
+    render(
+      <PropertiesPanel
+        document={document}
+        selectedId={instance.id}
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    await user.clear(screen.getByLabelText('너비'));
+    await user.type(screen.getByLabelText('너비'), '222');
+    await user.click(screen.getByRole('button', { name: '기하 적용' }));
+    await user.clear(screen.getByLabelText('채우기'));
+    await user.type(screen.getByLabelText('채우기'), '#abcdef');
+    await user.click(screen.getByRole('button', { name: '스타일 적용' }));
+
+    expect(execute).toHaveBeenNthCalledWith(1, {
+      type: 'updateNode',
+      nodeId: instance.id,
+      patch: expect.objectContaining({
+        x: instance.x,
+        y: instance.y,
+        rotation: instance.rotation,
+        rootOverrides: expect.objectContaining({
+          width: 222,
+          height: (document.nodes[instance.componentId] as ComponentNode).height,
+        }),
+      }),
+    }, document.revision);
+    expect(execute).toHaveBeenNthCalledWith(2, {
+      type: 'updateNode',
+      nodeId: instance.id,
+      patch: {
+        rootOverrides: expect.objectContaining({ fill: '#abcdef' }),
+      },
+    }, document.revision);
+  });
+
   it('rejects non-finite values and reports service validation errors in Korean', async () => {
     const user = userEvent.setup();
     const document = autoLayoutDocument();

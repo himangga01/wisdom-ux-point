@@ -1,5 +1,7 @@
 # Work Log
 
+- Extra Critical Review Round 1의 16개 accepted finding을 strict RED/GREEN으로 닫았다. 페이지별 시작 screen과 단일-root preview, instance root override 전파, rotated-parent 생성 preview, 320–390px Layers drawer, authoritative history capability, deterministic import placement를 추가했다. safe xlink canonicalization, canonical cursor pagination과 protocol resource pagination/error, typed export code, production MCP recovery 안내를 보강했다. repository directory fsync·canonical root temp cleanup, latest-only SSE backpressure, 단일 startup deadline/cleanup, request-ID 기반 secret-safe 500 logging을 구현했다. 최종 421-test suite, typecheck, clean production build, production HTTP와 built `mcp:prod` stdio smoke가 통과했고 4310/5173 listener가 종료되었다. focused 근거는 `.superpowers/sdd/extra-round1-fix-report.md`에 기록했다.
+
 - Round 2 re-review follow-up removed stale lease-triggered asset deletion, applies quarantine retention on every startup path, cleans only aged canonical atomic-write orphans before quota checks, and stabilizes initial editor page selection. Two consecutive 376-test full runs passed.
 
 - Round 2 review hardening prevents cross-page async selection leaks, cancels queued canonical imports before commit, serializes asset leases and GC per hash, and publishes asset/export bytes through fsynced temporary files. Reducer error codes now survive the HTTP/MCP boundary, MCP schemas advertise strict inputs, SSE teardown is close-safe, quarantine usage is bounded and observable, and production MCP runs from `dist-server`.

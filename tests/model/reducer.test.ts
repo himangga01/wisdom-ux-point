@@ -263,6 +263,38 @@ describe('applyCommand', () => {
     expect(deletedStart.pages['page-complete']?.flowStart).toBe(true);
   });
 
+  it('clears a page start node when it is deleted or moved below another root', () => {
+    const document = createDefaultDocument('Start cleanup');
+    document.pages['page-product']!.flowStartNodeId = 'frame-product';
+
+    const nested = applyCommand(document, {
+      type: 'reparentNode',
+      nodeId: 'frame-product',
+      pageId: 'page-product',
+      parentId: null,
+      index: 0,
+    }).document;
+    expect(nested.pages['page-product']?.flowStartNodeId).toBe('frame-product');
+
+    const withRoot = applyCommand(nested, {
+      type: 'createNode',
+      pageId: 'page-product',
+      node: frame('container-root', null),
+    }).document;
+    const reparented = applyCommand(withRoot, {
+      type: 'reparentNode',
+      nodeId: 'frame-product',
+      pageId: 'page-product',
+      parentId: 'container-root',
+      index: 0,
+    }).document;
+    expect(reparented.pages['page-product']?.flowStartNodeId).toBeUndefined();
+
+    reparented.pages['page-product']!.flowStartNodeId = 'container-root';
+    const deleted = applyCommand(reparented, { type: 'deleteNode', nodeId: 'container-root' }).document;
+    expect(deleted.pages['page-product']?.flowStartNodeId).toBeUndefined();
+  });
+
   it('applies a batch as one revision and reports changed nodes', () => {
     const document = createDefaultDocument('Reducer fixture');
 
@@ -469,6 +501,18 @@ describe('applyCommand', () => {
     ).toThrow(/asset.*does not exist/i);
     expect((withInstance.nodes['instance-1'] as InstanceNode).overrides).toEqual({});
     expect(withInstance.revision).toBe(1);
+  });
+
+  it('normalizes a newly API-created instance to explicit empty root overrides', () => {
+    const result = applyCommand(createDefaultDocument('Reducer fixture'), {
+      type: 'batch',
+      operations: [
+        { type: 'createNode', pageId: 'page-product', node: component('component-new') },
+        { type: 'createNode', pageId: 'page-product', node: instance('instance-new', 'component-new') },
+      ],
+    }).document;
+
+    expect(result.nodes['instance-new']).toMatchObject({ rootOverrides: {} });
   });
 
   it('rejects wrong-variant fields on a created node instead of preserving them', () => {

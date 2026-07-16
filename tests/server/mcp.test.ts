@@ -14,7 +14,7 @@ import { createApp } from '../../server/app.js';
 import { AssetStore } from '../../server/assets.js';
 import { DocumentService } from '../../server/documentService.js';
 import { Exporter } from '../../server/exporter.js';
-import { createLocalFrameMcpServer } from '../../server/mcp.js';
+import { createLocalFrameMcpServer, mcpRecoveryStartCommand } from '../../server/mcp.js';
 import {
   HttpLocalServiceClient,
   McpToolError,
@@ -421,7 +421,13 @@ describe('MCP dry-run service boundary', () => {
     expect(service.getDocument().nodes['dry-rect']).toBeUndefined();
     expect(service.canUndo()).toBe(false);
     expect(service.canRedo()).toBe(false);
-    expect(events).toEqual([{ revision: 0, changedNodeIds: [], kind: 'snapshot' }]);
+    expect(events).toEqual([{
+      revision: 0,
+      changedNodeIds: [],
+      kind: 'snapshot',
+      canUndo: false,
+      canRedo: false,
+    }]);
     await service.flush();
     await expect(repository.load()).resolves.toMatchObject({ revision: 0 });
 
@@ -751,6 +757,21 @@ describe('HTTP Local Document Service client', () => {
     );
   });
 
+  it('uses npm start recovery guidance for the built production MCP client', async () => {
+    expect(mcpRecoveryStartCommand('file:///workspace/dist-server/server/mcp.js')).toBe('npm start');
+    expect(mcpRecoveryStartCommand('file:///workspace/server/mcp.ts')).toBe('npm run dev');
+    const client = new HttpLocalServiceClient('http://127.0.0.1:4310', {
+      fetch: vi.fn(async () => { throw new TypeError('fetch failed'); }) as typeof fetch,
+      timeoutMs: 50,
+      startCommand: 'npm start',
+    });
+
+    await expect(client.get('/api/document')).rejects.toMatchObject({
+      code: 'SERVICE_UNAVAILABLE',
+      details: { startCommand: 'npm start' },
+    });
+  });
+
   it.each([
     ['REVISION_CONFLICT', 409],
     ['PERSISTENCE_FAILED', 503],
@@ -758,6 +779,11 @@ describe('HTTP Local Document Service client', () => {
     ['NODE_NOT_FOUND', 404],
     ['PAGE_NOT_FOUND', 404],
     ['NODE_LOCKED', 423],
+    ['INVALID_EXPORT', 400],
+    ['EXPORT_LIMIT_EXCEEDED', 413],
+    ['EXPORT_TOO_LARGE', 413],
+    ['EXPORT_NOT_FOUND', 404],
+    ['EXPORT_ABORTED', 499],
   ] as const)('preserves typed %s errors and sends the fixed MCP client header', async (code, status) => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       expect(new Headers(init?.headers).get('X-LocalFrame-Client')).toBe('mcp');
@@ -836,7 +862,7 @@ describe('HTTP Local Document Service client', () => {
 });
 
 describe('MCP protocol registration', () => {
-  it('bounds resource discovery without failing a valid document above 500 total nodes', async () => {
+  it('paginates list_nodes and resource discovery without losing nodes above 500', async () => {
     const directory = await temporaryDirectory();
     const document = createDefaultDocument('Bounded discovery');
     for (let index = 0; index < 499; index += 1) {
@@ -854,26 +880,80 @@ describe('MCP protocol registration', () => {
 
     try {
       const listed = await client.listResources();
-      const nodeResources = listed.resources.filter((resource) =>
-        resource.uri.startsWith('localframe://nodes/'));
-      expect(nodeResources).toHaveLength(500);
-      expect(nodeResources.map((resource) => resource.uri)).not.toContain(
-        'localframe://nodes/frame-complete',
-      );
+      expect(listed.nextCursor).toEqual(expect.any(String));
+      const nextResources = await client.listResources({ cursor: listed.nextCursor });
+      const nodeUris = [...listed.resources, ...nextResources.resources]
+        .filter((resource) => resource.uri.startsWith('localframe://nodes/'))
+        .map((resource) => resource.uri);
+      expect(new Set(nodeUris).size).toBe(Object.keys(document.nodes).length);
+      expect(nodeUris).toContain('localframe://nodes/frame-complete');
 
       const direct = await client.readResource({ uri: 'localframe://nodes/frame-complete' });
       expect(JSON.parse(textResource(direct.contents[0]!))).toMatchObject({
         node: { id: 'frame-complete' },
       });
 
-      const toolResult = await client.callTool({ name: 'list_nodes', arguments: {} });
-      expect(toolResult.isError).toBe(true);
-      expect(toolResult.content).toEqual([
-        expect.objectContaining({
-          type: 'text',
-          text: expect.stringContaining('MCP_RESPONSE_TOO_LARGE'),
-        }),
+      const first = await client.callTool({
+        name: 'list_nodes',
+        arguments: { limit: 200 },
+      });
+      expect(first.isError).not.toBe(true);
+      expect(first.structuredContent).toMatchObject({
+        revision: 0,
+        nodes: expect.arrayContaining([expect.objectContaining({ id: 'frame-product' })]),
+        nextCursor: expect.any(String),
+      });
+      expect((first.structuredContent?.nodes as unknown[])).toHaveLength(200);
+      expect(
+        (first.structuredContent?.nodes as Array<{ id: string }>).slice(0, 2).map((node) => node.id),
+      ).toEqual(['frame-product', 'resource-0']);
+      const second = await client.callTool({
+        name: 'list_nodes',
+        arguments: { limit: 200, cursor: first.structuredContent?.nextCursor },
+      });
+      expect(second.isError).not.toBe(true);
+      expect(second.structuredContent).toMatchObject({ revision: 0, nextCursor: expect.any(String) });
+      const firstIds = new Set(
+        (first.structuredContent?.nodes as Array<{ id: string }>).map((node) => node.id),
+      );
+      expect(
+        (second.structuredContent?.nodes as Array<{ id: string }>).every((node) => !firstIds.has(node.id)),
+      ).toBe(true);
+
+      const invalidCursor = await client.callTool({
+        name: 'list_nodes',
+        arguments: { limit: 200, cursor: `${String(first.structuredContent?.nextCursor)}tampered` },
+      });
+      expect(invalidCursor.isError).toBe(true);
+      expect(invalidCursor.content).toEqual([
+        expect.objectContaining({ text: expect.stringContaining('INVALID_MCP_CURSOR') }),
       ]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('surfaces missing MCP resources as protocol errors with safe structured details', async () => {
+    const directory = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(directory),
+      createDefaultDocument('Resource error semantics'),
+    );
+    activeServices.push(service);
+    const baseUrl = await listen(createApp({ service }));
+    const server = createLocalFrameMcpServer(new HttpLocalServiceClient(baseUrl));
+    const client = new Client({ name: 'localframe-resource-error-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      await expect(client.readResource({ uri: 'localframe://nodes/missing-node' })).rejects.toMatchObject({
+        data: expect.objectContaining({
+          code: 'MCP_RESOURCE_NOT_FOUND',
+          details: expect.objectContaining({ status: 404 }),
+        }),
+      });
     } finally {
       await client.close();
       await server.close();
@@ -972,9 +1052,8 @@ describe('MCP protocol registration', () => {
         'localframe://nodes/..%2Fsecret',
         'localframe://nodes/foo%5C..%5Csecret',
       ]) {
-        const rejected = await client.readResource({ uri });
-        expect(JSON.parse(textResource(rejected.contents[0]!))).toMatchObject({
-          error: { code: 'INVALID_TOOL_INPUT' },
+        await expect(client.readResource({ uri })).rejects.toMatchObject({
+          data: { code: 'INVALID_TOOL_INPUT' },
         });
       }
     } finally {
@@ -1056,9 +1135,8 @@ describe('MCP protocol registration', () => {
         'localframe://nodes/..%2Fsecret',
         'localframe://nodes/foo%5C..%5Csecret',
       ]) {
-        const rejected = await client.readResource({ uri });
-        expect(JSON.parse(textResource(rejected.contents[0]!))).toMatchObject({
-          error: { code: 'INVALID_TOOL_INPUT' },
+        await expect(client.readResource({ uri })).rejects.toMatchObject({
+          data: { code: 'INVALID_TOOL_INPUT' },
         });
       }
       expect(serviceClient.post).not.toHaveBeenCalledWith(

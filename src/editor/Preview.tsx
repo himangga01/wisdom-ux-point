@@ -111,6 +111,20 @@ function pageViewBox(roots: ResolvedNode[]): string {
   return `${minimumX} ${minimumY} ${Math.max(1, maximumX - minimumX)} ${Math.max(1, maximumY - minimumY)}`;
 }
 
+function previewRootIds(document: ProjectDocument, pageId: string): string[] {
+  const page = document.pages[pageId];
+  if (page === undefined) return [];
+  const eligible = (nodeId: string): boolean => {
+    const node = document.nodes[nodeId];
+    return node?.type === 'frame' || node?.type === 'component' || node?.type === 'instance';
+  };
+  if (page.flowStartNodeId !== undefined && page.rootIds.includes(page.flowStartNodeId) && eligible(page.flowStartNodeId)) {
+    return [page.flowStartNodeId];
+  }
+  const fallback = page.rootIds.find(eligible) ?? page.rootIds.find((nodeId) => document.nodes[nodeId] !== undefined);
+  return fallback === undefined ? [] : [fallback];
+}
+
 export function Preview({ document, startPageId, onClose }: PreviewProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
@@ -143,8 +157,8 @@ export function Preview({ document, startPageId, onClose }: PreviewProps) {
 
   const page = document.pages[currentPageId];
   const roots = useMemo(
-    () => (page?.rootIds ?? []).map((nodeId) => resolveNode(document, nodeId)),
-    [document, page?.rootIds],
+    () => previewRootIds(document, currentPageId).map((nodeId) => resolveNode(document, nodeId)),
+    [currentPageId, document, page?.flowStartNodeId, page?.rootIds],
   );
   const allowedPages = useMemo(
     () => new Set(document.pageOrder.filter((pageId) => document.pages[pageId] !== undefined)),

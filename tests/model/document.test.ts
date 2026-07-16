@@ -70,6 +70,57 @@ describe('document factory', () => {
 });
 
 describe('document schema', () => {
+  it('accepts a validated page start node while preserving schema version 1', () => {
+    const document = createDefaultDocument('Start node');
+    document.pages['page-product']!.flowStartNodeId = 'frame-product';
+
+    expect(parseDocument(document).pages['page-product']).toMatchObject({
+      flowStart: true,
+      flowStartNodeId: 'frame-product',
+    });
+  });
+
+  it('normalizes legacy instance root differences into explicit overrides', () => {
+    const document = createDefaultDocument('Legacy instance');
+    const master = document.nodes['frame-product']!;
+    if (master.type !== 'frame') throw new Error('Expected frame fixture');
+    const component = {
+      ...structuredClone(master),
+      id: 'component-legacy',
+      type: 'component' as const,
+      children: [],
+      componentKey: 'legacy',
+      autoLayout: null,
+    };
+    const {
+      autoLayout: _autoLayout,
+      clipContent: _clipContent,
+      ...instanceBase
+    } = structuredClone(master);
+    const instance = {
+      ...instanceBase,
+      id: 'instance-legacy',
+      type: 'instance' as const,
+      children: [],
+      width: component.width + 20,
+      fill: '#ff0000',
+      componentId: component.id,
+      overrides: {},
+    };
+    document.pages['page-product']!.rootIds = [component.id, instance.id];
+    document.nodes = {
+      [component.id]: component,
+      [instance.id]: instance,
+      'frame-complete': document.nodes['frame-complete']!,
+    };
+
+    const parsed = parseDocument(document);
+
+    expect(parsed.schemaVersion).toBe(1);
+    expect(parsed.nodes['instance-legacy']).toMatchObject({
+      rootOverrides: { width: component.width + 20, fill: '#ff0000' },
+    });
+  });
   it('parses schema version 1 documents', () => {
     const document = createDefaultDocument('상품 화면');
 

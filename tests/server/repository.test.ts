@@ -108,6 +108,57 @@ describe('JsonRepository', () => {
     await expect(repository.load()).resolves.toBeNull();
   });
 
+  it('does not acknowledge a repository save when the containing directory sync fails', async () => {
+    const directory = await temporaryDirectory();
+    const syncError = Object.assign(new Error('directory fsync failed'), { code: 'EIO' });
+    const syncDirectory = vi.fn(async () => { throw syncError; });
+    const repository = new JsonRepository(directory, parseDocument, syncDirectory);
+
+    await expect(repository.save(createDefaultDocument('Durable save'))).rejects.toBe(syncError);
+    expect(syncDirectory).toHaveBeenCalledWith(directory);
+  });
+
+  it('syncs the workspace directory after recovery rename transactions', async () => {
+    const directory = await temporaryDirectory();
+    const syncDirectory = vi.fn(async () => undefined);
+    const repository = new JsonRepository(directory, parseDocument, syncDirectory);
+    const document = createDefaultDocument('Durable recovery');
+    await repository.save(document);
+    syncDirectory.mockClear();
+    await writeFile(repository.documentPath, '{broken', 'utf8');
+
+    await expect(repository.load()).resolves.toEqual(document);
+
+    expect(syncDirectory).toHaveBeenCalledTimes(3);
+    expect(syncDirectory).toHaveBeenCalledWith(directory);
+  });
+
+  it('removes only canonical root repository temp leftovers after recovery is decided', async () => {
+    const directory = await temporaryDirectory();
+    const repository = new JsonRepository(directory);
+    const document = createDefaultDocument('Canonical temp cleanup');
+    await repository.save(document);
+    const canonicalTemps = [
+      repository.temporaryPath,
+      repository.backupTemporaryPath,
+      repository.recoveryTemporaryPath,
+    ];
+    const userFiles = [
+      join(directory, 'document.json.tmp.keep'),
+      join(directory, 'document.backup.json.tmp-user'),
+      join(directory, 'other.tmp'),
+    ];
+    await Promise.all(canonicalTemps.map((path) => writeFile(path, 'stale', 'utf8')));
+    await Promise.all(userFiles.map((path) => writeFile(path, 'keep', 'utf8')));
+
+    await expect(repository.load()).resolves.toEqual(document);
+
+    await Promise.all(canonicalTemps.map((path) => expect(stat(path)).rejects.toMatchObject({
+      code: 'ENOENT',
+    })));
+    await Promise.all(userFiles.map((path) => expect(readFile(path, 'utf8')).resolves.toBe('keep')));
+  });
+
   it('round-trips a 6 MiB canonical document in compact current and backup files', async () => {
     const directory = await temporaryDirectory();
     const repository = new JsonRepository(directory);

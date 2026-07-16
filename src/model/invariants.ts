@@ -79,6 +79,20 @@ export function validateInvariants(document: ProjectDocument): InvariantIssue[] 
       }
       rootIds.add(rootId);
     }
+    if (page.flowStartNodeId !== undefined) {
+      const startNode = document.nodes[page.flowStartNodeId];
+      if (
+        !rootIds.has(page.flowStartNodeId) ||
+        (startNode?.type !== 'frame' && startNode?.type !== 'component' && startNode?.type !== 'instance')
+      ) {
+        issues.push({
+          code: 'INVALID_FLOW_START',
+          message: `Page ${pageKey} start node must be a root frame, component, or instance`,
+          pageId: pageKey,
+          nodeId: page.flowStartNodeId,
+        });
+      }
+    }
   }
 
   for (const [nodeKey, node] of Object.entries(document.nodes)) {

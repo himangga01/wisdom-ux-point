@@ -4,12 +4,12 @@ LocalFrame은 Figma Design의 핵심 UI 설계 흐름을 로컬에서 제공하�
 
 ## 구현된 핵심 기능
 
-- 페이지 생성·선택·이름 변경·삭제와 Prototype 시작 페이지 지정
+- 페이지 생성·선택·이름 변경·삭제와 페이지별 Prototype 시작 Frame/component/instance 지정
 - 무한형 pan/zoom 캔버스, Shift 다중 선택, 그룹 이동·삭제, 레이어 선택·이름·부모·순서·숨김·잠금
 - 툴바에서 Frame, Rectangle, Ellipse, Text를 클릭/드래그 생성하고 Image, SVG와 함께 이동·8방향 크기 조절·undo/redo
 - 수평/수직 Auto layout, padding·gap·정렬, fixed/hug/fill과 중첩 layout
-- 로컬 Component master, Instance override, detach
-- click navigate/back Prototype preview와 Inspect/CSS 복사
+- 로컬 Component master, master-root 전파와 명시적 Instance root/descendant override, detach
+- 지정된 단일 시작 화면을 사용하는 click navigate/back Prototype preview와 Inspect/CSS 복사
 - 안전한 SVG·PNG·JPG·WebP import, SVG·PNG·JPG export
 - Figma Design/FigJam node URL의 공식 REST render import와 provenance·손실 경고
 - 동일 HTTP Command API를 사용하는 조회·편집·export MCP 도구와 문서 리소스
@@ -68,13 +68,17 @@ workspace-data/
 
 문서 mutation은 candidate를 검증한 뒤 atomic save가 성공해야만 메모리 revision, undo/redo, idempotency, SSE에 공개됩니다. 저장 실패는 `PERSISTENCE_FAILED` 503으로 반환되어 성공으로 오인되지 않습니다. 손상되거나 제한을 초과한 current/backup은 각각 원본 바이트를 quarantine에 보존하고, backup 복구 또는 새 문서 시작 상태와 격리 파일 목록을 `/api/status`에 표시합니다. API에는 절대 경로를 노출하지 않습니다.
 
+문서·backup·복구 metadata·quarantine rename은 파일 fsync 뒤 workspace directory sync까지 끝나야 성공으로 응답합니다. Windows가 directory fsync에 `EPERM`을 반환하는 경우에는 이미 완료된 file fsync를 내구성 경계로 사용합니다. 복구 결정 뒤에는 정확히 `document.json.tmp`, `document.backup.json.tmp`, `document.recovery.json.tmp`인 일반 파일만 정리하며 비슷한 이름의 사용자 파일과 심볼릭 링크는 보존합니다. `/api/status`와 mutation/SSE 응답의 `canUndo`/`canRedo`가 현재 bounded history 상태를 나타냅니다.
+
 canonical 문서는 직렬화 8 MiB, 노드 10,000개, asset metadata 10,000개로 제한됩니다. `.localframe.json` import는 별도 8 MiB+envelope body 경계를 사용하고 command/MCP body는 1,000,000 bytes로 제한합니다. history는 entry 크기를 한 번만 계산하며 최대 100개이면서 합계 64 MiB를 넘지 않습니다. workspace blob 기본 한도는 전체 1 GiB, asset 512 MiB, export 256 MiB/200개입니다. quota 압박 때 검증된 export만 LRU 제거합니다. asset은 current, undo/redo, durable backup, 진행 중 stage/export 어디에서도 참조하지 않을 때만 best-effort GC로 제거됩니다. quota 초과는 `WORKSPACE_QUOTA_EXCEEDED` 507입니다.
 
 asset은 SHA-256 ID로 중복 제거하고 읽기·동일 해시 재사용 때 내용을 다시 검증합니다. export도 format+bytes 해시를 읽기와 쓰기 양쪽에서 확인하며, 임의 경로가 아닌 `workspace-data/exports`에만 저장합니다. raw `POST /api/assets`는 지원하지 않고 revisioned `/api/import/assets`만 사용합니다. 이 폴더는 로컬 작업 데이터이므로 필요한 경우 별도로 백업하세요.
 
-서비스 시작 시 5분보다 오래된 원자 저장 임시 파일을 정리합니다. LocalFrame의 정확한 hash·확장자·UUID 패턴과 일치하는 일반 파일만 대상으로 하며, 최근 파일·심볼릭 링크·임의 사용자 파일은 건드리지 않습니다.
+서비스 시작 시 5분보다 오래된 자산/export 원자 저장 임시 파일을 정리합니다. LocalFrame의 정확한 hash·확장자·UUID 패턴과 일치하는 일반 파일만 대상으로 하며, 최근 파일·심볼릭 링크·임의 사용자 파일은 건드리지 않습니다.
 
-서버는 요청 수락 전에 current 및 유효한 backup 문서가 참조하지 않는 자산을 정리하며, 이 시작 정리에 실패하면 quota가 오염된 상태로 listen하지 않고 시작 자체를 실패시킵니다. 종료 시에는 신규 HTTP 수락을 먼저 중지하고 SSE를 닫은 다음 진행 중 요청과 asset lease 정리를 기다린 뒤 문서 서비스를 닫습니다. HTTP drain, handler drain, asset cleanup, service close는 기본 5초의 단일 monotonic attempt budget을 공유하며, 초과하면 실패 phase가 포함된 shutdown 오류를 반환합니다. 이때 durable 작업이 아직 끝나지 않았다면 문서 서비스를 무기한 기다리지 않으며, 작업이 끝난 뒤 `close()`를 다시 호출하면 새 budget으로 남은 cleanup과 service close를 이어서 완료합니다. 다음 시작의 strict 정리는 비정상 종료에 남은 orphan도 다시 회수합니다.
+서버는 요청 수락 전에 current 및 유효한 backup 문서가 참조하지 않는 자산을 정리합니다. directory setup, temp cleanup, repository open, 초기 GC/lease cleanup, listen은 기본 10초의 단일 monotonic startup deadline을 공유합니다. 실패나 timeout은 phase가 포함된 오류와 함께 생성된 service/server를 역순 정리하고 listen하지 않습니다. 종료 시에는 신규 HTTP 수락을 먼저 중지하고 SSE를 닫은 다음 진행 중 요청과 asset lease 정리를 기다린 뒤 문서 서비스를 닫습니다. HTTP drain, handler drain, asset cleanup, service close는 기본 5초의 단일 monotonic attempt budget을 공유하며, 초과하면 실패 phase가 포함된 shutdown 오류를 반환합니다. 이때 durable 작업이 아직 끝나지 않았다면 문서 서비스를 무기한 기다리지 않으며, 작업이 끝난 뒤 `close()`를 다시 호출하면 새 budget으로 남은 cleanup과 service close를 이어서 완료합니다. 다음 시작의 strict 정리는 비정상 종료에 남은 orphan도 다시 회수합니다.
+
+SSE client가 backpressure를 알리면 커밋별 frame을 쌓지 않고 최신 revision 하나만 보류합니다. `drain`에서 최신 frame을 재개하며, pending frame 크기 또는 blocked 시간 한도를 넘긴 client는 닫힙니다. 예상하지 못한 HTTP 500은 body·token·asset bytes 없이 method, route, status, stack frame, request ID만 logger에 남기고 같은 request ID를 응답 header/body에 돌려줍니다.
 
 격리 파일 사용량은 `/api/status`의 `recovery.quarantineCount`와 `recovery.quarantineBytes`로 관찰할 수 있습니다. 이름이 정확히 `document.corrupt-<timestamp>-<id>.json`인 일반 파일만 오래된 순서대로 정리하며 최신 복구 사건의 파일은 primary 우선 최대 2개까지 보호합니다. 기본 보존 한도는 20개 또는 총 128 MiB이고, 다른 사용자 파일·디렉터리·심볼릭 링크는 삭제하지 않습니다.
 
@@ -103,6 +107,8 @@ npm.cmd --silent run mcp
 
 Windows MCP client 설정 예시입니다. `cwd`는 이 로컬 workspace의 절대 경로입니다.
 
+개발 service(`npm run dev`)와 TypeScript MCP entry 설정:
+
 ```json
 {
   "mcpServers": {
@@ -118,10 +124,27 @@ Windows MCP client 설정 예시입니다. `cwd`는 이 로컬 workspace의 절�
 }
 ```
 
+production build에서는 먼저 `npm start`를 실행하고 다음처럼 빌드된 MCP entry를 사용합니다. 연결 실패 안내도 `npm start`를 제시하며 `tsx`에 의존하지 않습니다.
+
+```json
+{
+  "mcpServers": {
+    "localframe-production": {
+      "command": "npm.cmd",
+      "args": ["--silent", "run", "mcp:prod"],
+      "cwd": "C:\\Users\\루루체\\Documents\\아이디어 1",
+      "env": {
+        "LOCALFRAME_SERVICE_URL": "http://127.0.0.1:4310"
+      }
+    }
+  }
+}
+```
+
 제공 도구:
 
 - `get_document_summary()`
-- `list_nodes({ pageId?, parentId?, types? })`
+- `list_nodes({ pageId?, parentId?, types?, limit?, cursor? })`
 - `get_node({ nodeId })`
 - `apply_commands({ expectedRevision, operations, dryRun?, idempotencyKey? })`
 - `export_document({ pageId?, nodeIds?, format })`
@@ -133,9 +156,9 @@ Windows MCP client 설정 예시입니다. `cwd`는 이 로컬 workspace의 절�
 - `localframe://nodes/{nodeId}`
 - `localframe://exports/{exportId}`
 
-MCP는 임의 파일 경로·URL fetch·script·raw token 입력을 받지 않으며, 직접 파일을 수정하지 않습니다. 모든 mutation은 service의 revision/validation/history 경계를 통과합니다. 서비스가 실행되지 않았으면 `SERVICE_UNAVAILABLE`과 시작 명령을 구조화해 반환합니다. Figma PAT import는 MCP에 노출하지 않습니다.
+MCP는 임의 파일 경로·URL fetch·script·raw token 입력을 받지 않으며, 직접 파일을 수정하지 않습니다. 모든 mutation은 service의 revision/validation/history 경계를 통과합니다. 서비스가 실행되지 않았으면 `SERVICE_UNAVAILABLE`과 실행 entry에 맞는 시작 명령을 구조화해 반환합니다. Figma PAT import는 MCP에 노출하지 않습니다. 리소스 조회 실패는 성공한 JSON content가 아니라 MCP protocol error이며, safe code/details를 보존합니다. export의 `INVALID_EXPORT`, `EXPORT_LIMIT_EXCEEDED`, `EXPORT_TOO_LARGE`, `EXPORT_NOT_FOUND`, `EXPORT_ABORTED`도 top-level tool error code로 유지됩니다.
 
-서비스는 Host/Origin allowlist를 JSON body와 multipart parsing보다 먼저 검사합니다. 브라우저 Origin은 configured editor origin과 정확히 일치해야 하며, originless MCP 요청은 loopback socket, 허용 Host, 내부 고정 `X-LocalFrame-Client: mcp` 헤더를 모두 만족해야 합니다. public MCP `list_nodes`는 최대 500개, projection은 최대 8 MiB이며 초과 시 구조화된 413을 반환합니다. resource discovery는 page 순서로 최대 500개 node URI만 노출하지만 목록 밖 node도 `localframe://nodes/{nodeId}` template URI로 직접 조회할 수 있습니다.
+서비스는 Host/Origin allowlist를 JSON body와 multipart parsing보다 먼저 검사합니다. 브라우저 Origin은 configured editor origin과 정확히 일치해야 하며, originless MCP 요청은 loopback socket, 허용 Host, 내부 고정 `X-LocalFrame-Client: mcp` 헤더를 모두 만족해야 합니다. public MCP `list_nodes`는 canonical `pageOrder → rootIds → children` 순서로 페이지당 최대 500개를 반환하고, 더 있으면 revision/filter-bound opaque `nextCursor`를 제공합니다. `limit`은 1–500이며 stale·변조·filter 불일치 cursor는 `INVALID_MCP_CURSOR`입니다. resource discovery도 protocol `nextCursor`로 모든 node URI를 bounded pagination하고, no-argument client는 첫 페이지를 받습니다. projection 자체는 최대 8 MiB입니다.
 
 ## 프로젝트 문서
 

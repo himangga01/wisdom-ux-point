@@ -5,6 +5,7 @@ import type {
   FrameNode,
   InstanceNode,
   InstanceOverride,
+  InstanceRootOverride,
   ProjectDocument,
   ResolvedNode,
   SceneNode,
@@ -135,6 +136,30 @@ function cloneResolvedNode(node: SceneNode, children: ResolvedNode[]): ResolvedN
   } as ResolvedNode;
 }
 
+const instanceRootKeys = [
+  'width',
+  'height',
+  'visible',
+  'opacity',
+  'fill',
+  'stroke',
+  'strokeWidth',
+  'cornerRadius',
+] as const;
+
+function applyInstanceRoot(
+  resolved: ResolvedNode,
+  component: ComponentNode,
+  overrides: InstanceRootOverride | undefined,
+): ResolvedNode {
+  if (overrides === undefined) return resolved;
+  const next = { ...resolved } as ResolvedNode;
+  for (const key of instanceRootKeys) {
+    Object.assign(next, { [key]: overrides[key] ?? component[key] });
+  }
+  return next;
+}
+
 function resolveStoredNode(
   document: ProjectDocument,
   node: SceneNode,
@@ -163,7 +188,7 @@ function resolveStoredNode(
           activeComponents,
         ),
       );
-      resolved = cloneResolvedNode(node, children);
+      resolved = applyInstanceRoot(cloneResolvedNode(node, children), component, node.rootOverrides);
     } finally {
       activeComponents.delete(component.id);
     }
@@ -189,11 +214,25 @@ export function resolveNode(document: ProjectDocument, nodeId: string): Resolved
 function detachedFrameFromInstance(
   instance: InstanceNode,
   component: ComponentNode,
+  resolved: ResolvedNode,
   children: string[],
 ): FrameNode {
-  const { componentId: _componentId, overrides: _overrides, ...base } = instance;
+  const {
+    componentId: _componentId,
+    overrides: _overrides,
+    rootOverrides: _rootOverrides,
+    ...base
+  } = instance;
   return {
     ...base,
+    width: resolved.width,
+    height: resolved.height,
+    visible: resolved.visible,
+    opacity: resolved.opacity,
+    fill: resolved.fill,
+    stroke: resolved.stroke,
+    strokeWidth: resolved.strokeWidth,
+    cornerRadius: resolved.cornerRadius,
     type: 'frame',
     children,
     autoLayout: structuredClone(component.autoLayout),
@@ -214,6 +253,7 @@ function detachedFrameFromResolved(
       sourceId: _sourceId,
       componentId: _componentId,
       overrides: _overrides,
+      rootOverrides: _rootOverrides,
       children: _children,
       ...base
     } = node;
@@ -291,7 +331,7 @@ export function detachInstance(
   };
 
   const rootChildIds = resolved.children.map((child) => materialize(child, instance.id));
-  document.nodes[instance.id] = detachedFrameFromInstance(instance, component, rootChildIds);
+  document.nodes[instance.id] = detachedFrameFromInstance(instance, component, resolved, rootChildIds);
   document.revision = inputDocument.revision + 1;
 
   const schemaResult = projectDocumentSchema.safeParse(document);

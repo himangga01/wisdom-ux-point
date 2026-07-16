@@ -111,6 +111,30 @@ export function buildGeometryCommand(
   };
 }
 
+export function buildInstanceGeometryCommand(
+  instance: InstanceNode,
+  draft: GeometryDraft,
+  options: { includePosition?: boolean } = {},
+): DocumentCommand {
+  const includePosition = options.includePosition !== false;
+  return {
+    type: 'updateNode',
+    nodeId: instance.id,
+    patch: {
+      ...(includePosition ? {
+        x: finiteNumber(draft.x, 'X'),
+        y: finiteNumber(draft.y, 'Y'),
+      } : {}),
+      rotation: finiteNumber(draft.rotation, '회전'),
+      rootOverrides: {
+        ...instance.rootOverrides,
+        width: finiteNumber(draft.width, '너비', { minimum: 0 }),
+        height: finiteNumber(draft.height, '높이', { minimum: 0 }),
+      },
+    },
+  };
+}
+
 export function buildAppearanceCommand(nodeId: string, draft: AppearanceDraft): DocumentCommand {
   return {
     type: 'updateNode',
@@ -121,6 +145,26 @@ export function buildAppearanceCommand(nodeId: string, draft: AppearanceDraft): 
       strokeWidth: finiteNumber(draft.strokeWidth, '선 두께', { minimum: 0 }),
       opacity: finiteNumber(draft.opacity, '불투명도', { minimum: 0, maximum: 1 }),
       cornerRadius: finiteNumber(draft.cornerRadius, '모서리 반경', { minimum: 0 }),
+    },
+  };
+}
+
+export function buildInstanceAppearanceCommand(
+  instance: InstanceNode,
+  draft: AppearanceDraft,
+): DocumentCommand {
+  return {
+    type: 'updateNode',
+    nodeId: instance.id,
+    patch: {
+      rootOverrides: {
+        ...instance.rootOverrides,
+        fill: draft.fill,
+        stroke: draft.stroke,
+        strokeWidth: finiteNumber(draft.strokeWidth, '선 두께', { minimum: 0 }),
+        opacity: finiteNumber(draft.opacity, '불투명도', { minimum: 0, maximum: 1 }),
+        cornerRadius: finiteNumber(draft.cornerRadius, '모서리 반경', { minimum: 0 }),
+      },
     },
   };
 }
@@ -321,6 +365,7 @@ export function buildInstanceCommand(document: ProjectDocument, component: Compo
     y: component.y + 24,
     componentId: component.id,
     overrides: {},
+    rootOverrides: {},
   };
   return {
     type: 'createNode',

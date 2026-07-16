@@ -9,6 +9,8 @@ interface LayersPanelProps {
   mutationDisabled: boolean;
   onSelectPage(pageId: string): void;
   execute(command: DocumentCommand): void;
+  drawerOpen?: boolean;
+  onCloseDrawer?(): void;
 }
 
 interface LayerRowProps extends LayersPanelProps {
@@ -72,6 +74,10 @@ function LayerRow({ document, pageId, mutationDisabled, onSelectPage, execute, n
   const isInteractive = isNodeEffectivelyInteractive(document, node.id);
   const isAncestorInteractive = node.parentId === null ||
     isNodeEffectivelyInteractive(document, node.parentId);
+  const isStartEligible = node.parentId === null && (
+    node.type === 'frame' || node.type === 'component' || node.type === 'instance'
+  );
+  const isStartNode = document.pages[pageId]?.flowStartNodeId === node.id;
 
   useLayoutEffect(() => {
     if (!nameDirty) setNameDraft(node.name);
@@ -153,6 +159,20 @@ function LayerRow({ document, pageId, mutationDisabled, onSelectPage, execute, n
           </button>
         )}
         <div className="layer-actions">
+          {isStartEligible && (
+            <button
+              type="button"
+              aria-label={`${node.name} 시작 화면으로 설정`}
+              aria-pressed={isStartNode}
+              title="시작 화면으로 설정"
+              disabled={mutationDisabled || !isInteractive || isStartNode}
+              onClick={() => execute({
+                type: 'updatePage',
+                pageId,
+                patch: { flowStartNodeId: node.id },
+              })}
+            >▶</button>
+          )}
           <button
             type="button"
             aria-label={`${node.name} 이름 바꾸기`}
@@ -346,10 +366,18 @@ export function LayersPanel({
   mutationDisabled,
   onSelectPage,
   execute,
+  drawerOpen = false,
+  onCloseDrawer = () => undefined,
 }: LayersPanelProps) {
   const page = document.pages[pageId];
   return (
-    <aside className="left-panel" aria-label="페이지와 레이어">
+    <aside className={`left-panel${drawerOpen ? ' is-drawer-open' : ''}`} aria-label="페이지와 레이어">
+      <button
+        className="layers-drawer-close"
+        type="button"
+        aria-label="레이어 패널 닫기"
+        onClick={onCloseDrawer}
+      >×</button>
       <section className="pages-section">
         <div className="panel-heading">
           <h2>페이지</h2>

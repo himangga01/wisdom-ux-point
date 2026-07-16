@@ -204,6 +204,41 @@ describe('SVG canvas', () => {
     );
   });
 
+  it('previews a reverse drag in parent-local coordinates under the full rotated transform', () => {
+    const document = rectDocument();
+    Object.assign(document.nodes['frame-1']!, {
+      x: 80, y: 60, width: 200, height: 100, rotation: 90,
+    });
+    useEditorStore.setState({ activeTool: 'rect' });
+    const api = renderCanvas(document);
+    const canvas = screen.getByLabelText('디자인 캔버스');
+
+    fireEvent.pointerDown(screen.getByTestId('node-frame-1'), {
+      clientX: 336, clientY: 142, pointerId: 531,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 316, clientY: 102, pointerId: 531 });
+
+    const preview = globalThis.document.querySelector<SVGRectElement>('.creation-preview');
+    expect(preview).not.toBeNull();
+    if (preview === null) throw new Error('creation preview is missing');
+    expect(preview.parentElement).toHaveAttribute(
+      'transform',
+      expect.stringMatching(/^matrix\(/),
+    );
+    expect(preview).toHaveAttribute('x', '20');
+    expect(preview).toHaveAttribute('y', '-10');
+    expect(preview).toHaveAttribute('width', '40');
+    expect(preview).toHaveAttribute('height', '20');
+
+    fireEvent.pointerUp(canvas, { clientX: 316, clientY: 102, pointerId: 531 });
+    expect(api.execute).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'createNode',
+      node: expect.objectContaining({
+        parentId: 'frame-1', x: 20, y: -10, width: 40, height: 20,
+      }),
+    }), 0);
+  });
+
   it('creates beside a leaf instead of attempting to parent into the leaf', () => {
     useEditorStore.setState({ activeTool: 'rect' });
     const api = renderCanvas();
@@ -333,6 +368,46 @@ describe('SVG canvas', () => {
       },
       0,
     );
+  });
+
+  it('writes instance resize dimensions as root overrides while keeping drag placement local', () => {
+    const document = rendererDocument();
+    const instance = document.nodes['instance-1'] as InstanceNode;
+    instance.rootOverrides = {};
+    const api = renderCanvas(document);
+    const canvas = screen.getByLabelText('디자인 캔버스');
+
+    fireEvent.pointerDown(screen.getByTestId('node-instance-1'), {
+      clientX: 0, clientY: 0, pointerId: 601,
+    });
+    fireEvent.pointerUp(canvas, { clientX: 0, clientY: 0, pointerId: 601 });
+    fireEvent.pointerDown(screen.getByTestId('resize-handle-se'), {
+      clientX: 0, clientY: 0, pointerId: 602,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 20, clientY: 10, pointerId: 602 });
+    fireEvent.pointerUp(canvas, { clientX: 20, clientY: 10, pointerId: 602 });
+
+    expect(api.execute).toHaveBeenLastCalledWith({
+      type: 'updateNode',
+      nodeId: instance.id,
+      patch: {
+        x: instance.x,
+        y: instance.y,
+        rootOverrides: { width: instance.width + 20, height: instance.height + 10 },
+      },
+    }, 0);
+
+    api.execute.mockClear();
+    fireEvent.pointerDown(screen.getByTestId('node-instance-1'), {
+      clientX: 0, clientY: 0, pointerId: 603,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 12, clientY: 8, pointerId: 603 });
+    fireEvent.pointerUp(canvas, { clientX: 12, clientY: 8, pointerId: 603 });
+    expect(api.execute).toHaveBeenCalledWith({
+      type: 'updateNode',
+      nodeId: instance.id,
+      patch: { x: instance.x + 12, y: instance.y + 8 },
+    }, 0);
   });
 
   it.each([
