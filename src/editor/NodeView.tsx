@@ -45,6 +45,7 @@ function shapeFor(node: ResolvedNode, width: number, height: number): ReactNode 
       return <ellipse cx={width / 2} cy={height / 2} rx={width / 2} ry={height / 2} {...common} />;
     case 'text': {
       const x = node.textAlign === 'left' ? 0 : node.textAlign === 'center' ? width / 2 : width;
+      const lines = node.text.split('\n');
       return (
         <text
           x={x}
@@ -58,7 +59,11 @@ function shapeFor(node: ResolvedNode, width: number, height: number): ReactNode 
           fontSize={node.fontSize}
           fontWeight={node.fontWeight}
         >
-          {node.text}
+          {lines.map((line, index) => (
+            <tspan key={index} x={x} dy={index === 0 ? 0 : node.lineHeight}>
+              {line === '' ? '\u00a0' : line}
+            </tspan>
+          ))}
         </text>
       );
     }

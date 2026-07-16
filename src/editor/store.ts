@@ -20,11 +20,13 @@ export interface TransformPreview {
 
 interface EditorState {
   selectedIds: string[];
+  activePageId: string | null;
   activeTool: ActiveTool;
   viewport: Viewport;
   isPreviewOpen: boolean;
   transformPreview: TransformPreview | null;
   setSelectedIds(selectedIds: string[]): void;
+  setActivePageId(activePageId: string | null): void;
   setActiveTool(activeTool: ActiveTool): void;
   setViewport(viewport: Viewport): void;
   setPreviewOpen(isPreviewOpen: boolean): void;
@@ -33,6 +35,7 @@ interface EditorState {
 
 export const initialEditorState = {
   selectedIds: [] as string[],
+  activePageId: null as string | null,
   activeTool: 'select' as const,
   viewport: { x: 96, y: 72, zoom: 1 },
   isPreviewOpen: false,
@@ -42,6 +45,7 @@ export const initialEditorState = {
 export const useEditorStore = create<EditorState>((set) => ({
   ...initialEditorState,
   setSelectedIds: (selectedIds) => set({ selectedIds: [...new Set(selectedIds)] }),
+  setActivePageId: (activePageId) => set({ activePageId }),
   setActiveTool: (activeTool) => set({ activeTool }),
   setViewport: (viewport) => set({ viewport }),
   setPreviewOpen: (isPreviewOpen) => set({ isPreviewOpen }),

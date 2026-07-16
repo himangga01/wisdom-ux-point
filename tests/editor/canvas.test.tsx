@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Canvas } from '../../src/editor/Canvas.js';
 import { resetEditorStore, useEditorStore } from '../../src/editor/store.js';
 import { fixtureApi, rectDocument, rendererDocument } from './fixtures.js';
+import type { InstanceNode, TextNode } from '../../src/model/types.js';
 
 afterEach(() => {
   cleanup();
@@ -134,6 +135,48 @@ describe('SVG canvas', () => {
     );
   });
 
+  it.each([
+    ['w', { clientX: 30, clientY: 40 }, { x: 30, y: 0, width: 90, height: 80 }],
+    ['n', { clientX: 60, clientY: 20 }, { x: 0, y: 20, width: 120, height: 60 }],
+    ['w', { clientX: 200, clientY: 40 }, { x: 119, y: 0, width: 1, height: 80 }],
+  ] as const)('resizes from the %s handle with a one-pixel minimum', (handle, target, patch) => {
+    const api = renderCanvas();
+    const canvas = screen.getByLabelText('디자인 캔버스');
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), { clientX: 0, clientY: 0 });
+    fireEvent.pointerUp(canvas, { clientX: 0, clientY: 0 });
+    fireEvent.pointerDown(screen.getByTestId(`resize-handle-${handle}`), {
+      clientX: 0,
+      clientY: 0,
+      button: 0,
+      pointerId: 15,
+    });
+    fireEvent.pointerMove(canvas, { ...target, pointerId: 15 });
+    fireEvent.pointerUp(canvas, { ...target, pointerId: 15 });
+
+    expect(api.execute).toHaveBeenCalledWith(
+      { type: 'updateNode', nodeId: 'rect-1', patch },
+      0,
+    );
+  });
+
+  it('does not start resize from a non-primary button', () => {
+    const api = renderCanvas();
+    const canvas = screen.getByLabelText('디자인 캔버스');
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), { clientX: 0, clientY: 0 });
+    fireEvent.pointerUp(canvas, { clientX: 0, clientY: 0 });
+    fireEvent.pointerDown(screen.getByTestId('resize-handle-se'), {
+      clientX: 120,
+      clientY: 80,
+      button: 2,
+      pointerId: 16,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 150, clientY: 100, pointerId: 16 });
+    fireEvent.pointerUp(canvas, { clientX: 150, clientY: 100, pointerId: 16 });
+
+    expect(useEditorStore.getState().transformPreview).toBeNull();
+    expect(api.execute).not.toHaveBeenCalled();
+  });
+
   it('zooms around the pointer and pans with the middle mouse button', () => {
     renderCanvas();
     const canvas = screen.getByLabelText('디자인 캔버스');
@@ -156,6 +199,82 @@ describe('SVG canvas', () => {
       y: zoomed.y + 40,
       zoom: zoomed.zoom,
     });
+  });
+
+  it('pans with Space from a node without selecting or mutating it', () => {
+    const api = renderCanvas();
+    const canvas = screen.getByLabelText('디자인 캔버스');
+    const before = useEditorStore.getState().viewport;
+    fireEvent.keyDown(window, { code: 'Space' });
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), {
+      clientX: 30,
+      clientY: 20,
+      button: 0,
+      pointerId: 17,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 80, clientY: 60, pointerId: 17 });
+    fireEvent.pointerUp(canvas, { clientX: 80, clientY: 60, pointerId: 17 });
+    fireEvent.keyUp(window, { code: 'Space' });
+
+    expect(useEditorStore.getState().viewport).toMatchObject({
+      x: before.x + 50,
+      y: before.y + 40,
+      zoom: before.zoom,
+    });
+    expect(useEditorStore.getState().selectedIds).toEqual([]);
+    expect(api.execute).not.toHaveBeenCalled();
+  });
+
+  it('does not consume Space from ordinary interface controls', () => {
+    const document = rectDocument();
+    render(
+      <>
+        <button type="button">작업 버튼</button>
+        <Canvas
+          api={fixtureApi(document)}
+          document={document}
+          pageId="page-1"
+          onMutationError={vi.fn()}
+        />
+      </>,
+    );
+
+    expect(fireEvent.keyDown(screen.getByRole('button', { name: '작업 버튼' }), {
+      code: 'Space',
+    })).toBe(true);
+  });
+
+  it('offers canvas instructions and moves selection by keyboard at the service revision', () => {
+    const api = renderCanvas();
+    const canvas = screen.getByLabelText('디자인 캔버스');
+    expect(canvas).not.toHaveAttribute('role', 'application');
+    expect(canvas).toHaveAttribute('tabindex', '0');
+    expect(screen.getByText(/화살표 키로 선택한 레이어를 이동/)).toBeInTheDocument();
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), { clientX: 0, clientY: 0 });
+    fireEvent.pointerUp(canvas, { clientX: 0, clientY: 0 });
+
+    fireEvent.keyDown(canvas, { key: 'ArrowRight', shiftKey: true });
+
+    expect(api.execute).toHaveBeenCalledWith(
+      { type: 'updateNode', nodeId: 'rect-1', patch: { x: 10, y: 0 } },
+      0,
+    );
+  });
+
+  it('renders newline text as line-height-spaced tspans', () => {
+    const document = rendererDocument();
+    (document.nodes['component-label'] as TextNode).lineHeight = 28;
+    (document.nodes['instance-1'] as InstanceNode).overrides['component-label'] = {
+      text: '첫째 줄\n둘째 줄',
+    };
+    renderCanvas(document);
+
+    const text = screen.getByTestId('node-component-label').querySelector('text');
+    const lines = text?.querySelectorAll('tspan');
+    expect(lines).toHaveLength(2);
+    expect(lines?.[0]).toHaveTextContent('첫째 줄');
+    expect(lines?.[1]).toHaveTextContent('둘째 줄');
+    expect(lines?.[1]).toHaveAttribute('dy', '28');
   });
 
   it('captures the active pointer for the full gesture lifecycle', () => {
@@ -199,6 +318,34 @@ describe('SVG canvas', () => {
     expect(releasePointerCapture).toHaveBeenCalledWith(8);
     expect(useEditorStore.getState().transformPreview).toBeNull();
     expect(api.execute).not.toHaveBeenCalled();
+  });
+
+  it('cancels transient preview when capture is lost or canvas unmounts', () => {
+    const document = rectDocument();
+    const api = fixtureApi(document);
+    const view = render(
+      <Canvas api={api} document={document} pageId="page-1" onMutationError={vi.fn()} />,
+    );
+    const canvas = screen.getByLabelText('디자인 캔버스');
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), {
+      clientX: 10,
+      clientY: 10,
+      pointerId: 21,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 30, clientY: 20, pointerId: 21 });
+    expect(useEditorStore.getState().transformPreview).not.toBeNull();
+    fireEvent.lostPointerCapture(canvas, { pointerId: 21 });
+    expect(useEditorStore.getState().transformPreview).toBeNull();
+    expect(api.execute).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), {
+      clientX: 10,
+      clientY: 10,
+      pointerId: 22,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 30, clientY: 20, pointerId: 22 });
+    view.unmount();
+    expect(useEditorStore.getState().transformPreview).toBeNull();
   });
 
   it('commits against the revision captured when the gesture started', () => {

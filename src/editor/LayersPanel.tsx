@@ -4,6 +4,8 @@ import { isNodeEffectivelyInteractive, useEditorStore } from './store.js';
 interface LayersPanelProps {
   document: ProjectDocument;
   pageId: string;
+  mutationDisabled: boolean;
+  onSelectPage(pageId: string): void;
   execute(command: DocumentCommand): void;
 }
 
@@ -23,7 +25,7 @@ const nodeGlyph: Record<SceneNode['type'], string> = {
   instance: '◇',
 };
 
-function LayerRow({ document, pageId, execute, node, depth }: LayerRowProps) {
+function LayerRow({ document, pageId, mutationDisabled, onSelectPage, execute, node, depth }: LayerRowProps) {
   const selectedIds = useEditorStore((state) => state.selectedIds);
   const setSelectedIds = useEditorStore((state) => state.setSelectedIds);
   const siblings = node.parentId === null
@@ -78,7 +80,7 @@ function LayerRow({ document, pageId, execute, node, depth }: LayerRowProps) {
             type="button"
             aria-label={`${node.name} ${node.visible ? '숨기기' : '보이기'}`}
             title={node.visible ? '숨기기' : '보이기'}
-            disabled={!isAncestorInteractive || node.locked}
+            disabled={mutationDisabled || !isAncestorInteractive || node.locked}
             onClick={() => execute({
               type: 'updateNode', nodeId: node.id, patch: { visible: !node.visible },
             })}
@@ -89,7 +91,7 @@ function LayerRow({ document, pageId, execute, node, depth }: LayerRowProps) {
             type="button"
             aria-label={`${node.name} ${node.locked ? '잠금 해제' : '잠그기'}`}
             title={node.locked ? '잠금 해제' : '잠그기'}
-            disabled={!isAncestorInteractive}
+            disabled={mutationDisabled || !isAncestorInteractive}
             onClick={() => execute({
               type: 'updateNode', nodeId: node.id, patch: { locked: !node.locked },
             })}
@@ -100,14 +102,14 @@ function LayerRow({ document, pageId, execute, node, depth }: LayerRowProps) {
             type="button"
             aria-label={`${node.name} 위로 이동`}
             title="위로 이동"
-            disabled={!isInteractive}
+            disabled={mutationDisabled || !isInteractive}
             onClick={() => reorder(index + 1)}
           >↑</button>
           <button
             type="button"
             aria-label={`${node.name} 아래로 이동`}
             title="아래로 이동"
-            disabled={!isInteractive}
+            disabled={mutationDisabled || !isInteractive}
             onClick={() => reorder(Math.max(0, index - 1))}
           >↓</button>
         </div>
@@ -121,6 +123,8 @@ function LayerRow({ document, pageId, execute, node, depth }: LayerRowProps) {
                 key={child.id}
                 document={document}
                 pageId={pageId}
+                mutationDisabled={mutationDisabled}
+                onSelectPage={onSelectPage}
                 execute={execute}
                 node={child}
                 depth={depth + 1}
@@ -133,7 +137,13 @@ function LayerRow({ document, pageId, execute, node, depth }: LayerRowProps) {
   );
 }
 
-export function LayersPanel({ document, pageId, execute }: LayersPanelProps) {
+export function LayersPanel({
+  document,
+  pageId,
+  mutationDisabled,
+  onSelectPage,
+  execute,
+}: LayersPanelProps) {
   const page = document.pages[pageId];
   return (
     <aside className="left-panel" aria-label="페이지와 레이어">
@@ -152,6 +162,7 @@ export function LayersPanel({ document, pageId, execute }: LayersPanelProps) {
                 aria-label={`${candidate.name} 페이지`}
                 aria-current={candidate.id === pageId ? 'page' : undefined}
                 className={candidate.id === pageId ? 'is-current' : ''}
+                onClick={() => onSelectPage(candidate.id)}
               >
                 <span aria-hidden="true">▤</span>
                 {candidate.name}
@@ -173,6 +184,8 @@ export function LayersPanel({ document, pageId, execute }: LayersPanelProps) {
                 key={node.id}
                 document={document}
                 pageId={pageId}
+                mutationDisabled={mutationDisabled}
+                onSelectPage={onSelectPage}
                 execute={execute}
                 node={node}
                 depth={0}

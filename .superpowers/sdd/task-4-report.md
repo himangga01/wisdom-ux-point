@@ -109,3 +109,51 @@ npm.cmd test
 ```
 
 PowerShell execution policy가 `npm.ps1` 실행을 막아 동일한 공식 Windows shim인 `npm.cmd`로 모든 검증을 수행했다.
+
+## Independent review 후속 RED/GREEN
+
+두 번째 독립 review의 UI interaction·접근성·renderer 지적을 production 변경 전에 회귀 테스트로 추가했다.
+
+RED:
+
+```text
+npm.cmd test -- tests/editor
+# 3 files, 8 failed / 19 passed
+```
+
+예상 실패:
+
+- authoritative reload가 끝나기 전 visibility/reorder를 두 번 누르면 동일 payload가 연속 예약됨
+- page button이 첫 page만 표시하고 active page/selection을 전환하지 않음
+- SVG에 `role=application`이 남고 focus/instruction/Arrow 이동 경로가 없음
+- newline text가 단일 SVG text node로 렌더됨
+- non-primary resize가 command를 만들고 lost capture/unmount가 preview를 남김
+- Properties placeholder가 아직 제공하지 않는 편집 기능을 약속함
+
+기존 north/west/clamp resize와 Space pan은 새 characterization test에서 즉시 통과해 구현을 변경하지 않고 회귀 범위만 추가했다.
+
+GREEN:
+
+- mutation/ref single-flight와 disabled layer/history controls로 duplicate action을 authoritative reload 완료 전 차단했다.
+- UI-only `activePageId`와 page switching을 추가하고 page 변경 시 이전 selection을 비웠다.
+- SVG를 focusable하게 만들고 설명 텍스트를 연결했으며 `role=application` 없이 Arrow/Shift+Arrow를 revisioned command로 전송한다.
+- Space pan listener는 button/input/textarea/select/contenteditable의 기본 keyboard 동작을 소비하지 않는다.
+- text newline을 `lineHeight` 간격의 `<tspan>`으로 렌더한다.
+- primary-button resize, `lostpointercapture`, unrelated pointer, pointer cancel, unmount preview cleanup을 검증했다.
+- right panel은 속성 편집이 다음 milestone임을 명시한다.
+
+최종 검증:
+
+```text
+npm.cmd test -- tests/editor
+# 3 files, 28 tests passed
+
+npm.cmd test
+# 15 files, 161 tests passed
+
+npm.cmd run typecheck
+# app/server TypeScript checks exited 0
+
+npm.cmd run build
+# tsc, Vite 108-module client build, server build exited 0
+```

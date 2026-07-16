@@ -5,6 +5,7 @@ import type { ApiClient } from './api.js';
 import { Canvas } from './Canvas.js';
 import { LayersPanel } from './LayersPanel.js';
 import { Toolbar } from './Toolbar.js';
+import { useEditorStore } from './store.js';
 
 export interface AppProps {
   api: ApiClient;
@@ -17,8 +18,13 @@ function errorMessage(error: unknown): string {
 export function App({ api }: AppProps) {
   const [document, setDocument] = useState<ProjectDocument | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [isMutationPending, setMutationPending] = useState(false);
+  const activePageId = useEditorStore((state) => state.activePageId);
+  const setActivePageId = useEditorStore((state) => state.setActivePageId);
+  const setSelectedIds = useEditorStore((state) => state.setSelectedIds);
   const documentRef = useRef<ProjectDocument | null>(null);
   const mutationTail = useRef<Promise<void>>(Promise.resolve());
+  const mutationPendingRef = useRef(false);
 
   const acceptDocument = useCallback((nextDocument: ProjectDocument): void => {
     if (
@@ -74,11 +80,33 @@ export function App({ api }: AppProps) {
     };
   }, [acceptDocument, api]);
 
-  const pageId = useMemo(() => document?.pageOrder[0] ?? '', [document]);
+  const pageId = useMemo(() => {
+    if (document === null) return '';
+    return activePageId !== null && document.pages[activePageId] !== undefined
+      ? activePageId
+      : document.pageOrder[0] ?? '';
+  }, [activePageId, document]);
+
+  useEffect(() => {
+    if (document === null) return;
+    if (activePageId !== null && document.pages[activePageId] !== undefined) return;
+    setActivePageId(document.pageOrder[0] ?? null);
+    setSelectedIds([]);
+  }, [activePageId, document, setActivePageId, setSelectedIds]);
+
+  const selectPage = useCallback((nextPageId: string): void => {
+    if (documentRef.current?.pages[nextPageId] === undefined) return;
+    setActivePageId(nextPageId);
+    setSelectedIds([]);
+  }, [setActivePageId, setSelectedIds]);
+
   const enqueueMutation = useCallback((
     mutate: (expectedRevision: number) => Promise<unknown>,
     capturedRevision?: number,
   ): Promise<void> => {
+    if (mutationPendingRef.current) return Promise.resolve();
+    mutationPendingRef.current = true;
+    setMutationPending(true);
     const operation = mutationTail.current.then(async () => {
       let currentDocument = documentRef.current;
       if (currentDocument === null) currentDocument = await reload();
@@ -86,10 +114,15 @@ export function App({ api }: AppProps) {
       await mutate(capturedRevision ?? currentDocument.revision);
       await reload();
     });
-    const handled = operation.catch(async (nextError: unknown) => {
-      setError(errorMessage(nextError));
-      await reload();
-    });
+    const handled = operation
+      .catch(async (nextError: unknown) => {
+        setError(errorMessage(nextError));
+        await reload();
+      })
+      .finally(() => {
+        mutationPendingRef.current = false;
+        setMutationPending(false);
+      });
     mutationTail.current = handled;
     return handled;
   }, [reload]);
@@ -117,14 +150,26 @@ export function App({ api }: AppProps) {
 
   return (
     <div className="app-shell">
-      <Toolbar revision={document.revision} onUndo={undo} onRedo={redo} />
+      <Toolbar
+        revision={document.revision}
+        mutationDisabled={isMutationPending}
+        onUndo={undo}
+        onRedo={redo}
+      />
       {error !== null && <div className="error-banner" role="alert">{error}</div>}
       <div className="workspace">
-        <LayersPanel document={document} pageId={pageId} execute={execute} />
+        <LayersPanel
+          document={document}
+          pageId={pageId}
+          mutationDisabled={isMutationPending}
+          onSelectPage={selectPage}
+          execute={execute}
+        />
         <Canvas
           api={api}
           document={document}
           pageId={pageId}
+          mutationDisabled={isMutationPending}
           executeCommand={execute}
           onMutationError={(nextError) => setError(errorMessage(nextError))}
         />
@@ -136,7 +181,7 @@ export function App({ api }: AppProps) {
           <div className="properties-empty">
             <span className="properties-icon" aria-hidden="true">◇</span>
             <strong>레이어를 선택하세요</strong>
-            <p>선택한 레이어의 위치와 스타일이 여기에 표시됩니다.</p>
+            <p>속성 편집은 다음 단계에서 연결됩니다.</p>
           </div>
         </aside>
       </div>

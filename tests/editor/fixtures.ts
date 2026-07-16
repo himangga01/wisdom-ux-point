@@ -69,6 +69,35 @@ export function rectDocument(): ProjectDocument {
   };
 }
 
+export function twoPageDocument(): ProjectDocument {
+  const document = rectDocument();
+  const sourceFrame = document.nodes['frame-1'] as FrameNode;
+  const secondFrame: FrameNode = {
+    ...structuredClone(sourceFrame),
+    id: 'frame-2',
+    name: '두 번째 화면',
+    children: ['rect-2'],
+    x: 40,
+    y: 40,
+  };
+  const secondRect: RectNode = {
+    ...structuredClone(document.nodes['rect-1'] as RectNode),
+    id: 'rect-2',
+    name: 'Second Rectangle',
+    parentId: secondFrame.id,
+    fill: '#00b894',
+  };
+  document.pageOrder.push('page-2');
+  document.pages['page-2'] = {
+    id: 'page-2',
+    name: '두 번째 페이지',
+    rootIds: [secondFrame.id],
+  };
+  document.nodes[secondFrame.id] = secondFrame;
+  document.nodes[secondRect.id] = secondRect;
+  return document;
+}
+
 export function rendererDocument(): ProjectDocument {
   const document = rectDocument();
   const frame = document.nodes['frame-1'] as FrameNode;

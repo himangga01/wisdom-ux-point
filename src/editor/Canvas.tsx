@@ -2,6 +2,7 @@ import {
   useEffect,
   useMemo,
   useRef,
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from 'react';
@@ -28,6 +29,7 @@ export interface CanvasProps {
   api: ApiClient;
   document: ProjectDocument;
   pageId: string;
+  mutationDisabled?: boolean;
   executeCommand?(command: DocumentCommand, capturedRevision: number): void;
   onMutationError(error: unknown): void;
 }
@@ -169,6 +171,7 @@ export function Canvas({
   api,
   document,
   pageId,
+  mutationDisabled = false,
   executeCommand,
   onMutationError,
 }: CanvasProps) {
@@ -180,6 +183,7 @@ export function Canvas({
   const setViewport = useEditorStore((state) => state.setViewport);
   const setTransformPreview = useEditorStore((state) => state.setTransformPreview);
   const gesture = useRef<Gesture | null>(null);
+  const canvasRef = useRef<SVGSVGElement>(null);
   const spacePressed = useRef(false);
 
   const page = document.pages[pageId];
@@ -199,7 +203,9 @@ export function Canvas({
 
   useEffect(() => {
     const keyDown = (event: KeyboardEvent): void => {
-      if (event.code === 'Space' && !(event.target instanceof HTMLInputElement)) {
+      const isInterfaceControl = event.target instanceof Element &&
+        event.target.closest('button, input, textarea, select, [contenteditable="true"]') !== null;
+      if (event.code === 'Space' && !isInterfaceControl) {
         spacePressed.current = true;
         event.preventDefault();
       }
@@ -213,6 +219,13 @@ export function Canvas({
       window.removeEventListener('keydown', keyDown);
       window.removeEventListener('keyup', keyUp);
     };
+  }, []);
+
+  useEffect(() => () => {
+    const current = gesture.current;
+    gesture.current = null;
+    if (current !== null) releasePointer(current);
+    useEditorStore.getState().setTransformPreview(null);
   }, []);
 
   useEffect(() => {
@@ -241,6 +254,8 @@ export function Canvas({
     }
 
     setSelectedIds([nodeId]);
+    canvasRef.current?.focus();
+    if (mutationDisabled) return;
     if (hasRotatedCoordinateSystem(document, nodeId)) return;
     const origin = previewFor(node);
     setTransformPreview(origin);
@@ -262,6 +277,7 @@ export function Canvas({
     event: ReactPointerEvent<SVGRectElement>,
   ): void => {
     if (gesture.current !== null) return;
+    if (event.button !== 0 || mutationDisabled) return;
     event.preventDefault();
     event.stopPropagation();
     if (selectedNode === undefined) return;
@@ -332,8 +348,8 @@ export function Canvas({
   const finishGesture = (event: ReactPointerEvent<SVGSVGElement>): void => {
     const current = gesture.current;
     if (current === null || event.pointerId !== current.pointerId) return;
-    releasePointer(current);
     gesture.current = null;
+    releasePointer(current);
     if (current.kind === 'pan') return;
     const preview = useEditorStore.getState().transformPreview;
     setTransformPreview(null);
@@ -348,6 +364,37 @@ export function Canvas({
       executeCommand(command, current.capturedRevision);
     } else {
       void api.execute(command, current.capturedRevision).catch(onMutationError);
+    }
+  };
+
+  const sendKeyboardMove = (event: ReactKeyboardEvent<SVGSVGElement>): void => {
+    const offsets: Partial<Record<string, Point>> = {
+      ArrowLeft: { x: -1, y: 0 },
+      ArrowRight: { x: 1, y: 0 },
+      ArrowUp: { x: 0, y: -1 },
+      ArrowDown: { x: 0, y: 1 },
+    };
+    const offset = offsets[event.key];
+    if (
+      offset === undefined ||
+      selectedNode === undefined ||
+      hasUnsupportedRotation ||
+      mutationDisabled
+    ) return;
+    event.preventDefault();
+    const multiplier = event.shiftKey ? 10 : 1;
+    const command: DocumentCommand = {
+      type: 'updateNode',
+      nodeId: selectedNode.id,
+      patch: {
+        x: selectedNode.x + offset.x * multiplier,
+        y: selectedNode.y + offset.y * multiplier,
+      },
+    };
+    if (executeCommand !== undefined) {
+      executeCommand(command, document.revision);
+    } else {
+      void api.execute(command, document.revision).catch(onMutationError);
     }
   };
 
@@ -377,13 +424,17 @@ export function Canvas({
   return (
     <main className="canvas-panel">
       <svg
+        ref={canvasRef}
         className={`design-canvas tool-${activeTool}`}
         aria-label="디자인 캔버스"
-        role="application"
+        aria-describedby="canvas-keyboard-instructions"
+        tabIndex={0}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishGesture}
         onPointerCancel={cancelGesture}
+        onLostPointerCapture={cancelGesture}
+        onKeyDown={sendKeyboardMove}
         onWheel={handleWheel}
       >
         <defs>
@@ -420,6 +471,9 @@ export function Canvas({
           )}
         </g>
       </svg>
+      <p id="canvas-keyboard-instructions" className="sr-only">
+        레이어를 선택한 뒤 화살표 키로 선택한 레이어를 이동합니다. Shift와 함께 누르면 10픽셀 이동합니다.
+      </p>
       <div className="canvas-status" aria-hidden="true">
         <span>{page?.name ?? '빈 페이지'}</span>
         <span>{Math.round(viewport.zoom * 100)}%</span>

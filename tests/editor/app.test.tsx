@@ -2,12 +2,13 @@
 import '@testing-library/jest-dom/vitest';
 
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { App } from '../../src/editor/App.js';
-import { resetEditorStore } from '../../src/editor/store.js';
+import { resetEditorStore, useEditorStore } from '../../src/editor/store.js';
 import type { ProjectDocument } from '../../src/model/types.js';
-import { fixtureApi, rectDocument } from './fixtures.js';
+import { fixtureApi, rectDocument, twoPageDocument } from './fixtures.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -30,6 +31,7 @@ describe('editor shell', () => {
     expect(screen.getByText('Rectangle')).toBeInTheDocument();
     expect(screen.getByLabelText('디자인 캔버스')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '속성' })).toBeInTheDocument();
+    expect(screen.getByText('속성 편집은 다음 단계에서 연결됩니다.')).toBeInTheDocument();
   });
 
   it('reloads the authoritative document after a revision event', async () => {
@@ -66,5 +68,20 @@ describe('editor shell', () => {
       expect(screen.queryByRole('button', { name: '오래된 페이지 페이지' })).not.toBeInTheDocument();
     });
     expect(screen.getByRole('button', { name: '최신 페이지 페이지' })).toBeInTheDocument();
+  });
+
+  it('switches the rendered page and clears selection from the previous page', async () => {
+    const user = userEvent.setup();
+    render(<App api={fixtureApi(twoPageDocument())} />);
+    await user.click(await screen.findByLabelText('Rectangle 레이어 선택'));
+    expect(useEditorStore.getState().selectedIds).toEqual(['rect-1']);
+
+    await user.click(screen.getByRole('button', { name: '두 번째 페이지 페이지' }));
+
+    expect(useEditorStore.getState().activePageId).toBe('page-2');
+    expect(useEditorStore.getState().selectedIds).toEqual([]);
+    expect(screen.queryByTestId('node-rect-1')).not.toBeInTheDocument();
+    expect(screen.getByTestId('node-rect-2')).toBeInTheDocument();
+    expect(screen.getByText('Second Rectangle')).toBeInTheDocument();
   });
 });

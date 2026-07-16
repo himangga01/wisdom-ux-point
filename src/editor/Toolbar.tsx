@@ -2,11 +2,12 @@ import { useEditorStore } from './store.js';
 
 interface ToolbarProps {
   revision: number;
+  mutationDisabled: boolean;
   onUndo(): void;
   onRedo(): void;
 }
 
-export function Toolbar({ revision, onUndo, onRedo }: ToolbarProps) {
+export function Toolbar({ revision, mutationDisabled, onUndo, onRedo }: ToolbarProps) {
   const activeTool = useEditorStore((state) => state.activeTool);
   const setActiveTool = useEditorStore((state) => state.setActiveTool);
   const viewport = useEditorStore((state) => state.viewport);
@@ -43,8 +44,8 @@ export function Toolbar({ revision, onUndo, onRedo }: ToolbarProps) {
       </div>
       <div className="toolbar-spacer" />
       <div className="toolbar-group history-controls" aria-label="편집 기록">
-        <button type="button" aria-label="실행 취소" onClick={onUndo}>↶</button>
-        <button type="button" aria-label="다시 실행" onClick={onRedo}>↷</button>
+        <button type="button" aria-label="실행 취소" disabled={mutationDisabled} onClick={onUndo}>↶</button>
+        <button type="button" aria-label="다시 실행" disabled={mutationDisabled} onClick={onRedo}>↷</button>
       </div>
       <div className="toolbar-group zoom-controls" aria-label="확대 및 축소">
         <button type="button" aria-label="축소" onClick={() => setZoom(viewport.zoom / 1.2)}>−</button>
