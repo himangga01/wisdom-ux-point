@@ -18,7 +18,7 @@
 * { box-sizing: border-box; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
-html, body, #root { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+html, body, #root, .app-root { width: 100%; height: 100%; margin: 0; overflow: hidden; }
 button { color: inherit; font: inherit; }
 
 button:focus-visible {
@@ -139,6 +139,7 @@ button:focus-visible {
 .properties-icon { display: grid; place-items: center; width: 38px; height: 38px; margin-bottom: 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); color: #aaa0df; }
 
 .properties-scroll { min-height: 0; overflow-x: hidden; overflow-y: auto; scrollbar-color: #40424f transparent; }
+.property-controls { min-width: 0; margin: 0; border: 0; padding: 0; }
 .property-group { display: grid; gap: 9px; padding: 14px; border-bottom: 1px solid var(--border); }
 .property-group h3 { margin: 0 0 2px; color: #d7d8df; font-size: 11px; font-weight: 800; letter-spacing: .025em; }
 .property-grid { display: grid; gap: 7px; }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 
 import { resolveNode } from '../model/components.js';
 import type { ProjectDocument, PrototypeInteraction, ResolvedNode } from '../model/types.js';
@@ -29,16 +29,49 @@ function transformFor(node: ResolvedNode): string {
     : `translate(${node.x} ${node.y}) rotate(${node.rotation} ${node.width / 2} ${node.height / 2})`;
 }
 
+function safeDomId(value: string): string {
+  return value.replace(/[^a-zA-Z0-9_-]/g, '-');
+}
+
 function Hotspots({
+  document,
   node,
+  renderPath,
   onActivate,
 }: {
+  document: ProjectDocument;
   node: ResolvedNode;
+  renderPath: string;
   onActivate(interaction: PrototypeInteraction): void;
 }) {
   if (!node.visible) return null;
+  const instanceMaster = node.type === 'instance' ? document.nodes[node.componentId] : undefined;
+  const hasClip =
+    ((node.type === 'frame' || node.type === 'component') && node.clipContent === true) ||
+    (node.type === 'instance' && instanceMaster?.type === 'component' && instanceMaster.clipContent === true);
+  const clipId = `preview-hotspot-clip-${safeDomId(renderPath)}-${safeDomId(node.id)}`;
+  const children = node.children.map((child, index) => (
+    <Hotspots
+      key={`${child.id}-${index}`}
+      document={document}
+      node={child}
+      renderPath={`${renderPath}-${index}`}
+      onActivate={onActivate}
+    />
+  ));
   return (
     <g transform={transformFor(node)}>
+      {hasClip && (
+        <defs>
+          <clipPath id={clipId} clipPathUnits="userSpaceOnUse">
+            <rect
+              width={node.width}
+              height={node.height}
+              rx={Math.min(node.cornerRadius, node.width / 2, node.height / 2)}
+            />
+          </clipPath>
+        </defs>
+      )}
       {node.prototypeInteraction !== undefined && node.prototypeInteraction !== null && (
         <rect
           data-testid="preview-hotspot"
@@ -60,9 +93,11 @@ function Hotspots({
           }}
         />
       )}
-      {node.children.map((child, index) => (
-        <Hotspots key={`${child.id}-${index}`} node={child} onActivate={onActivate} />
-      ))}
+      {hasClip ? (
+        <g data-testid={`preview-hotspot-clip-${node.id}`} clipPath={`url(#${clipId})`}>
+          {children}
+        </g>
+      ) : children}
     </g>
   );
 }
@@ -77,6 +112,9 @@ function pageViewBox(roots: ResolvedNode[]): string {
 }
 
 export function Preview({ document, startPageId, onClose }: PreviewProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const requestedInitialPage = useMemo(
     () => initialPageId(document, startPageId),
     [document, startPageId],
@@ -84,8 +122,20 @@ export function Preview({ document, startPageId, onClose }: PreviewProps) {
   const [currentPageId, setCurrentPageId] = useState(requestedInitialPage);
   const [backStack, setBackStack] = useState<string[]>([]);
   const [navigationError, setNavigationError] = useState<string | null>(null);
+  const currentPageRef = useRef(requestedInitialPage);
+  const backStackRef = useRef<string[]>([]);
 
   useEffect(() => {
+    openerRef.current = globalThis.document.activeElement instanceof HTMLElement
+      ? globalThis.document.activeElement
+      : null;
+    closeButtonRef.current?.focus();
+    return () => openerRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    currentPageRef.current = requestedInitialPage;
+    backStackRef.current = [];
     setCurrentPageId(requestedInitialPage);
     setBackStack([]);
     setNavigationError(null);
@@ -102,13 +152,14 @@ export function Preview({ document, startPageId, onClose }: PreviewProps) {
   );
 
   const goBack = (): void => {
-    setBackStack((current) => {
-      const previousPageId = current.at(-1);
-      if (previousPageId === undefined) return current;
-      setCurrentPageId(previousPageId);
-      setNavigationError(null);
-      return current.slice(0, -1);
-    });
+    const previousPageId = backStackRef.current.at(-1);
+    if (previousPageId === undefined) return;
+    const nextStack = backStackRef.current.slice(0, -1);
+    backStackRef.current = nextStack;
+    currentPageRef.current = previousPageId;
+    setBackStack(nextStack);
+    setCurrentPageId(previousPageId);
+    setNavigationError(null);
   };
 
   const activate = (interaction: PrototypeInteraction): void => {
@@ -120,13 +171,51 @@ export function Preview({ document, startPageId, onClose }: PreviewProps) {
       setNavigationError('문서 안의 페이지로만 이동할 수 있습니다. 연결된 페이지를 확인하세요.');
       return;
     }
-    setBackStack((current) => [...current, currentPageId]);
+    const sourcePageId = currentPageRef.current;
+    if (interaction.destinationPageId === sourcePageId) return;
+    const nextStack = [...backStackRef.current, sourcePageId];
+    backStackRef.current = nextStack;
+    currentPageRef.current = interaction.destinationPageId;
+    setBackStack(nextStack);
     setCurrentPageId(interaction.destinationPageId);
     setNavigationError(null);
   };
 
+  const handleDialogKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      onClose();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const focusable = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
+    ) ?? []).filter((element) => element.getAttribute('aria-hidden') !== 'true');
+    if (focusable.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable.at(-1);
+    if (first === undefined || last === undefined) return;
+    if (event.shiftKey && globalThis.document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && globalThis.document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
   return (
-    <div className="preview-overlay" role="dialog" aria-modal="true" aria-label="프로토타입 미리보기">
+    <div
+      ref={dialogRef}
+      className="preview-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="프로토타입 미리보기"
+      onKeyDown={handleDialogKeyDown}
+    >
       <header className="preview-toolbar">
         <div>
           <strong>프로토타입 미리보기</strong>
@@ -134,7 +223,7 @@ export function Preview({ document, startPageId, onClose }: PreviewProps) {
         </div>
         <div className="preview-actions">
           <button type="button" aria-label="뒤로" disabled={backStack.length === 0} onClick={goBack}>← 뒤로</button>
-          <button type="button" aria-label="미리보기 닫기" onClick={onClose}>닫기</button>
+          <button ref={closeButtonRef} type="button" aria-label="미리보기 닫기" onClick={onClose}>닫기</button>
         </div>
       </header>
       {navigationError !== null && <p className="preview-error" role="alert">{navigationError}</p>}
@@ -163,7 +252,13 @@ export function Preview({ document, startPageId, onClose }: PreviewProps) {
             </g>
             <g className="preview-hotspot-layer">
               {roots.map((root, index) => (
-                <Hotspots key={`${root.id}-${index}`} node={root} onActivate={activate} />
+                <Hotspots
+                  key={`${root.id}-${index}`}
+                  document={document}
+                  node={root}
+                  renderPath={`preview-hotspots-${currentPageId}-${index}`}
+                  onActivate={activate}
+                />
               ))}
             </g>
           </svg>

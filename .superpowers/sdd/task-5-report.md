@@ -139,3 +139,127 @@
 - Flow-start metadata is honored in Preview and surfaced in Properties. Editing page-level flow-start metadata is intentionally absent because the approved command API has no page-update command and Task 5 did not authorize model/server expansion.
 - Properties intentionally edits exactly one selected node. Multiple selection remains a Canvas/Layers concern and shows the honest single-selection empty state.
 - Controller-led independent review is intentionally not claimed here; it occurs after this task handoff.
+
+## Controller review follow-up
+
+The controller review requested five follow-up changes. All Important findings and the decomposition minor were implemented in the follow-up commit.
+
+### Revision-safe property drafts
+
+- Removed the global document revision from the selected form key; selection identity alone now owns form lifetime.
+- Added field-level dirty tracking in `usePropertyDraft.ts`. Unedited fields synchronize from every authoritative node revision, while locally edited fields remain intact across unrelated SSE reloads.
+- A successful submission records its starting revision. Once App's Promise completes and a different authoritative revision is present, all drafts clear their dirty markers and reconcile to the service node.
+- Mutation-pending state disables the complete form control tree with one semantic `fieldset`, including CSS copy and every text/select/action control.
+- Failed submissions keep the user's draft and service diagnostic instead of pretending it was reconciled.
+
+### Properties decomposition
+
+- Extracted all numeric validation and semantic command construction into pure `propertyCommands.ts` builders.
+- Extracted reusable `Field`, `NumberField`, and `Group` presentation components into `PropertyControls.tsx`.
+- Added reducer-backed pure-builder tests for geometry validation, Auto Layout, prototype whitelisting, Component conversion, Instance creation, and detach materialization.
+- Reduced `PropertiesPanel.tsx` from 758 to 527 lines; it now owns orchestration and section composition instead of reducer command algorithms.
+
+### Complete Preview modal behavior
+
+- Preview captures the opener, moves initial focus to its close button, traps forward/reverse Tab inside enabled modal controls, closes on Escape, and restores opener focus on unmount.
+- App now renders Preview as a sibling of a persistent editor background. While Preview is open, the background is both `inert` and `aria-hidden`; both attributes are removed on close.
+
+### Clip-accurate hotspots and navigation history
+
+- The hotspot tree now mirrors `NodeView` child clipping for Frames, Components, and Instances whose Component master has `clipContent`.
+- Each clip uses the same node geometry and corner-radius bound as the read-only renderer, so visually clipped overflow is not pointer-active in the browser.
+- Current page and back stack have synchronous refs. Same-page navigation is a no-op, and rapid stale duplicate clicks cannot append duplicate back entries.
+- Back updates state and refs as one local transaction, keeping the button state consistent after duplicate attempts.
+
+### Follow-up RED evidence
+
+1. Pure command boundary:
+
+   ```text
+   npm.cmd test -- tests/editor/propertyCommands.test.ts
+   # exit 1; expected missing propertyCommands.js module
+   ```
+
+2. Dirty drafts and pending controls:
+
+   ```text
+   npm.cmd test -- tests/editor/properties.test.tsx
+   # 6 passed, 3 failed
+   # dirty width reset to 390; pending X input remained enabled in two tests
+   ```
+
+3. Modal lifecycle and App isolation:
+
+   ```text
+   npm.cmd test -- tests/editor/preview.test.tsx tests/editor/app.test.tsx
+   # 7 passed, 2 failed
+   # close button never received initial focus; editor-background boundary was absent
+   ```
+
+4. Clip and history behavior:
+
+   ```text
+   npm.cmd test -- tests/editor/preview.test.tsx
+   # 4 passed, 2 failed
+   # same-page navigation enabled Back; no hotspot clip wrapper existed
+   ```
+
+### Follow-up GREEN and final verification
+
+- Pure builders plus Properties integration:
+
+  ```text
+  npm.cmd test -- tests/editor/propertyCommands.test.ts tests/editor/properties.test.tsx
+  # 2 files, 10 tests passed
+  ```
+
+- Dirty drafts and pending controls:
+
+  ```text
+  npm.cmd test -- tests/editor/properties.test.tsx
+  # 1 file, 9 tests passed
+  ```
+
+- Modal lifecycle and App isolation:
+
+  ```text
+  npm.cmd test -- tests/editor/preview.test.tsx tests/editor/app.test.tsx
+  # 2 files, 9 tests passed
+  ```
+
+- Clip-accurate hotspots and idempotent navigation:
+
+  ```text
+  npm.cmd test -- tests/editor/preview.test.tsx
+  # 1 file, 6 tests passed
+  ```
+
+- Required model/editor regression gate:
+
+  ```text
+  npm.cmd test -- tests/model tests/editor
+  # 12 files, 118 tests passed
+  ```
+
+- Complete repository suite:
+
+  ```text
+  npm.cmd test
+  # 18 files, 182 tests passed
+  ```
+
+- Compiler and production build:
+
+  ```text
+  npm.cmd run typecheck
+  # app and server TypeScript projects exited 0
+
+  npm.cmd run build
+  # tsc build, Vite client build (114 modules), and server build exited 0
+  ```
+
+### Follow-up scope audit
+
+- `NodeView.tsx`, model, server, import/export, asset, and MCP code remain unchanged.
+- No external destination is accepted by Preview or the Prototype command builder.
+- Work remains intentionally single-selection and uses the approved App mutation queue/revision capture.

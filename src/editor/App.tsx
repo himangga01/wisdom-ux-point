@@ -171,7 +171,13 @@ export function App({ api }: AppProps) {
   }
 
   return (
-    <div className="app-shell">
+    <div className="app-root">
+      <div
+        className="app-shell"
+        data-testid="editor-background"
+        aria-hidden={isPreviewOpen ? true : undefined}
+        inert={isPreviewOpen}
+      >
       <Toolbar
         revision={document.revision}
         mutationDisabled={isMutationPending}
@@ -202,6 +208,7 @@ export function App({ api }: AppProps) {
           mutationDisabled={isMutationPending}
           execute={executeProperties}
         />
+      </div>
       </div>
       {isPreviewOpen && (
         <Preview

@@ -82,12 +82,115 @@ function commandExecutor(api = fixtureApi()) {
   };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
 });
 
 describe('properties panel', () => {
+  it('preserves dirty fields across unrelated revisions while pristine fields synchronize', async () => {
+    const user = userEvent.setup();
+    const document = autoLayoutDocument();
+    const { execute } = commandExecutor();
+    const view = render(
+      <PropertiesPanel
+        document={document}
+        selectedId="frame-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    await user.clear(screen.getByLabelText('너비'));
+    await user.type(screen.getByLabelText('너비'), '333');
+
+    const unrelatedRevision = structuredClone(document);
+    unrelatedRevision.revision = 1;
+    (unrelatedRevision.nodes['frame-1'] as FrameNode).height = 900;
+    unrelatedRevision.nodes['rect-1']!.fill = '#00b894';
+    view.rerender(
+      <PropertiesPanel
+        document={unrelatedRevision}
+        selectedId="frame-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    expect(screen.getByLabelText('너비')).toHaveValue('333');
+    expect(screen.getByLabelText('높이')).toHaveValue('900');
+  });
+
+  it('disables every control while pending and reconciles a submitted draft after reload', async () => {
+    const user = userEvent.setup();
+    const document = autoLayoutDocument();
+    const completion = deferred<unknown>();
+    const execute = vi.fn(() => completion.promise);
+    const view = render(
+      <PropertiesPanel
+        document={document}
+        selectedId="frame-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+
+    await user.clear(screen.getByLabelText('너비'));
+    await user.type(screen.getByLabelText('너비'), '333');
+    await user.click(screen.getByRole('button', { name: '기하 적용' }));
+    for (const control of screen.getByLabelText('속성 패널').querySelectorAll('button,input,select,textarea')) {
+      expect(control).toBeDisabled();
+    }
+
+    const reloaded = structuredClone(document);
+    reloaded.revision = 1;
+    (reloaded.nodes['frame-1'] as FrameNode).width = 240;
+    view.rerender(
+      <PropertiesPanel
+        document={reloaded}
+        selectedId="frame-1"
+        mutationDisabled={true}
+        execute={execute}
+      />,
+    );
+    expect(screen.getByLabelText('너비')).toHaveValue('333');
+
+    completion.resolve(undefined);
+    view.rerender(
+      <PropertiesPanel
+        document={reloaded}
+        selectedId="frame-1"
+        mutationDisabled={false}
+        execute={execute}
+      />,
+    );
+    await waitFor(() => expect(screen.getByLabelText('너비')).toHaveValue('240'));
+  });
+
+  it('disables all panel controls when App reports a pending mutation', () => {
+    const { execute } = commandExecutor();
+    render(
+      <PropertiesPanel
+        document={autoLayoutDocument()}
+        selectedId="frame-1"
+        mutationDisabled
+        execute={execute}
+      />,
+    );
+
+    for (const control of screen.getByLabelText('속성 패널').querySelectorAll('button,input,select,textarea')) {
+      expect(control).toBeDisabled();
+    }
+  });
+
   it('updates auto layout and sizing through one batch command', async () => {
     const user = userEvent.setup();
     const document = autoLayoutDocument();

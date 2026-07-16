@@ -94,9 +94,16 @@ describe('editor shell', () => {
     expect(screen.getByRole('heading', { name: '기하' })).toBeInTheDocument();
     expect(screen.getByLabelText('너비')).toHaveValue('120');
 
-    await user.click(screen.getByRole('button', { name: '프로토타입 미리보기' }));
+    const opener = screen.getByRole('button', { name: '프로토타입 미리보기' });
+    const background = screen.getByTestId('editor-background');
+    await user.click(opener);
     expect(screen.getByRole('dialog', { name: '프로토타입 미리보기' })).toBeInTheDocument();
+    expect(background).toHaveAttribute('aria-hidden', 'true');
+    expect(background).toHaveAttribute('inert');
     await user.click(screen.getByRole('button', { name: '미리보기 닫기' }));
     expect(screen.queryByRole('dialog', { name: '프로토타입 미리보기' })).not.toBeInTheDocument();
+    expect(background).not.toHaveAttribute('aria-hidden');
+    expect(background).not.toHaveAttribute('inert');
+    expect(opener).toHaveFocus();
   });
 });

@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Preview } from '../../src/editor/Preview.js';
-import type { FrameNode, ProjectDocument, RectNode, TextNode } from '../../src/model/types.js';
+import type { ComponentNode, FrameNode, InstanceNode, ProjectDocument, RectNode, TextNode } from '../../src/model/types.js';
 import { rectDocument } from './fixtures.js';
 
 function prototypeDocument(): ProjectDocument {
@@ -70,9 +70,73 @@ function prototypeDocument(): ProjectDocument {
   return document;
 }
 
+function clippedInstanceDocument(): ProjectDocument {
+  const document = prototypeDocument();
+  const frame = document.nodes['frame-a'] as FrameNode;
+  const component: ComponentNode = {
+    ...frame,
+    id: 'component-clip',
+    type: 'component',
+    name: '클립 컴포넌트',
+    children: ['master-button'],
+    componentKey: 'clip-card',
+    clipContent: true,
+    height: 100,
+  };
+  const masterButton: RectNode = {
+    ...(document.nodes['button-a'] as RectNode),
+    id: 'master-button',
+    parentId: component.id,
+    y: 120,
+  };
+  const {
+    componentKey: _componentKey,
+    autoLayout: _autoLayout,
+    clipContent: _clipContent,
+    type: _type,
+    ...base
+  } = component;
+  const instance: InstanceNode = {
+    ...base,
+    id: 'instance-clip',
+    type: 'instance',
+    name: '클립 인스턴스',
+    children: [],
+    componentId: component.id,
+    overrides: {},
+  };
+  document.pages['page-a']!.rootIds = [instance.id];
+  document.nodes = {
+    [component.id]: component,
+    [masterButton.id]: masterButton,
+    [instance.id]: instance,
+    'frame-b': document.nodes['frame-b']!,
+    'title-b': document.nodes['title-b']!,
+  };
+  return document;
+}
+
 afterEach(cleanup);
 
 describe('prototype preview', () => {
+  it('focuses inside, traps Tab, and closes with Escape', async () => {
+    const onClose = vi.fn();
+    render(<Preview document={prototypeDocument()} startPageId="page-a" onClose={onClose} />);
+    const dialog = screen.getByRole('dialog', { name: '프로토타입 미리보기' });
+    const close = screen.getByRole('button', { name: '미리보기 닫기' });
+    const hotspot = screen.getByTestId('preview-hotspot');
+
+    await waitFor(() => expect(close).toHaveFocus());
+    hotspot.focus();
+    fireEvent.keyDown(dialog, { key: 'Tab' });
+    expect(close).toHaveFocus();
+    fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true });
+    expect(hotspot).toHaveFocus();
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('navigates on click and returns with back', async () => {
     const user = userEvent.setup();
     render(<Preview document={prototypeDocument()} startPageId="page-a" onClose={() => {}} />);
@@ -81,6 +145,44 @@ describe('prototype preview', () => {
     expect(screen.getByText('결제 완료')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '뒤로' }));
     expect(screen.getByText('상품 상세')).toBeInTheDocument();
+  });
+
+  it('keeps same-page and rapid duplicate navigation out of back history', async () => {
+    const document = prototypeDocument();
+    const button = document.nodes['button-a'] as RectNode;
+    button.prototypeInteraction = {
+      trigger: 'click',
+      action: 'navigate',
+      destinationPageId: 'page-a',
+    };
+    const view = render(<Preview document={document} startPageId="page-a" onClose={() => {}} />);
+    fireEvent.click(screen.getByTestId('preview-hotspot'));
+    expect(screen.getByRole('button', { name: '뒤로' })).toBeDisabled();
+
+    const navigationDocument = prototypeDocument();
+    view.rerender(<Preview document={navigationDocument} startPageId="page-a" onClose={() => {}} />);
+    const hotspot = screen.getByTestId('preview-hotspot');
+    fireEvent.click(hotspot);
+    fireEvent.click(hotspot);
+    expect(screen.getByText('결제 완료')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '뒤로' }));
+    expect(screen.getByText('상품 상세')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '뒤로' })).toBeDisabled();
+  });
+
+  it('clips Frame and Instance hotspots to the same child bounds as NodeView', () => {
+    const frameDocument = prototypeDocument();
+    (frameDocument.nodes['frame-a'] as FrameNode).height = 100;
+    const view = render(<Preview document={frameDocument} startPageId="page-a" onClose={() => {}} />);
+    const frameClip = screen.getByTestId('preview-hotspot-clip-frame-a');
+    expect(frameClip).toHaveAttribute('clip-path', expect.stringContaining('preview-hotspot-clip'));
+    expect(frameClip).toContainElement(screen.getByTestId('preview-hotspot'));
+
+    view.unmount();
+    render(<Preview document={clippedInstanceDocument()} startPageId="page-a" onClose={() => {}} />);
+    const instanceClip = screen.getByTestId('preview-hotspot-clip-instance-clip');
+    expect(instanceClip).toHaveAttribute('clip-path', expect.stringContaining('preview-hotspot-clip'));
+    expect(instanceClip).toContainElement(screen.getByTestId('preview-hotspot'));
   });
 
   it('uses the flow start when the requested page is unavailable and renders NodeView read-only', () => {
