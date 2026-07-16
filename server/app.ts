@@ -212,6 +212,14 @@ export function createApp(options: CreateAppOptions): express.Express {
     response.json(options.service.getDocument());
   });
 
+  app.get('/api/mcp/document', (request, response) => {
+    if (!isLoopbackRequest(request)) {
+      response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
+      return;
+    }
+    response.json(options.service.getMcpDocument());
+  });
+
   app.get('/api/mcp/summary', (request, response) => {
     if (!isLoopbackRequest(request)) {
       response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
@@ -279,6 +287,21 @@ export function createApp(options: CreateAppOptions): express.Express {
     asyncRoute(async (request, response) => {
       const input = commandRequestSchema.parse(request.body);
       response.json(await options.service.validateCommand(
+        input.command as DocumentCommand,
+        input.expectedRevision,
+      ));
+    }),
+  );
+
+  app.post(
+    '/api/mcp/commands/validate',
+    asyncRoute(async (request, response) => {
+      if (!isLoopbackRequest(request)) {
+        response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
+        return;
+      }
+      const input = commandRequestSchema.parse(request.body);
+      response.json(await options.service.validateMcpCommand(
         input.command as DocumentCommand,
         input.expectedRevision,
       ));

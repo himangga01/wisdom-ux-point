@@ -51,11 +51,6 @@ const compactCommandResponseSchema = z.object({
   changedNodeIdsTruncated: z.literal(true).optional(),
 }).strict();
 
-const validationResponseSchema = z.object({
-  revision: z.number().int().nonnegative(),
-  changedNodeIds: z.array(identifierSchema),
-}).strict();
-
 const exportResultSchema = z.object({
   id: z.string().regex(/^[a-f0-9]{32}$/),
   format: z.enum(['svg', 'png', 'jpg']),
@@ -186,11 +181,13 @@ function serviceUrl(input: string): URL {
 
 function allowedRequestPath(method: 'GET' | 'POST', path: string): boolean {
   if (method === 'GET') {
-    return path === '/api/document' || path === '/api/mcp/summary' ||
+    return path === '/api/document' || path === '/api/mcp/document' ||
+      path === '/api/mcp/summary' ||
       /^\/api\/exports\/[a-f0-9]{32}$/.test(path);
   }
   return [
     '/api/commands/validate',
+    '/api/mcp/commands/validate',
     '/api/mcp/commands',
     '/api/mcp/nodes/list',
     '/api/mcp/nodes/get',
@@ -462,7 +459,7 @@ export function createMcpTools(client: LocalServiceClient): McpTools {
   const idempotency = new Map<string, IdempotencyEntry>();
 
   const getDocument = async (): Promise<ProjectDocument> => parseDocument(
-    await client.get('/api/document'),
+    await client.get('/api/mcp/document'),
   );
 
   return {
@@ -518,11 +515,21 @@ export function createMcpTools(client: LocalServiceClient): McpTools {
       }
       if (parsed.dryRun === true) {
         const result = parseServiceResponse(
-          validationResponseSchema,
-          await client.post('/api/commands/validate', basePayload),
+          compactCommandResponseSchema,
+          await client.post('/api/mcp/commands/validate', basePayload),
           'dry-run',
         );
-        return { dryRun: true, revision: result.revision, changedNodeIds: result.changedNodeIds };
+        return {
+          dryRun: true,
+          revision: result.revision,
+          changedNodeIds: result.changedNodeIds,
+          ...(result.changedNodeIdsTruncated === true
+            ? {
+                changedNodeCount: result.changedNodeCount,
+                changedNodeIdsTruncated: true as const,
+              }
+            : {}),
+        };
       }
 
       const execute = async (): Promise<ApplyCommandsResult> => {

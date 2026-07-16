@@ -164,12 +164,12 @@ function clientFor(document = createDefaultDocument('MCP 테스트')): LocalServ
   return {
     get: vi.fn(async (path: string) => {
       if (path === '/api/mcp/summary') return summary(document);
-      if (path === '/api/document') return structuredClone(document);
+      if (path === '/api/mcp/document') return structuredClone(document);
       throw new Error(`Unexpected GET ${path}`);
     }),
     post: vi.fn(async (path: string, body: unknown) => {
       const input = body as Record<string, unknown>;
-      if (path === '/api/commands/validate') {
+      if (path === '/api/mcp/commands/validate') {
         return { revision: document.revision, changedNodeIds: ['mcp-rect'] };
       }
       if (path === '/api/mcp/commands') {
@@ -307,7 +307,7 @@ describe('LocalFrame MCP tools', () => {
 
     expect(result).toEqual({ dryRun: true, revision: 0, changedNodeIds: ['mcp-rect'] });
     expect(client.post).toHaveBeenCalledTimes(1);
-    expect(client.post).toHaveBeenCalledWith('/api/commands/validate', expect.any(Object));
+    expect(client.post).toHaveBeenCalledWith('/api/mcp/commands/validate', expect.any(Object));
   });
 
   it('returns the cached result for the same idempotency request and rejects key reuse', async () => {
@@ -570,6 +570,17 @@ describe('MCP compact service boundary', () => {
         },
       }],
     };
+    const preview = await tools.applyCommands({ ...command, dryRun: true });
+
+    expect(preview).toMatchObject({
+      dryRun: true,
+      revision: 0,
+      changedNodeIdsTruncated: true,
+      changedNodeCount: expect.any(Number),
+    });
+    expect(preview.changedNodeIds).not.toContain(legacyId);
+    expect(service.getDocument().revision).toBe(0);
+
     const result = await tools.applyCommands(command);
 
     expect(result).toMatchObject({
@@ -756,6 +767,85 @@ describe('HTTP Local Document Service client', () => {
 });
 
 describe('MCP protocol registration', () => {
+  it('round-trips every listed public ID through the real loopback adapter', async () => {
+    const directory = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(directory),
+      createDefaultDocument('Opaque resource IDs'),
+    );
+    activeServices.push(service);
+    const baseUrl = await listen(createApp({ service }));
+    const server = createLocalFrameMcpServer(new HttpLocalServiceClient(baseUrl));
+    const client = new Client({ name: 'localframe-opaque-uri-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const ids = ['percent%2Fid', '..', 'folder/../node', 'back\\slash'];
+
+    try {
+      const applied = await client.callTool({
+        name: 'apply_commands',
+        arguments: {
+          expectedRevision: 0,
+          operations: ids.map((id) => ({
+            type: 'createNode',
+            pageId: 'page-product',
+            node: rect(id),
+          })),
+        },
+      });
+      expect(applied.isError).not.toBe(true);
+
+      const listed = await client.listResources();
+      for (const id of ids) {
+        const resource = listed.resources.find((candidate) => candidate.name === id);
+        expect(resource?.uri).toMatch(/^localframe:\/\/nodes\/~lf1~[A-Za-z0-9_-]+$/);
+        const read = await client.readResource({ uri: resource!.uri });
+        expect(JSON.parse(textResource(read.contents[0]!))).toMatchObject({ node: { id } });
+      }
+
+      for (const uri of [
+        'localframe://nodes/foo%252Fbar',
+        'localframe://nodes/..%2Fsecret',
+        'localframe://nodes/foo%5C..%5Csecret',
+      ]) {
+        const rejected = await client.readResource({ uri });
+        expect(JSON.parse(textResource(rejected.contents[0]!))).toMatchObject({
+          error: { code: 'INVALID_TOOL_INPUT' },
+        });
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('returns a typed size error for an oversized current-document resource over loopback', async () => {
+    const directory = await temporaryDirectory();
+    const document = createDefaultDocument('Oversized current resource');
+    document.nodes['large-current-text'] = textNode(
+      'large-current-text',
+      'x'.repeat(13 * 1024 * 1024),
+    );
+    document.pages['page-product']!.rootIds.push('large-current-text');
+    const service = new DocumentService(new JsonRepository(directory), document);
+    activeServices.push(service);
+    const baseUrl = await listen(createApp({ service }));
+    const server = createLocalFrameMcpServer(new HttpLocalServiceClient(baseUrl));
+    const client = new Client({ name: 'localframe-large-resource-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const current = await client.readResource({ uri: 'localframe://document/current' });
+      expect(JSON.parse(textResource(current.contents[0]!))).toMatchObject({
+        error: { code: 'MCP_RESPONSE_TOO_LARGE' },
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it('round-trips encoded node IDs exactly once and rejects double encoding or traversal', async () => {
     const document = createDefaultDocument('Encoded IDs');
     const longKoreanId = '한'.repeat(256);

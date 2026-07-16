@@ -313,6 +313,10 @@ export class DocumentService {
     return cloneDocument(this.document);
   }
 
+  getMcpDocument(): ProjectDocument {
+    return assertMcpProjectionSize(cloneDocument(this.document));
+  }
+
   getDocumentAtRevision(expectedRevision: number): ProjectDocument {
     this.assertRevision(expectedRevision);
     return cloneDocument(this.document);
@@ -541,6 +545,17 @@ export class DocumentService {
         revision: this.document.revision,
         changedNodeIds: [...projection.changedNodeIds],
       };
+    });
+  }
+
+  validateMcpCommand(
+    command: DocumentCommand,
+    expectedRevision: number,
+  ): Promise<McpCommandResponse> {
+    return this.serializeMutation(async () => {
+      this.assertRevision(expectedRevision);
+      const projection = this.project(command);
+      return compactResponseFor(this.document, projection.changedNodeIds);
     });
   }
 

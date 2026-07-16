@@ -56,24 +56,58 @@ function resourceError(uri: URL, error: unknown) {
   };
 }
 
+const OPAQUE_IDENTIFIER_PREFIX = '~lf1~';
+
+function requiresOpaqueIdentifier(value: string): boolean {
+  const segments = value.split('/');
+  return value.startsWith(OPAQUE_IDENTIFIER_PREFIX) ||
+    /%[0-9A-Fa-f]{2}/.test(value) ||
+    /[\u0000-\u001f\u007f\\]/u.test(value) ||
+    segments.some((segment) => segment === '.' || segment === '..');
+}
+
+function encodeTemplateIdentifier(value: string): string {
+  return requiresOpaqueIdentifier(value)
+    ? `${OPAQUE_IDENTIFIER_PREFIX}${Buffer.from(value, 'utf8').toString('base64url')}`
+    : encodeURIComponent(value);
+}
+
+function decodeOpaqueIdentifier(value: string): string {
+  const encoded = value.slice(OPAQUE_IDENTIFIER_PREFIX.length);
+  if (encoded.length === 0 || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+    throw new McpToolError('INVALID_TOOL_INPUT', 'opaque 리소스 식별자가 올바르지 않습니다.');
+  }
+  const decoded = Buffer.from(encoded, 'base64url').toString('utf8');
+  if (Buffer.from(decoded, 'utf8').toString('base64url') !== encoded) {
+    throw new McpToolError('INVALID_TOOL_INPUT', 'opaque 리소스 식별자가 canonical 형식이 아닙니다.');
+  }
+  return decoded;
+}
+
 function decodeTemplateIdentifier(value: string | string[] | undefined): string {
   const scalar = Array.isArray(value) ? value[0] : value;
   if (scalar === undefined || scalar.length === 0 || scalar.length > 2_304) {
     throw new McpToolError('INVALID_TOOL_INPUT', '리소스 식별자가 올바르지 않습니다.');
   }
   let decoded: string;
-  try {
-    decoded = decodeURIComponent(scalar);
-  } catch {
-    throw new McpToolError('INVALID_TOOL_INPUT', '리소스 식별자의 percent encoding이 올바르지 않습니다.');
+  if (scalar.startsWith(OPAQUE_IDENTIFIER_PREFIX)) {
+    decoded = decodeOpaqueIdentifier(scalar);
+  } else {
+    try {
+      decoded = decodeURIComponent(scalar);
+    } catch {
+      throw new McpToolError('INVALID_TOOL_INPUT', '리소스 식별자의 percent encoding이 올바르지 않습니다.');
+    }
   }
   const segments = decoded.split('/');
   if (
     decoded.length === 0 ||
     decoded.length > 256 ||
-    /%[0-9A-Fa-f]{2}/.test(decoded) ||
-    /[\u0000-\u001f\u007f\\]/u.test(decoded) ||
-    segments.some((segment) => segment === '.' || segment === '..')
+    (!scalar.startsWith(OPAQUE_IDENTIFIER_PREFIX) && (
+      /%[0-9A-Fa-f]{2}/.test(decoded) ||
+      /[\u0000-\u001f\u007f\\]/u.test(decoded) ||
+      segments.some((segment) => segment === '.' || segment === '..')
+    ))
   ) {
     throw new McpToolError('INVALID_TOOL_INPUT', '리소스 식별자가 안전 규칙을 통과하지 못했습니다.');
   }
@@ -172,7 +206,7 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
         const summary = await tools.getDocumentSummary({});
         return {
           resources: summary.pages.map((page) => ({
-            uri: `localframe://pages/${encodeURIComponent(page.id)}`,
+            uri: `localframe://pages/${encodeTemplateIdentifier(page.id)}`,
             name: page.name || page.id,
             mimeType: 'application/json',
           })),
@@ -203,7 +237,7 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
         const result = await tools.listNodes({});
         return {
           resources: result.nodes.map((node) => ({
-            uri: `localframe://nodes/${encodeURIComponent(String(node.id))}`,
+            uri: `localframe://nodes/${encodeTemplateIdentifier(String(node.id))}`,
             name: String(node.name || node.id),
             description: String(node.type),
             mimeType: 'application/json',
