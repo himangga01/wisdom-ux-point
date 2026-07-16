@@ -133,7 +133,7 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
     {
       title: 'LocalFrame 문서 요약',
       description: '현재 문서의 revision, 페이지, 노드 및 자산 개수를 조회합니다.',
-      inputSchema: getDocumentSummaryInputSchema.passthrough(),
+      inputSchema: getDocumentSummaryInputSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     (input) => toolResult(() => tools.getDocumentSummary(input)),
@@ -144,7 +144,7 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
     {
       title: 'LocalFrame 노드 목록',
       description: '페이지, 부모, 노드 유형으로 현재 문서의 노드를 필터링합니다.',
-      inputSchema: listNodesInputSchema.passthrough(),
+      inputSchema: listNodesInputSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     (input) => toolResult(() => tools.listNodes(input)),
@@ -155,7 +155,7 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
     {
       title: 'LocalFrame 노드 조회',
       description: 'stable node ID로 현재 canonical 노드를 조회합니다.',
-      inputSchema: getNodeInputSchema.passthrough(),
+      inputSchema: getNodeInputSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     (input) => toolResult(() => tools.getNode(input)),
@@ -167,7 +167,7 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
       title: 'LocalFrame 명령 적용',
       description:
         'expectedRevision에 대해 최대 100개의 허용된 문서 명령을 한 transaction으로 적용합니다. dryRun은 저장하지 않습니다.',
-      inputSchema: applyCommandsInputSchema.passthrough(),
+      inputSchema: applyCommandsInputSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     (input) => toolResult(() => tools.applyCommands(input)),
@@ -178,7 +178,7 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
     {
       title: 'LocalFrame 문서 내보내기',
       description: '현재 페이지 또는 선택 노드를 서비스의 exports 폴더에 SVG, PNG, JPG로 내보냅니다.',
-      inputSchema: exportDocumentInputSchema.passthrough(),
+      inputSchema: exportDocumentInputSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     (input) => toolResult(() => tools.exportDocument(input)),

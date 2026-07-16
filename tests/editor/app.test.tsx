@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -144,6 +144,42 @@ describe('editor shell', () => {
     expect(screen.queryByTestId('node-rect-1')).not.toBeInTheDocument();
     expect(screen.getByTestId('node-rect-2')).toBeInTheDocument();
     expect(screen.getByText('Second Rectangle')).toBeInTheDocument();
+  });
+
+  it('does not select a created node after the user switches pages while creation is pending', async () => {
+    const user = userEvent.setup();
+    const initial = twoPageDocument();
+    const api = fixtureApi(initial);
+    const pending = deferred<Awaited<ReturnType<typeof api.execute>>>();
+    api.execute.mockImplementationOnce(() => pending.promise);
+    render(<App api={api} />);
+
+    const canvas = await screen.findByLabelText('디자인 캔버스');
+    await user.click(screen.getByRole('button', { name: '사각형 도구' }));
+    fireEvent.pointerDown(canvas, { clientX: 600, clientY: 300, pointerId: 91 });
+    fireEvent.pointerUp(canvas, { clientX: 600, clientY: 300, pointerId: 91 });
+    await waitFor(() => expect(api.execute).toHaveBeenCalledTimes(1));
+    const command = api.execute.mock.calls[0]?.[0];
+    if (command?.type !== 'createNode') throw new Error('create command missing');
+
+    await user.click(screen.getByRole('button', { name: '두 번째 페이지 페이지' }));
+    const committed = structuredClone(initial);
+    committed.revision = 1;
+    committed.nodes[command.node.id] = command.node;
+    committed.pages[command.pageId]!.rootIds.push(command.node.id);
+    pending.resolve({ revision: 1, changedNodeIds: [command.node.id], document: committed });
+
+    await waitFor(() => expect(screen.getByTitle('서비스 문서 리비전')).toHaveTextContent('r1'));
+    expect(useEditorStore.getState().activePageId).toBe('page-2');
+    expect(useEditorStore.getState().selectedIds).toEqual([]);
+    expect(screen.queryByTestId(`node-${command.node.id}`)).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '기하' })).not.toBeInTheDocument();
+
+    fireEvent.keyDown(canvas, { key: 'Delete' });
+    expect(api.execute).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: '내보내기' }));
+    await user.click(screen.getByRole('menuitem', { name: 'SVG 내보내기' }));
+    expect(api.exportDocument).toHaveBeenCalledWith(expect.not.objectContaining({ nodeIds: expect.anything() }));
   });
 
   it('connects selection to properties and opens Preview from the toolbar', async () => {

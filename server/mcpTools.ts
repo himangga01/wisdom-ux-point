@@ -126,6 +126,12 @@ export type McpToolErrorCode =
   | 'INVALID_SERVICE_RESPONSE'
   | 'NODE_NOT_FOUND'
   | 'PAGE_NOT_FOUND'
+  | 'PAGE_ALREADY_EXISTS'
+  | 'LAST_PAGE_REQUIRED'
+  | 'NODE_ALREADY_EXISTS'
+  | 'NODE_LOCKED'
+  | 'INVALID_COMMAND'
+  | 'INVALID_DOCUMENT'
   | 'IDEMPOTENCY_CONFLICT'
   | 'REVISION_CONFLICT'
   | 'PERSISTENCE_FAILED'
@@ -307,13 +313,15 @@ export class HttpLocalServiceClient implements LocalServiceClient {
         }
         const details = safeServiceDetails(response.status, errorBody);
         const serviceCode = details.serviceCode;
-        const code = serviceCode === 'IDEMPOTENCY_CONFLICT' ||
-          serviceCode === 'REVISION_CONFLICT' ||
-          serviceCode === 'PERSISTENCE_FAILED' ||
-          serviceCode === 'WORKSPACE_QUOTA_EXCEEDED' ||
-          serviceCode === 'MCP_RESOURCE_NOT_FOUND' ||
-          serviceCode === 'MCP_RESPONSE_TOO_LARGE'
-          ? serviceCode
+        const publicCodes: ReadonlySet<McpToolErrorCode> = new Set([
+          'IDEMPOTENCY_CONFLICT', 'REVISION_CONFLICT', 'PERSISTENCE_FAILED',
+          'WORKSPACE_QUOTA_EXCEEDED', 'MCP_RESOURCE_NOT_FOUND', 'MCP_RESPONSE_TOO_LARGE',
+          'NODE_NOT_FOUND', 'PAGE_NOT_FOUND', 'PAGE_ALREADY_EXISTS', 'LAST_PAGE_REQUIRED',
+          'NODE_ALREADY_EXISTS', 'NODE_LOCKED', 'INVALID_COMMAND', 'INVALID_DOCUMENT',
+        ]);
+        const code = typeof serviceCode === 'string' &&
+          publicCodes.has(serviceCode as McpToolErrorCode)
+          ? serviceCode as McpToolErrorCode
           : 'SERVICE_ERROR';
         throw new McpToolError(
           code,

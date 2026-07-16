@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat } from 'node:fs/promises';
 import { join, posix, relative, resolve } from 'node:path';
 
 import sharp from 'sharp';
@@ -7,6 +7,7 @@ import sharp from 'sharp';
 import { resolveNode } from '../src/model/components.js';
 import type { ProjectDocument, ResolvedNode } from '../src/model/types.js';
 import type { AssetStore } from './assets.js';
+import { writeFileAtomically } from './atomicFile.js';
 
 export type ExportFormat = 'svg' | 'png' | 'jpg';
 
@@ -416,6 +417,7 @@ export class Exporter {
   constructor(
     readonly workspaceDirectory: string,
     private readonly assetStore: AssetStore,
+    private readonly atomicWriter: (path: string, bytes: Uint8Array) => Promise<void> = writeFileAtomically,
   ) {
     this.exportDirectory = join(workspaceDirectory, 'exports');
   }
@@ -423,7 +425,17 @@ export class Exporter {
   async export(document: ProjectDocument, request: ExportRequest): Promise<ExportResult> {
     const assetDataUrls: Record<string, string> = {};
     const assetReferences = collectAssetReferences(document, request);
-    const releaseAssets = this.assetStore.leaseAssets(assetReferences.keys());
+    const preflightEmbeddedBytes = [...assetReferences].reduce((sum, [assetId, references]) => {
+      const metadata = document.assets[assetId];
+      if (metadata === undefined) {
+        throw new ExportError('INVALID_EXPORT', 'The exported document references a missing asset.');
+      }
+      return sum + Math.ceil(metadata.size / 3) * 4 * references;
+    }, 0);
+    if (preflightEmbeddedBytes > MAX_EMBEDDED_ASSET_BYTES) {
+      throw new ExportError('EXPORT_LIMIT_EXCEEDED', 'Embedded asset data exceeds the 40 MB limit.', 413);
+    }
+    const releaseAssets = await this.assetStore.leaseAssets(assetReferences.keys());
     try {
       const estimatedEmbeddedBytes = [...assetReferences].reduce((sum, [assetId, references]) => {
         const metadata = document.assets[assetId];
@@ -491,7 +503,7 @@ export class Exporter {
       }
       await this.assetStore.storage.ensureExportCapacity(bytes.length, true, fileName);
       try {
-        await writeFile(path, bytes, { flag: 'wx' });
+        await this.atomicWriter(path, bytes);
       } catch (error) {
         if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
         const racedFile = await stat(path);

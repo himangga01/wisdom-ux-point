@@ -201,12 +201,15 @@ export function App({ api }: AppProps) {
   }, [acceptDocument, reload]);
   const execute = useCallback((command: DocumentCommand, capturedRevision?: number): void => {
     const createdNodeId = command.type === 'createNode' ? command.node.id : undefined;
+    const createdPageId = command.type === 'createNode' ? command.pageId : undefined;
     void enqueueMutation(
       (expectedRevision) => api.execute(command, expectedRevision),
       capturedRevision,
     ).then(() => {
       if (
         createdNodeId !== undefined &&
+        createdPageId !== undefined &&
+        (useEditorStore.getState().activePageId ?? documentRef.current?.pageOrder[0]) === createdPageId &&
         documentRef.current?.nodes[createdNodeId] !== undefined
       ) setSelectedIds([createdNodeId]);
     });

@@ -582,20 +582,25 @@ export class DocumentService {
   replaceDocument(
     input: unknown,
     expectedRevision: number,
+    signal?: AbortSignal,
   ): Promise<DocumentReplaceResponse> {
     return this.serializeMutation(async () => {
+      this.assertRequestActive(signal);
       this.assertRevision(expectedRevision);
       const imported = parseLocalFrameDocument(input);
       const candidate = this.validateAndLayout({
         ...imported,
         revision: this.document.revision + 1,
       });
+      this.assertRequestActive(signal);
       const changedNodeIds = [
         ...new Set([...Object.keys(this.document.nodes), ...Object.keys(candidate.nodes)]),
       ];
       const entry = this.historyEntry(this.document, changedNodeIds);
       const nextPast = [...this.past, entry];
       const bounded = this.boundHistory(nextPast, [], this.pastBytes + entry.byteSize, 0);
+      await this.waitForCommitBarrier(signal);
+      this.assertRequestActive(signal);
       await this.persistCandidate(candidate);
       this.publishCommit(candidate, changedNodeIds, bounded);
       await this.collectAssetsBestEffort();

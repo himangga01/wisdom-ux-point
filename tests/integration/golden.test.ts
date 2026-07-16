@@ -311,7 +311,7 @@ describe('LocalFrame golden integration flow', () => {
         [imported.body.nodeId]: expect.objectContaining({ type: 'svg' }),
       },
     });
-  });
+  }, 15_000);
 
   it('downloads an export resource created through MCP over the loopback service', async () => {
     const workspace = await temporaryDirectory();

@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, stat, unlink } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 
 import sanitizeHtml from 'sanitize-html';
 
 import type { AssetMetadata } from '../src/model/types.js';
+import { writeFileAtomically } from './atomicFile.js';
 import { WorkspaceStorageCoordinator } from './storageQuota.js';
 
 export const MAX_ASSET_BYTES = 10 * 1024 * 1024;
@@ -385,6 +386,7 @@ export class AssetStore {
   constructor(
     readonly workspaceDirectory: string,
     readonly storage = new WorkspaceStorageCoordinator(workspaceDirectory),
+    private readonly atomicWriter: (path: string, bytes: Uint8Array) => Promise<void> = writeFileAtomically,
   ) {
     this.assetDirectory = join(workspaceDirectory, 'assets');
   }
@@ -445,7 +447,7 @@ export class AssetStore {
           if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
           await this.storage.ensureAssetCapacity(storedBytes.length);
           try {
-            await writeFile(path, storedBytes, { flag: 'wx' });
+            await this.atomicWriter(path, storedBytes);
             created = true;
           } catch (writeError) {
             if (!(writeError instanceof Error && 'code' in writeError && writeError.code === 'EEXIST')) {
@@ -521,76 +523,95 @@ export class AssetStore {
   }
 
   async collectGarbage(retainedAssetIds: ReadonlySet<string>): Promise<number> {
-    return this.storage.runExclusive(async () => {
+    const entries = await this.storage.runExclusive(async () => {
       await mkdir(this.assetDirectory, { recursive: true });
-      const activeStageIds = new Set(
-        [...this.stageLeases.entries()]
-          .filter(([, state]) => state.active.size > 0)
-          .map(([assetId]) => assetId),
-      );
-      const activeUseIds = new Set(
-        [...this.useLeases.entries()]
-          .filter(([, count]) => count > 0)
-          .map(([assetId]) => assetId),
-      );
-      const entries = await readdir(this.assetDirectory, { withFileTypes: true });
-      let removed = 0;
-      for (const entry of entries) {
-        const match = /^([a-f0-9]{64})\.(?:png|jpg|webp|svg)$/.exec(entry.name);
-        const assetId = match?.[1];
-        if (assetId === undefined || !entry.isFile() || entry.isSymbolicLink()) {
-          continue;
-        }
-        if (retainedAssetIds.has(assetId)) {
-          this.deferredGarbage.delete(assetId);
-          continue;
-        }
-        if (activeUseIds.has(assetId)) {
-          this.deferredGarbage.add(assetId);
-          continue;
-        }
-        if (activeStageIds.has(assetId)) continue;
-        try {
-          const assetPath = join(this.assetDirectory, entry.name);
-          const metadata = await stat(assetPath);
-          if (!metadata.isFile()) continue;
+      return readdir(this.assetDirectory, { withFileTypes: true });
+    });
+    let removed = 0;
+    for (const entry of entries) {
+      const match = /^([a-f0-9]{64})\.(?:png|jpg|webp|svg)$/.exec(entry.name);
+      const assetId = match?.[1];
+      if (assetId === undefined || !entry.isFile() || entry.isSymbolicLink()) continue;
+      await this.withHashLock(assetId, async () => {
+        await this.storage.runExclusive(async () => {
+          if (retainedAssetIds.has(assetId)) {
+            this.deferredGarbage.delete(assetId);
+            return;
+          }
           if ((this.useLeases.get(assetId) ?? 0) > 0) {
             this.deferredGarbage.add(assetId);
-            continue;
+            return;
           }
-          await unlink(assetPath);
-          this.deferredGarbage.delete(assetId);
-          removed += 1;
-        } catch (error) {
-          if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-        }
-      }
-      return removed;
-    });
+          if ((this.stageLeases.get(assetId)?.active.size ?? 0) > 0) return;
+          try {
+            const assetPath = join(this.assetDirectory, entry.name);
+            const metadata = await stat(assetPath);
+            if (!metadata.isFile()) return;
+            await unlink(assetPath);
+            this.deferredGarbage.delete(assetId);
+            removed += 1;
+          } catch (error) {
+            if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+          }
+        });
+      });
+    }
+    return removed;
   }
 
-  leaseAssets(assetIds: Iterable<string>): () => Promise<void> {
+  async leaseAssets(assetIds: Iterable<string>): Promise<() => Promise<void>> {
     const leased = [...new Set(assetIds)];
-    for (const assetId of leased) {
-      this.useLeases.set(assetId, (this.useLeases.get(assetId) ?? 0) + 1);
+    const acquired: string[] = [];
+    try {
+      for (const assetId of leased) {
+        await this.withHashLock(assetId, async () => {
+          if (!/^[a-f0-9]{64}$/.test(assetId)) {
+            throw new AssetError('ASSET_NOT_FOUND', '?먯궛 ?앸퀎?먭? ?щ컮瑜댁? ?딆뒿?덈떎. ?먯궛???ㅼ떆 媛?몄삤?몄슂.');
+          }
+          let exists = false;
+          for (const extension of Object.values(extensionByMimeType)) {
+            try {
+              const metadata = await stat(join(this.assetDirectory, `${assetId}.${extension}`));
+              if (metadata.isFile()) {
+                exists = true;
+                break;
+              }
+            } catch (error) {
+              if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+            }
+          }
+          if (!exists) {
+            throw new AssetError('ASSET_NOT_FOUND', '?먯궛 ?앸퀎?먭? ?щ컮瑜댁? ?딆뒿?덈떎. ?먯궛???ㅼ떆 媛?몄삤?몄슂.');
+          }
+          this.useLeases.set(assetId, (this.useLeases.get(assetId) ?? 0) + 1);
+          acquired.push(assetId);
+        });
+      }
+    } catch (error) {
+      await this.releaseAssetLeases(acquired);
+      throw error;
     }
     let released = false;
     return async () => {
       if (released) return;
       released = true;
-      for (const assetId of leased) {
+      await this.releaseAssetLeases(leased);
+    };
+  }
+
+  private async releaseAssetLeases(leased: Iterable<string>): Promise<void> {
+    for (const assetId of leased) {
+      await this.withHashLock(assetId, async () => {
         const remaining = (this.useLeases.get(assetId) ?? 1) - 1;
         if (remaining > 0) this.useLeases.set(assetId, remaining);
         else this.useLeases.delete(assetId);
-      }
-      await this.storage.runExclusive(async () => {
-        for (const assetId of leased) {
+        await this.storage.runExclusive(async () => {
           if (
             this.useLeases.has(assetId) ||
             (this.stageLeases.get(assetId)?.active.size ?? 0) > 0 ||
             !this.deferredGarbage.delete(assetId)
           ) {
-            continue;
+            return;
           }
           for (const extension of Object.values(extensionByMimeType)) {
             try {
@@ -601,9 +622,9 @@ export class AssetStore {
               }
             }
           }
-        }
+        });
       });
-    };
+    }
   }
 
   private assertCanonicalStage(stage: StagedAsset): string {

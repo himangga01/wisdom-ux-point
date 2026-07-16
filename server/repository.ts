@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { validateInvariants } from '../src/model/invariants.js';
@@ -10,6 +10,8 @@ import { assertDocumentLimits, MAX_SERIALIZED_DOCUMENT_BYTES } from './limits.js
 
 export const MAX_PERSISTED_DOCUMENT_BYTES = MAX_SERIALIZED_DOCUMENT_BYTES + 4 * 1024 * 1024;
 export const MAX_RECOVERY_METADATA_BYTES = 64 * 1024;
+export const MAX_QUARANTINE_FILES = 20;
+export const MAX_QUARANTINE_BYTES = 128 * 1024 * 1024;
 
 export class RepositoryError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -36,6 +38,8 @@ export interface RepositoryRecoveryStatus {
   diagnostic?: 'recovery-metadata-ignored';
   quarantinedFile?: string;
   quarantinedFiles?: string[];
+  quarantineCount?: number;
+  quarantineBytes?: number;
   recoveredAt?: string;
 }
 
@@ -177,6 +181,7 @@ export class JsonRepository {
         const quarantinedFiles = currentError instanceof DocumentCorruptionError
           ? [await this.quarantine(this.documentPath)]
           : [];
+        const quarantineUsage = await this.enforceQuarantinePolicy(new Set(quarantinedFiles));
         await this.restoreCurrentFromBackup(backup);
         await this.setRecoveryStatus({
           state: 'recovered-from-backup',
@@ -184,6 +189,7 @@ export class JsonRepository {
           ...(quarantinedFiles.length === 0
             ? {}
             : { quarantinedFile: quarantinedFiles[0], quarantinedFiles }),
+          ...quarantineUsage,
           recoveredAt: new Date().toISOString(),
         });
         return backup;
@@ -207,11 +213,13 @@ export class JsonRepository {
           if (backupError instanceof DocumentCorruptionError) {
             quarantinedFiles.push(await this.quarantine(this.backupPath));
           }
+          const quarantineUsage = await this.enforceQuarantinePolicy(new Set(quarantinedFiles));
           await this.setRecoveryStatus({
             state: 'started-fresh-after-corruption',
             message: '복구 가능한 문서가 없어 손상 파일을 격리하고 새 문서로 시작했습니다.',
             quarantinedFile: quarantinedFiles[0],
             quarantinedFiles,
+            ...quarantineUsage,
             recoveredAt: new Date().toISOString(),
           });
           return null;
@@ -285,6 +293,42 @@ export class JsonRepository {
     return fileName;
   }
 
+  private async enforceQuarantinePolicy(
+    protectedNames: ReadonlySet<string>,
+  ): Promise<{ quarantineCount: number; quarantineBytes: number }> {
+    await mkdir(this.workspaceDirectory, { recursive: true });
+    const entries = await readdir(this.workspaceDirectory, { withFileTypes: true });
+    const files: Array<{ name: string; path: string; size: number; mtimeMs: number }> = [];
+    for (const entry of entries) {
+      if (
+        !entry.isFile() || entry.isSymbolicLink() ||
+        !/^document\.corrupt-\d+-[a-f0-9-]+\.json$/.test(entry.name)
+      ) continue;
+      const path = join(this.workspaceDirectory, entry.name);
+      const metadata = await lstat(path);
+      if (!metadata.isFile() || metadata.isSymbolicLink()) continue;
+      files.push({ name: entry.name, path, size: metadata.size, mtimeMs: metadata.mtimeMs });
+    }
+    files.sort((left, right) => left.mtimeMs - right.mtimeMs || left.name.localeCompare(right.name));
+    let quarantineCount = files.length;
+    let quarantineBytes = files.reduce((sum, file) => sum + file.size, 0);
+    for (const file of files) {
+      if (
+        quarantineCount <= MAX_QUARANTINE_FILES &&
+        quarantineBytes <= MAX_QUARANTINE_BYTES
+      ) break;
+      if (protectedNames.has(file.name)) continue;
+      try {
+        await unlink(file.path);
+        quarantineCount -= 1;
+        quarantineBytes -= file.size;
+      } catch (error) {
+        if (!isMissing(error)) throw error;
+      }
+    }
+    return { quarantineCount, quarantineBytes };
+  }
+
   private async assertReplaceableBackupPath(): Promise<void> {
     try {
       const metadata = await lstat(this.backupPath);
@@ -355,6 +399,14 @@ export class JsonRepository {
                   /^document\.corrupt-\d+-[a-f0-9-]+\.json$/.test(file),
               ),
             }
+          : {}),
+        ...(typeof record.quarantineCount === 'number' &&
+          Number.isInteger(record.quarantineCount) && record.quarantineCount >= 0
+          ? { quarantineCount: record.quarantineCount }
+          : {}),
+        ...(typeof record.quarantineBytes === 'number' &&
+          Number.isInteger(record.quarantineBytes) && record.quarantineBytes >= 0
+          ? { quarantineBytes: record.quarantineBytes }
           : {}),
         ...(typeof record.recoveredAt === 'string' ? { recoveredAt: record.recoveredAt } : {}),
       };

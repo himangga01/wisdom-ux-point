@@ -70,13 +70,11 @@ describe('AssetStore garbage collection lease race', () => {
 
     const collecting = store.collectGarbage(new Set());
     await atDeleteCheck;
-    const release = store.leaseAssets([asset.id]);
+    const leasing = store.leaseAssets([asset.id]);
     resumeDeleteCheck();
     await collecting;
 
-    await expect(store.read(asset.id)).resolves.toMatchObject({ metadata: { id: asset.id } });
-    await release();
-    await store.collectGarbage(new Set());
+    await expect(leasing).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
     await expect(store.read(asset.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
   });
 });

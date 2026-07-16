@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -10,6 +10,7 @@ import { createApp } from '../../server/app.js';
 import { AssetStore } from '../../server/assets.js';
 import { DocumentService } from '../../server/documentService.js';
 import { Exporter, serializeSvg } from '../../server/exporter.js';
+import { writeFileAtomically } from '../../server/atomicFile.js';
 import { JsonRepository } from '../../server/repository.js';
 import { WorkspaceStorageCoordinator } from '../../server/storageQuota.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
@@ -278,6 +279,31 @@ describe('serializeSvg', () => {
 });
 
 describe('Exporter', () => {
+  it('never publishes a partial export and can retry after an injected EIO', async () => {
+    const workspace = await temporaryDirectory();
+    const assetStore = new AssetStore(workspace);
+    let failFirstWrite = true;
+    const exporter = new Exporter(workspace, assetStore, async (path, bytes) => {
+      if (!failFirstWrite) return writeFileAtomically(path, bytes);
+      failFirstWrite = false;
+      return writeFileAtomically(path, bytes, {
+        writeTemporary: async (temporaryPath, pendingBytes) => {
+          await writeFile(temporaryPath, pendingBytes.subarray(0, 8));
+          throw Object.assign(new Error('injected export EIO'), { code: 'EIO' });
+        },
+      });
+    });
+
+    await expect(exporter.export(exportFixture(), {
+      pageId: 'page-product', format: 'svg',
+    })).rejects.toMatchObject({ code: 'EIO' });
+    await expect(readdir(exporter.exportDirectory)).resolves.toEqual([]);
+    const result = await exporter.export(exportFixture(), {
+      pageId: 'page-product', format: 'svg',
+    });
+    await expect(exporter.read(result.id)).resolves.toMatchObject({ metadata: { id: result.id } });
+  });
+
   it.each(['svg', 'png', 'jpg'] as const)('stores a bounded opaque %s export', async (format) => {
     const workspace = await temporaryDirectory();
     const assetStore = new AssetStore(workspace);

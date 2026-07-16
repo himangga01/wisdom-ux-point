@@ -303,11 +303,20 @@ export function createApp(options: CreateAppOptions): express.Express {
   app.post(
     '/api/document/import',
     asyncRoute(async (request, response) => {
-      const input = z.object({
-        expectedRevision: z.number().int().nonnegative(),
-        document: z.unknown(),
-      }).strict().parse(request.body);
-      response.json(await options.service.replaceDocument(input.document, input.expectedRevision));
+      const requestAbort = observeRequestAbort(request, response);
+      try {
+        const input = z.object({
+          expectedRevision: z.number().int().nonnegative(),
+          document: z.unknown(),
+        }).strict().parse(request.body);
+        response.json(await options.service.replaceDocument(
+          input.document,
+          input.expectedRevision,
+          requestAbort.signal,
+        ));
+      } finally {
+        requestAbort.dispose();
+      }
     }),
   );
 
@@ -424,6 +433,20 @@ export function createApp(options: CreateAppOptions): express.Express {
   );
 
   app.get('/api/events', (request, response) => {
+    let cleaned = false;
+    let removeClient = (): void => undefined;
+    let unsubscribe = (): void => undefined;
+    const cleanup = (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      unsubscribe();
+      removeClient();
+      request.off('close', cleanup);
+      response.off('close', cleanup);
+    };
+    request.once('close', cleanup);
+    response.once('close', cleanup);
+
     response.status(200);
     response.set({
       'Cache-Control': 'no-cache, no-transform',
@@ -432,17 +455,25 @@ export function createApp(options: CreateAppOptions): express.Express {
       'X-Content-Type-Options': 'nosniff',
     });
     response.flushHeaders();
-
-    const removeClient = sseClients.add(response);
-    const unsubscribe = options.service.subscribe((event) => {
+    if (request.destroyed || response.destroyed || response.closed) {
+      cleanup();
+      return;
+    }
+    removeClient = sseClients.add(response);
+    if (cleaned || request.destroyed || response.destroyed || response.closed) {
+      removeClient();
+      return;
+    }
+    const subscribed = options.service.subscribe((event) => {
+      if (cleaned || response.destroyed || response.closed) return;
       response.write(`id: ${event.revision}\nevent: revision\ndata: ${JSON.stringify(event)}\n\n`);
     });
-    const cleanup = (): void => {
-      unsubscribe();
+    if (cleaned || request.destroyed || response.destroyed || response.closed) {
+      subscribed();
       removeClient();
-    };
-    request.once('close', cleanup);
-    response.once('close', cleanup);
+      return;
+    }
+    unsubscribe = subscribed;
   });
 
   if (options.assetStore !== undefined) {
@@ -720,9 +751,20 @@ export function createApp(options: CreateAppOptions): express.Express {
       });
       return;
     }
+    if (error instanceof CommandError) {
+      const status = error.code === 'NODE_NOT_FOUND' || error.code === 'PAGE_NOT_FOUND'
+        ? 404
+        : error.code === 'NODE_LOCKED'
+          ? 423
+          : error.code === 'PAGE_ALREADY_EXISTS' || error.code === 'NODE_ALREADY_EXISTS' ||
+              error.code === 'LAST_PAGE_REQUIRED'
+            ? 409
+            : 400;
+      response.status(status).json({ error: error.code, message: error.message });
+      return;
+    }
     if (
       error instanceof z.ZodError ||
-      error instanceof CommandError ||
       error instanceof LayoutError ||
       error instanceof LocalFrameDocumentError
     ) {

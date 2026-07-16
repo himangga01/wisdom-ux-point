@@ -10,6 +10,7 @@ import { DocumentService } from '../../server/documentService.js';
 import { JsonRepository } from '../../server/repository.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
 import { parseLocalFrameDocument } from '../../src/model/interchange.js';
+import type { ProjectDocument } from '../../src/model/types.js';
 
 const directories: string[] = [];
 const services: DocumentService[] = [];
@@ -78,6 +79,59 @@ describe('LocalFrame canonical document interchange', () => {
       revision: 2,
       document: { name: '원본 문서' },
     });
+  });
+
+  it('cancels a queued canonical import without revision, history, SSE, or idempotency mutation', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'localframe-cancel-import-'));
+    directories.push(directory);
+    let secondSaveStarted!: () => void;
+    let releaseSecondSave!: () => void;
+    const saveStarted = new Promise<void>((resolve) => { secondSaveStarted = resolve; });
+    const saveRelease = new Promise<void>((resolve) => { releaseSecondSave = resolve; });
+
+    class DeferredRepository extends JsonRepository {
+      attempts = 0;
+      override async save(document: ProjectDocument): Promise<void> {
+        this.attempts += 1;
+        if (this.attempts === 2) {
+          secondSaveStarted();
+          await saveRelease;
+        }
+        await super.save(document);
+      }
+    }
+
+    const service = new DocumentService(
+      new DeferredRepository(directory),
+      createDefaultDocument('Before import'),
+      { persistenceDelayMs: 0 },
+    );
+    services.push(service);
+    const events: unknown[] = [];
+    service.subscribe((event) => events.push(event));
+    const idempotent = { type: 'updateNode' as const, nodeId: 'frame-product', patch: { x: 12 } };
+    await service.executeMcp(idempotent, 0, 'preserved-key');
+    const accepted = service.execute(
+      { type: 'updateNode', nodeId: 'frame-product', patch: { x: 24 } },
+      1,
+    );
+    await saveStarted;
+    const controller = new AbortController();
+    const replacement = createDefaultDocument('Must not commit');
+    const cancelled = service.replaceDocument(replacement, 2, controller.signal);
+    controller.abort();
+    releaseSecondSave();
+
+    await expect(accepted).resolves.toMatchObject({ revision: 2 });
+    await expect(cancelled).rejects.toMatchObject({ code: 'REQUEST_ABORTED' });
+    expect(service.getDocument()).toMatchObject({ revision: 2, name: 'Before import' });
+    expect(events).toHaveLength(3);
+    await expect(service.executeMcp(idempotent, 0, 'preserved-key')).resolves.toMatchObject({
+      revision: 1,
+    });
+    await expect(service.undo(2)).resolves.toMatchObject({ revision: 3 });
+    await expect(service.undo(3)).resolves.toMatchObject({ revision: 4 });
+    await expect(service.undo(4)).rejects.toMatchObject({ code: 'HISTORY_UNAVAILABLE' });
   });
 
   it('exports and imports .localframe.json through strict service endpoints', async () => {

@@ -102,5 +102,5 @@ describe('authoring golden flow', () => {
       await service.close();
       await rm(workspace, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });

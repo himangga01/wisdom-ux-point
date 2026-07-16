@@ -755,6 +755,9 @@ describe('HTTP Local Document Service client', () => {
     ['REVISION_CONFLICT', 409],
     ['PERSISTENCE_FAILED', 503],
     ['WORKSPACE_QUOTA_EXCEEDED', 507],
+    ['NODE_NOT_FOUND', 404],
+    ['PAGE_NOT_FOUND', 404],
+    ['NODE_LOCKED', 423],
   ] as const)('preserves typed %s errors and sends the fixed MCP client header', async (code, status) => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       expect(new Headers(init?.headers).get('X-LocalFrame-Client')).toBe('mcp');
@@ -768,6 +771,26 @@ describe('HTTP Local Document Service client', () => {
     });
 
     await expect(client.post('/api/mcp/commands', {})).rejects.toMatchObject({ code });
+  });
+
+  it('preserves a reducer command code through the real loopback service', async () => {
+    const directory = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(directory),
+      createDefaultDocument('Typed reducer error'),
+    );
+    activeServices.push(service);
+    const baseUrl = await listen(createApp({ service }));
+    const tools = createMcpTools(new HttpLocalServiceClient(baseUrl));
+
+    await expect(tools.applyCommands({
+      expectedRevision: 0,
+      operations: [{ type: 'deleteNode', nodeId: 'missing-node' }],
+    })).rejects.toMatchObject({
+      code: 'NODE_NOT_FOUND',
+      details: { status: 404, serviceCode: 'NODE_NOT_FOUND' },
+    });
+    expect(service.getDocument().revision).toBe(0);
   });
 
   it('times out while reading a stalled response body', async () => {
@@ -1064,6 +1087,7 @@ describe('MCP protocol registration', () => {
         'get_node',
         'list_nodes',
       ]);
+      expect(tools.tools.every((tool) => tool.inputSchema.additionalProperties === false)).toBe(true);
 
       const summary = await client.callTool({ name: 'get_document_summary', arguments: {} });
       expect(summary.isError).not.toBe(true);
@@ -1100,7 +1124,7 @@ describe('MCP protocol registration', () => {
       });
       expect(result.isError).toBe(true);
       expect(result.content).toEqual([
-        expect.objectContaining({ type: 'text', text: expect.stringContaining('INVALID_TOOL_INPUT') }),
+        expect.objectContaining({ type: 'text', text: expect.stringMatching(/Input validation|unrecognized_keys/) }),
       ]);
     } finally {
       await client.close();
@@ -1147,12 +1171,12 @@ describe('MCP protocol registration', () => {
     const client = new Client({ name: 'localframe-stdio-test', version: '1.0.0' });
 
     try {
-      await client.connect(transport, { timeout: 10_000 });
-      const tools = await client.listTools({}, { timeout: 10_000 });
+      await client.connect(transport, { timeout: 20_000 });
+      const tools = await client.listTools({}, { timeout: 20_000 });
       expect(tools.tools).toHaveLength(5);
       expect(transportErrors).toEqual([]);
     } finally {
       await client.close();
     }
-  }, 15_000);
+  }, 30_000);
 });

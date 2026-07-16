@@ -11,7 +11,8 @@
     "clean:build": "node -e \"const fs=require('node:fs');for(const p of ['dist','dist-server'])fs.rmSync(p,{recursive:true,force:true})\"",
     "build": "npm run clean:build && tsc -b && vite build && tsc -p tsconfig.server.json",
     "start": "node dist-server/server/main.js --production",
-    "mcp": "tsx server/mcp.ts"
+    "mcp": "tsx server/mcp.ts",
+    "mcp:prod": "node dist-server/server/mcp.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

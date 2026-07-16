@@ -144,6 +144,20 @@ function isContainer(node: SceneNode | undefined): boolean {
   return node?.type === 'frame' || node?.type === 'component';
 }
 
+function reachableNodeIds(document: ProjectDocument, pageId: string): Set<string> {
+  const reachable = new Set<string>();
+  const pending = [...(document.pages[pageId]?.rootIds ?? [])];
+  while (pending.length > 0) {
+    const nodeId = pending.pop();
+    if (nodeId === undefined || reachable.has(nodeId)) continue;
+    const node = document.nodes[nodeId];
+    if (node === undefined) continue;
+    reachable.add(nodeId);
+    pending.push(...node.children);
+  }
+  return reachable;
+}
+
 function topLevelSelection(document: ProjectDocument, nodeIds: string[]): string[] {
   const selected = new Set(nodeIds);
   return nodeIds.filter((nodeId) => {
@@ -296,13 +310,16 @@ export function Canvas({
     () => (page?.rootIds ?? []).map((id) => resolveNode(document, id)),
     [document, page?.rootIds],
   );
+  const pageNodeIds = useMemo(() => reachableNodeIds(document, pageId), [document, pageId]);
   const selectedId = selectedIds.length === 1 ? selectedIds[0] : undefined;
-  const selectedNode = selectedId !== undefined && isNodeEffectivelyInteractive(document, selectedId)
+  const selectedNode = selectedId !== undefined && pageNodeIds.has(selectedId) &&
+    isNodeEffectivelyInteractive(document, selectedId)
     ? document.nodes[selectedId]
     : undefined;
   const selectedNodes = selectedIds.flatMap((nodeId) => {
     const node = document.nodes[nodeId];
-    return node === undefined || !isNodeEffectivelyInteractive(document, nodeId) ? [] : [node];
+    return node === undefined || !pageNodeIds.has(nodeId) ||
+      !isNodeEffectivelyInteractive(document, nodeId) ? [] : [node];
   });
   const transformNodeIds = topLevelSelection(document, selectedNodes.map((node) => node.id));
   const transformNodes = transformNodeIds.flatMap((nodeId) => {
@@ -368,10 +385,10 @@ export function Canvas({
 
   useEffect(() => {
     const validSelection = selectedIds.filter((id) => {
-      return isNodeEffectivelyInteractive(document, id);
+      return pageNodeIds.has(id) && isNodeEffectivelyInteractive(document, id);
     });
     if (validSelection.length !== selectedIds.length) setSelectedIds(validSelection);
-  }, [document, selectedIds, setSelectedIds]);
+  }, [document, pageNodeIds, selectedIds, setSelectedIds]);
 
   const canvasPoint = (event: ReactPointerEvent<SVGElement>): Point => {
     const bounds = canvasRef.current?.getBoundingClientRect();

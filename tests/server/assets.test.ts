@@ -7,6 +7,7 @@ import request from 'supertest';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { AssetStore, MAX_ASSET_BYTES } from '../../server/assets.js';
+import { writeFileAtomically } from '../../server/atomicFile.js';
 import { createApp } from '../../server/app.js';
 import { DocumentService } from '../../server/documentService.js';
 import { JsonRepository } from '../../server/repository.js';
@@ -33,6 +34,26 @@ afterEach(async () => {
 });
 
 describe('AssetStore', () => {
+  it('never publishes a partial asset and can retry after an injected EIO', async () => {
+    const workspace = await temporaryDirectory();
+    let failFirstWrite = true;
+    const store = new AssetStore(workspace, undefined, async (path, bytes) => {
+      if (!failFirstWrite) return writeFileAtomically(path, bytes);
+      failFirstWrite = false;
+      return writeFileAtomically(path, bytes, {
+        writeTemporary: async (temporaryPath, pendingBytes) => {
+          await writeFile(temporaryPath, pendingBytes.subarray(0, 4));
+          throw Object.assign(new Error('injected partial write'), { code: 'EIO' });
+        },
+      });
+    });
+
+    await expect(store.put(pngBytes, 'image/png')).rejects.toMatchObject({ code: 'EIO' });
+    await expect(readdir(store.assetDirectory)).resolves.toEqual([]);
+    const metadata = await store.put(pngBytes, 'image/png');
+    await expect(store.read(metadata.id)).resolves.toMatchObject({ bytes: pngBytes });
+  });
+
   it('deduplicates the same bytes and rejects executable MIME', async () => {
     const store = new AssetStore(await temporaryDirectory());
 

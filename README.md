@@ -43,6 +43,15 @@ npm start
 # production editor + service: http://127.0.0.1:4310
 ```
 
+빌드된 MCP 서버는 TypeScript 런타임 없이 실행할 수 있습니다. 먼저 같은 빌드의 Local Document Service를 `npm start`로 실행합니다.
+
+```powershell
+npm run build
+npm start
+# 다른 프로세스에서
+npm.cmd --silent run mcp:prod
+```
+
 ## 로컬 데이터
 
 서비스의 단일 writer가 프로젝트 루트의 `workspace-data`를 관리합니다.
@@ -62,6 +71,8 @@ workspace-data/
 canonical 문서는 직렬화 8 MiB, 노드 10,000개, asset metadata 10,000개로 제한됩니다. `.localframe.json` import는 별도 8 MiB+envelope body 경계를 사용하고 command/MCP body는 1,000,000 bytes로 제한합니다. history는 entry 크기를 한 번만 계산하며 최대 100개이면서 합계 64 MiB를 넘지 않습니다. workspace blob 기본 한도는 전체 1 GiB, asset 512 MiB, export 256 MiB/200개입니다. quota 압박 때 검증된 export만 LRU 제거합니다. asset은 current, undo/redo, durable backup, 진행 중 stage/export 어디에서도 참조하지 않을 때만 best-effort GC로 제거됩니다. quota 초과는 `WORKSPACE_QUOTA_EXCEEDED` 507입니다.
 
 asset은 SHA-256 ID로 중복 제거하고 읽기·동일 해시 재사용 때 내용을 다시 검증합니다. export도 format+bytes 해시를 읽기와 쓰기 양쪽에서 확인하며, 임의 경로가 아닌 `workspace-data/exports`에만 저장합니다. raw `POST /api/assets`는 지원하지 않고 revisioned `/api/import/assets`만 사용합니다. 이 폴더는 로컬 작업 데이터이므로 필요한 경우 별도로 백업하세요.
+
+격리 파일 사용량은 `/api/status`의 `recovery.quarantineCount`와 `recovery.quarantineBytes`로 관찰할 수 있습니다. 이름이 정확히 `document.corrupt-<timestamp>-<id>.json`인 일반 파일만 오래된 순서대로 정리하며 최신 복구 사건의 파일은 보호합니다. 기본 보존 한도는 20개 또는 총 128 MiB이고, 다른 사용자 파일·디렉터리·심볼릭 링크는 삭제하지 않습니다.
 
 ## Figma와 파일 교환
 

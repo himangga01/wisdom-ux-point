@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { JsonRepository } from '../../server/repository.js';
+import { JsonRepository, MAX_QUARANTINE_FILES } from '../../server/repository.js';
 import { MAX_SERIALIZED_DOCUMENT_BYTES } from '../../server/limits.js';
 import { DocumentService } from '../../server/documentService.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
@@ -183,6 +183,41 @@ describe('JsonRepository', () => {
       state: 'started-fresh-after-corruption',
       quarantinedFile: quarantine,
     });
+  });
+
+  it('reports quarantine usage and safely prunes only oldest canonical quarantine files', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    const unrelated = join(repository.workspaceDirectory, 'keep-this-user-file.json');
+    await writeFile(unrelated, 'user data', 'utf8');
+    for (let index = 0; index < MAX_QUARANTINE_FILES + 3; index += 1) {
+      const suffix = index.toString(16).padStart(12, '0');
+      await writeFile(
+        join(repository.workspaceDirectory,
+          `document.corrupt-${1000 + index}-00000000-0000-4000-8000-${suffix}.json`),
+        `old-${index}`,
+        'utf8',
+      );
+    }
+    await writeFile(repository.documentPath, '{broken', 'utf8');
+
+    await expect(repository.load()).resolves.toBeNull();
+
+    const quarantine = (await readdir(repository.workspaceDirectory))
+      .filter((name) => /^document\.corrupt-\d+-[a-f0-9-]+\.json$/.test(name));
+    const bytes = (await Promise.all(quarantine.map(async (name) =>
+      (await stat(join(repository.workspaceDirectory, name))).size)))
+      .reduce((sum, size) => sum + size, 0);
+    expect(quarantine).toHaveLength(MAX_QUARANTINE_FILES);
+    expect(repository.getRecoveryStatus()).toMatchObject({
+      quarantineCount: MAX_QUARANTINE_FILES,
+      quarantineBytes: bytes,
+      quarantinedFile: expect.stringMatching(/^document\.corrupt-/),
+    });
+    expect(quarantine).toContain(repository.getRecoveryStatus().quarantinedFile);
+    await expect(readFile(unrelated, 'utf8')).resolves.toBe('user data');
+    await expect(readFile(repository.recoveryPath, 'utf8')).resolves.toContain(
+      `"quarantineCount": ${MAX_QUARANTINE_FILES}`,
+    );
   });
 
   it('keeps the prior valid revision when replacing the current document', async () => {

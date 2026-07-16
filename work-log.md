@@ -1,5 +1,7 @@
 # Work Log
 
+- Round 2 review hardening prevents cross-page async selection leaks, cancels queued canonical imports before commit, serializes asset leases and GC per hash, and publishes asset/export bytes through fsynced temporary files. Reducer error codes now survive the HTTP/MCP boundary, MCP schemas advertise strict inputs, SSE teardown is close-safe, quarantine usage is bounded and observable, and production MCP runs from `dist-server`.
+
 - Final Round 1 critical-review closure aligned persisted current/backup bytes with the compact 8 MiB canonical limit, bounded recovery metadata at 64 KiB with non-blocking path-free diagnostics, and closed the post-scan asset-GC/export-lease race. Focused 39 tests, the fresh default 360-test suite, typecheck, clean build, production HTTP, and real stdio MCP smokes passed.
 
 - Task 7 legacy page-root review filters lone-surrogate `rootIds` consistently in service and adapter projections, keeps projection-compatible node/asset counts, and preserves valid root order plus emoji/Korean resource URIs. Actual loopback `listResources`, focused 36 tests, all 279 tests, typecheck, production build, and real npm stdio smoke passed.

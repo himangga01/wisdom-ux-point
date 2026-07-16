@@ -711,6 +711,46 @@ describe('Local Document Service API', () => {
     );
   });
 
+  it('removes an SSE subscription exactly once when the client closes immediately', async () => {
+    const { app, service } = await createHarness();
+    const originalSubscribe = service.subscribe.bind(service);
+    let activeSubscriptions = 0;
+    (service as unknown as { subscribe: typeof service.subscribe }).subscribe = (listener) => {
+      activeSubscriptions += 1;
+      const unsubscribe = originalSubscribe(listener);
+      let removed = false;
+      return () => {
+        if (removed) return;
+        removed = true;
+        activeSubscriptions -= 1;
+        unsubscribe();
+      };
+    };
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => server.once('listening', resolve));
+    const address = server.address();
+    if (address === null || typeof address === 'string') throw new Error('Expected TCP address');
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const clientRequest = get(`http://127.0.0.1:${address.port}/api/events`, (response) => {
+          response.once('close', resolve);
+          response.destroy();
+          clientRequest.destroy();
+        });
+        clientRequest.once('error', (error) => {
+          if ((error as NodeJS.ErrnoException).code === 'ECONNRESET') resolve();
+          else reject(error);
+        });
+      });
+      await vi.waitFor(() => expect(activeSubscriptions).toBe(0), { timeout: 1_000 });
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error === undefined ? resolve() : reject(error))),
+      );
+    }
+  });
+
   it('publishes the current revision snapshot to a subscriber that reconnects after MCP commit', async () => {
     const { service } = await createHarness();
     await service.executeMcp(

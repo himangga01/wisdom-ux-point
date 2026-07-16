@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Canvas } from '../../src/editor/Canvas.js';
 import { resetEditorStore, useEditorStore } from '../../src/editor/store.js';
-import { fixtureApi, rectDocument, rendererDocument } from './fixtures.js';
+import { fixtureApi, rectDocument, rendererDocument, twoPageDocument } from './fixtures.js';
 import type { InstanceNode, TextNode } from '../../src/model/types.js';
 
 afterEach(() => {
@@ -202,6 +202,35 @@ describe('SVG canvas', () => {
       }),
       0,
     );
+  });
+
+  it('creates beside a leaf instead of attempting to parent into the leaf', () => {
+    useEditorStore.setState({ activeTool: 'rect' });
+    const api = renderCanvas();
+    const canvas = screen.getByLabelText('디자인 캔버스');
+
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), {
+      clientX: 220, clientY: 180, pointerId: 54,
+    });
+    fireEvent.pointerUp(canvas, { clientX: 220, clientY: 180, pointerId: 54 });
+
+    expect(api.execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'createNode',
+        pageId: 'page-1',
+        node: expect.objectContaining({ parentId: 'frame-1' }),
+      }),
+      0,
+    );
+  });
+
+  it('clears nodes selected from another page even when they remain interactive', () => {
+    const document = twoPageDocument();
+    useEditorStore.setState({ selectedIds: ['rect-2'] });
+    renderCanvas(document);
+
+    expect(useEditorStore.getState().selectedIds).toEqual([]);
+    expect(screen.queryByTestId('selection-overlay')).not.toBeInTheDocument();
   });
 
   it('disables free dragging for Auto layout children and explains the constraint', () => {

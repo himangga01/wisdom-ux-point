@@ -176,7 +176,7 @@ describe('asset import routes', () => {
 
   it.each([
     ['stale revision', 'page-product', '9', 409, 'REVISION_CONFLICT'],
-    ['invalid page', 'page-missing', '0', 400, 'INVALID_REQUEST'],
+    ['invalid page', 'page-missing', '0', 404, 'PAGE_NOT_FOUND'],
   ])('preflights %s before processing or storing local bytes', async (_label, pageId, revision, status, code) => {
     const workspace = await temporaryDirectory();
     const service = new DocumentService(new JsonRepository(workspace), createDefaultDocument('Preflight'));
