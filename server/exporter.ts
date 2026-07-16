@@ -367,6 +367,7 @@ function collectAssetReferences(document: ProjectDocument, request: ExportReques
   const roots = preparedRoots(document, request);
   const references = new Map<string, number>();
   const visit = (node: ResolvedNode): void => {
+    if (!node.visible) return;
     if (node.type === 'image' || node.type === 'svg') {
       references.set(node.assetId, (references.get(node.assetId) ?? 0) + 1);
     }
@@ -389,6 +390,7 @@ function lossWarningsFor(format: ExportFormat, unsafePaint = false): string[] {
 function containsUnsafePaint(document: ProjectDocument, request: ExportRequest): boolean {
   const roots = preparedRoots(document, request);
   const visit = (node: ResolvedNode): boolean => {
+    if (!node.visible) return false;
     if (safePaint(node.fill) !== node.fill.trim() || safePaint(node.stroke) !== node.stroke.trim()) {
       return true;
     }

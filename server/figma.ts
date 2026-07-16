@@ -566,6 +566,7 @@ export async function importFigmaRender(
         provenance,
       }),
       input.expectedRevision,
+      dependencies.signal,
     );
     await dependencies.assetStore.commitStage(stage);
     return { ...response, nodeId, asset, provenance, lossWarnings };

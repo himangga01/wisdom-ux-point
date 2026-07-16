@@ -68,6 +68,15 @@ export class ServiceClosingError extends Error {
   }
 }
 
+export class RequestAbortedError extends Error {
+  readonly code = 'REQUEST_ABORTED';
+
+  constructor() {
+    super('The request was aborted before the document mutation committed');
+    this.name = 'RequestAbortedError';
+  }
+}
+
 function cloneDocument(document: ProjectDocument): ProjectDocument {
   return structuredClone(document);
 }
@@ -169,10 +178,16 @@ export class DocumentService {
     };
   }
 
-  execute(command: DocumentCommand, expectedRevision: number): Promise<CommandResponse> {
+  execute(
+    command: DocumentCommand,
+    expectedRevision: number,
+    signal?: AbortSignal,
+  ): Promise<CommandResponse> {
     return this.serializeMutation(async () => {
+      this.assertRequestActive(signal);
       this.assertRevision(expectedRevision);
       const projection = this.project(command);
+      await this.waitForCommitBarrier(signal);
       this.past.push({
         document: cloneDocument(this.document),
         changedNodeIds: [...projection.changedNodeIds],
@@ -305,6 +320,19 @@ export class DocumentService {
     if (expectedRevision !== this.document.revision) {
       throw new RevisionConflictError(this.document.revision);
     }
+  }
+
+  private assertRequestActive(signal?: AbortSignal): void {
+    if (signal?.aborted) {
+      throw new RequestAbortedError();
+    }
+  }
+
+  private async waitForCommitBarrier(signal?: AbortSignal): Promise<void> {
+    if (signal === undefined) return;
+    this.assertRequestActive(signal);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    this.assertRequestActive(signal);
   }
 
   private commit(document: ProjectDocument, changedNodeIds: string[]): CommandResponse {

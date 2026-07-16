@@ -13,6 +13,7 @@ import { AssetError, MAX_ASSET_BYTES, sanitizeSvgDetailed, type AssetStore } fro
 import {
   DocumentService,
   HistoryUnavailableError,
+  RequestAbortedError,
   RevisionConflictError,
   ServiceClosingError,
 } from './documentService.js';
@@ -350,6 +351,7 @@ export function createApp(options: CreateAppOptions): express.Express {
               provenance,
             }),
             input.expectedRevision,
+            requestAbort.signal,
           );
           await options.assetStore!.commitStage(stage);
           response.status(201).json({
@@ -467,6 +469,10 @@ export function createApp(options: CreateAppOptions): express.Express {
     }
     if (error instanceof ServiceClosingError) {
       response.status(503).json({ error: 'SERVICE_CLOSING' });
+      return;
+    }
+    if (error instanceof RequestAbortedError) {
+      response.status(499).json({ error: error.code, message: error.message });
       return;
     }
     if (

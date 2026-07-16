@@ -64,6 +64,23 @@ describe('AssetStore', () => {
     });
   });
 
+  it('preserves a same-hash blob when the follower commits before creator rollback', async () => {
+    const store = new AssetStore(await temporaryDirectory());
+    const stages = await Promise.all([
+      store.stage(pngBytes, 'image/png'),
+      store.stage(pngBytes, 'image/png'),
+    ]);
+    const creator = stages.find((stage) => stage.created);
+    const follower = stages.find((stage) => !stage.created);
+    if (creator === undefined || follower === undefined) throw new Error('expected one creating stage');
+
+    await store.commitStage(follower);
+    await expect(store.rollbackStage(creator, () => false)).resolves.toBe(false);
+    await expect(store.read(creator.metadata.id)).resolves.toMatchObject({
+      metadata: { id: creator.metadata.id },
+    });
+  });
+
   it('enforces the 10 MB limit before accepting an asset', async () => {
     const store = new AssetStore(await temporaryDirectory());
 

@@ -93,3 +93,23 @@
 - `npm.cmd run typecheck`: app/server TypeScript exit 0.
 - `npm.cmd run build`: TypeScript/Vite/server production build exit 0.
 - `git diff --check`: exit 0.
+
+## 3차 리뷰 보완 (2026-07-16)
+
+- `AssetStore` stage lease에 committed 상태를 보존해, 동일 hash follower가 먼저 commit하고 creator가 나중에 rollback하는 순서에서도 blob을 삭제하지 않는다. creator rollback이 먼저인 반대 순서도 계속 보존한다.
+- `DocumentService.execute()`가 선택적 abort signal을 serialized mutation 내부에서 확인하고, projection 뒤 비동기 commit barrier에서 다시 확인한다. queue 대기 중 또는 projection 시작 뒤 취소된 import는 document/history/persistence를 commit하지 않는다.
+- local asset import와 Figma render import가 request signal을 canonical execute까지 전달한다. commit barrier에서 취소되면 기존 catch 경로가 staged blob lease를 rollback한다.
+- export asset-reference 예산과 unsafe-paint 탐색이 SVG serializer와 동일하게 hidden node에서 subtree 전체를 prune한다. 보이지 않는 대형 asset은 40MB 예산을 소모하거나 read되지 않고, 보이지 않는 unsafe paint는 loss warning을 만들지 않는다.
+- Figma 테스트 harness가 각 `DocumentService`를 workspace 삭제 전에 close해 delayed persistence와 임시 디렉터리 cleanup 경합을 제거했다.
+
+### 3차 보완 RED/GREEN 근거
+
+- follower-first commit/creator-later rollback 회귀는 기존 구현에서 creator rollback이 `true`를 반환하며 blob을 삭제한 뒤, committed lease 상태 추가 후 양방향 ordering 테스트가 통과했다.
+- queue 대기 중 abort와 projection 중 abort 회귀는 기존 구현에서 revision 2/1로 각각 commit된 뒤, signal-aware commit barrier 추가 후 document revision/history가 그대로 유지되며 통과했다.
+- Figma commit-barrier abort 회귀는 document revision 0, undo history 없음, staged asset directory 비어 있음을 함께 확인했다.
+- hidden unsafe paint와 hidden repeated 8MB asset 회귀는 기존 구현에서 warning/`EXPORT_LIMIT_EXCEEDED`를 재현한 뒤 subtree prune 추가 후 통과했다.
+- Task 6 집중 회귀: 4 files, 89 tests passed.
+- 전체 workspace 회귀: 29 files, 377 tests passed.
+- `npm.cmd run typecheck`: app/server TypeScript exit 0.
+- `npm.cmd run build`: TypeScript/Vite/server production build exit 0.
+- `git diff --check`: exit 0.

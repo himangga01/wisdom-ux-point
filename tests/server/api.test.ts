@@ -142,6 +142,50 @@ describe('Local Document Service API', () => {
     ).toHaveLength(1);
   });
 
+  it('rejects an aborted mutation while it waits in the serialized queue', async () => {
+    const { service } = await createHarness();
+    const controller = new AbortController();
+
+    const accepted = service.execute(
+      { type: 'updateNode', nodeId: 'frame-product', patch: { x: 72 } },
+      0,
+    );
+    const aborted = service.execute(
+      { type: 'updateNode', nodeId: 'frame-product', patch: { x: 96 } },
+      1,
+      controller.signal,
+    );
+    controller.abort();
+
+    await expect(accepted).resolves.toMatchObject({ revision: 1 });
+    await expect(aborted).rejects.toMatchObject({ code: 'REQUEST_ABORTED' });
+    expect(service.getDocument()).toMatchObject({
+      revision: 1,
+      nodes: { 'frame-product': expect.objectContaining({ x: 72 }) },
+    });
+  });
+
+  it('treats abort as a commit barrier after command projection starts', async () => {
+    const { service } = await createHarness();
+    const controller = new AbortController();
+    const patch = {
+      get x() {
+        controller.abort();
+        return 96;
+      },
+    };
+
+    await expect(service.execute(
+      { type: 'updateNode', nodeId: 'frame-product', patch },
+      0,
+      controller.signal,
+    )).rejects.toMatchObject({ code: 'REQUEST_ABORTED' });
+
+    expect(service.getDocument().revision).toBe(0);
+    expect(service.getDocument().nodes['frame-product']?.x).not.toBe(96);
+    expect(service.canUndo()).toBe(false);
+  });
+
   it('waits for an accepted mutation before close and rejects later mutations', async () => {
     const directory = await temporaryDirectory();
     const repository = new JsonRepository(directory);

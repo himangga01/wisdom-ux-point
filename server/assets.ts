@@ -56,6 +56,7 @@ export interface StagedAsset {
 interface StageLeaseState {
   active: Set<string>;
   deleteWhenUnused: boolean;
+  committed: boolean;
 }
 
 export type SvgRemovalCode =
@@ -427,7 +428,11 @@ export class AssetStore {
         }
       }
       const leaseId = `stage-${++this.nextLeaseId}`;
-      const leases = this.stageLeases.get(id) ?? { active: new Set(), deleteWhenUnused: false };
+      const leases = this.stageLeases.get(id) ?? {
+        active: new Set(),
+        deleteWhenUnused: false,
+        committed: false,
+      };
       leases.active.add(leaseId);
       this.stageLeases.set(id, leases);
       return {
@@ -453,7 +458,7 @@ export class AssetStore {
       if (stage.created && !referenced) leases.deleteWhenUnused = true;
       if (leases.active.size > 0) return false;
       this.stageLeases.delete(stage.metadata.id);
-      if (!leases.deleteWhenUnused || referenced || isReferenced()) return false;
+      if (leases.committed || !leases.deleteWhenUnused || referenced || isReferenced()) return false;
       try {
         await unlink(join(this.assetDirectory, `${stage.metadata.id}.${extension}`));
         return true;
@@ -469,6 +474,7 @@ export class AssetStore {
     await this.withHashLock(stage.metadata.id, () => {
       const leases = this.stageLeases.get(stage.metadata.id);
       if (leases === undefined || !leases.active.delete(stage.leaseId)) return;
+      leases.committed = true;
       if (leases.active.size === 0) this.stageLeases.delete(stage.metadata.id);
     });
   }

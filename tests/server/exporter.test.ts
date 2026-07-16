@@ -138,6 +138,29 @@ describe('serializeSvg', () => {
     expect((await exporter.read(result.id)).bytes.toString('utf8')).toContain('fill="none"');
   });
 
+  it('does not warn about unsafe paint inside a hidden subtree', async () => {
+    const workspace = await temporaryDirectory();
+    const document = exportFixture();
+    const frame = document.nodes['frame-1']!;
+    document.nodes['hidden-frame'] = {
+      ...frame,
+      id: 'hidden-frame',
+      name: 'Hidden frame',
+      parentId: frame.id,
+      children: [],
+      visible: false,
+      fill: 'url(https://evil.test/hidden-paint.svg)',
+    };
+    frame.children.push('hidden-frame');
+    const exporter = new Exporter(workspace, new AssetStore(workspace));
+
+    const result = await exporter.export(document, { pageId: 'page-product', format: 'svg' });
+
+    expect(result.lossWarnings).not.toEqual(expect.arrayContaining([
+      expect.stringMatching(/paint|fill|stroke/i),
+    ]));
+  });
+
   it('rejects cross-page selections and removes duplicate descendant roots', () => {
     const document = exportFixture();
 
@@ -377,6 +400,48 @@ describe('Exporter', () => {
       pageId: 'page-product',
       format: 'svg',
     })).rejects.toMatchObject({ code: 'EXPORT_LIMIT_EXCEEDED' });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('does not budget or read large assets inside a hidden subtree', async () => {
+    const workspace = await temporaryDirectory();
+    const document = exportFixture();
+    const frame = document.nodes['frame-1']!;
+    const hiddenFrame = {
+      ...frame,
+      id: 'hidden-frame',
+      name: 'Hidden frame',
+      parentId: frame.id,
+      children: [] as string[],
+      visible: false,
+    };
+    document.nodes[hiddenFrame.id] = hiddenFrame;
+    frame.children.push(hiddenFrame.id);
+    const assetId = 'b'.repeat(64);
+    document.assets[assetId] = {
+      id: assetId,
+      mimeType: 'image/png',
+      size: 8 * 1024 * 1024,
+      relativePath: `assets/${assetId}.png`,
+    };
+    for (let index = 0; index < 5; index += 1) {
+      const nodeId = `hidden-image-${index}`;
+      document.nodes[nodeId] = {
+        ...baseNode(nodeId, hiddenFrame.id),
+        type: 'image',
+        assetId,
+        fit: 'fit',
+      };
+      hiddenFrame.children.push(nodeId);
+    }
+    const assetStore = new AssetStore(workspace);
+    const read = vi.spyOn(assetStore, 'read');
+    const exporter = new Exporter(workspace, assetStore);
+
+    await expect(exporter.export(document, {
+      pageId: 'page-product',
+      format: 'svg',
+    })).resolves.toMatchObject({ format: 'svg', lossWarnings: [] });
     expect(read).not.toHaveBeenCalled();
   });
 

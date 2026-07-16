@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../../server/app.js';
 import { AssetStore } from '../../server/assets.js';
-import { DocumentService } from '../../server/documentService.js';
+import { DocumentService as BaseDocumentService } from '../../server/documentService.js';
 import {
   importFigmaRender,
   parseFigmaUrl,
@@ -16,6 +16,14 @@ import { JsonRepository } from '../../server/repository.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
 
 const temporaryDirectories: string[] = [];
+const activeServices: BaseDocumentService[] = [];
+
+class DocumentService extends BaseDocumentService {
+  constructor(...args: ConstructorParameters<typeof BaseDocumentService>) {
+    super(...args);
+    activeServices.push(this);
+  }
+}
 
 async function temporaryDirectory(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'localframe-figma-'));
@@ -24,6 +32,7 @@ async function temporaryDirectory(): Promise<string> {
 }
 
 afterEach(async () => {
+  await Promise.all(activeServices.splice(0).map((service) => service.close()));
   await Promise.all(
     temporaryDirectories.splice(0).map((directory) =>
       rm(directory, { recursive: true, force: true }),
@@ -382,6 +391,53 @@ describe('importFigmaRender', () => {
       signal: controller.signal,
     })).rejects.toMatchObject({ code: 'FIGMA_CANCELLED' });
     expect(execute).not.toHaveBeenCalled();
+    await expect(readdir(assetStore.assetDirectory)).resolves.toEqual([]);
+  });
+
+  it('rolls back the stage when abort wins the document commit barrier', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(workspace),
+      createDefaultDocument('Commit-barrier Figma import'),
+    );
+    const assetStore = new AssetStore(workspace);
+    const controller = new AbortController();
+    const originalExecute = service.execute.bind(service);
+    vi.spyOn(service, 'execute').mockImplementation((command, revision, signal) => {
+      const result = originalExecute(command, revision, signal);
+      controller.abort();
+      return result;
+    });
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/files/')) {
+        return Response.json({
+          nodes: { '1:42': { document: { name: 'Node', absoluteBoundingBox: { width: 10, height: 10 } } } },
+        });
+      }
+      if (url.includes('/v1/images/')) {
+        return Response.json({
+          images: { '1:42': 'https://figma-alpha-api.s3.us-west-2.amazonaws.com/node.svg' },
+        });
+      }
+      return new Response('<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>');
+    });
+
+    await expect(importFigmaRender({
+      url: 'https://www.figma.com/design/abc123/App?node-id=1-42',
+      token: 'secret',
+      expectedRevision: 0,
+      pageId: 'page-product',
+    }, {
+      assetStore,
+      service,
+      fetch: fetchMock as typeof fetch,
+      resolveHost: async () => ['8.8.8.8'],
+      signal: controller.signal,
+    })).rejects.toMatchObject({ code: 'REQUEST_ABORTED' });
+
+    expect(service.getDocument().revision).toBe(0);
+    expect(service.canUndo()).toBe(false);
     await expect(readdir(assetStore.assetDirectory)).resolves.toEqual([]);
   });
 
