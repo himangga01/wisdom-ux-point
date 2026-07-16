@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+playwright-report/
+test-results/
+.superpowers/
+workspace-data/assets/*
+workspace-data/exports/*
+!workspace-data/assets/.gitkeep
+!workspace-data/exports/.gitkeep
+*.log
+.env
+.env.*
+!.env.example
