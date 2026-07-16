@@ -99,6 +99,12 @@ function exportFixture(): ProjectDocument {
 }
 
 describe('serializeSvg', () => {
+  it('returns a typed Korean recovery message when the export page is missing', () => {
+    expect(() => serializeSvg(exportFixture(), { pageId: 'missing-page' })).toThrowError(
+      '내보낼 페이지를 찾을 수 없습니다. 페이지를 다시 선택하세요.',
+    );
+  });
+
   it('serializes canonical geometry without editor overlays', () => {
     const svg = serializeSvg(exportFixture(), { pageId: 'page-product' });
 
@@ -116,6 +122,20 @@ describe('serializeSvg', () => {
 
     expect(svg).not.toMatch(/https:|evil\.test/);
     expect(svg).toContain('fill="none"');
+  });
+
+  it('reports when an unsafe canonical paint is replaced during export', async () => {
+    const workspace = await temporaryDirectory();
+    const document = exportFixture();
+    document.nodes['rect-1']!.fill = 'url(https://evil.test/paint.svg)';
+    const exporter = new Exporter(workspace, new AssetStore(workspace));
+
+    const result = await exporter.export(document, { pageId: 'page-product', format: 'svg' });
+
+    expect(result.lossWarnings).toEqual(expect.arrayContaining([
+      expect.stringMatching(/paint|fill|stroke/i),
+    ]));
+    expect((await exporter.read(result.id)).bytes.toString('utf8')).toContain('fill="none"');
   });
 
   it('rejects cross-page selections and removes duplicate descendant roots', () => {
@@ -192,6 +212,30 @@ describe('serializeSvg', () => {
 
     expect(serializeSvg(document, { pageId: 'page-product' })).toContain(
       'viewBox="90 40 20 20"',
+    );
+  });
+
+  it('clips descendants in local space before applying a rotated frame transform', () => {
+    const document = exportFixture();
+    const frame = document.nodes['frame-1']!;
+    if (frame.type !== 'frame') throw new Error('fixture frame missing');
+    frame.x = 100;
+    frame.y = 100;
+    frame.width = 100;
+    frame.height = 100;
+    frame.rotation = 45;
+    frame.fill = 'transparent';
+    frame.stroke = 'transparent';
+    frame.clipContent = true;
+    frame.children = ['rect-1'];
+    const rect = document.nodes['rect-1']!;
+    rect.x = 90;
+    rect.y = 40;
+    rect.width = 30;
+    rect.height = 20;
+
+    expect(serializeSvg(document, { pageId: 'page-product' })).toContain(
+      'viewBox="171.2132 171.2132 21.2132 21.2132"',
     );
   });
 
@@ -299,6 +343,39 @@ describe('Exporter', () => {
 
     await expect(exporter.export(document, {
       pageId: 'page-product', format: 'svg',
+    })).rejects.toMatchObject({ code: 'EXPORT_LIMIT_EXCEEDED' });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('budgets every serialized reference when one large asset is reused', async () => {
+    const workspace = await temporaryDirectory();
+    const document = exportFixture();
+    const frame = document.nodes['frame-1']!;
+    frame.children = [];
+    const assetId = 'a'.repeat(64);
+    document.assets[assetId] = {
+      id: assetId,
+      mimeType: 'image/png',
+      size: 8 * 1024 * 1024,
+      relativePath: `assets/${assetId}.png`,
+    };
+    for (let index = 0; index < 5; index += 1) {
+      const nodeId = `reused-image-${index}`;
+      document.nodes[nodeId] = {
+        ...baseNode(nodeId, frame.id),
+        type: 'image',
+        assetId,
+        fit: 'fit',
+      };
+      frame.children.push(nodeId);
+    }
+    const assetStore = new AssetStore(workspace);
+    const read = vi.spyOn(assetStore, 'read');
+    const exporter = new Exporter(workspace, assetStore);
+
+    await expect(exporter.export(document, {
+      pageId: 'page-product',
+      format: 'svg',
     })).rejects.toMatchObject({ code: 'EXPORT_LIMIT_EXCEEDED' });
     expect(read).not.toHaveBeenCalled();
   });

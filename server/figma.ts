@@ -273,7 +273,9 @@ async function withNetworkTimeout<T>(
   externalSignal?.addEventListener('abort', abortFromExternal, { once: true });
   const timer = setTimeout(() => controller.abort(), dependencies.timeoutMs ?? 15_000);
   try {
-    return await operation(controller.signal);
+    const result = await operation(controller.signal);
+    if (controller.signal.aborted) throw new DOMException('aborted', 'AbortError');
+    return result;
   } catch (error) {
     if (error instanceof FigmaImportError) throw error;
     if (controller.signal.aborted) {
@@ -335,6 +337,7 @@ async function defaultResolveHost(hostname: string): Promise<string[]> {
 async function assertSafeRenderUrl(
   url: URL,
   resolveHost: (hostname: string) => Promise<string[]>,
+  signal: AbortSignal,
 ): Promise<void> {
   if (
     url.protocol !== 'https:' || url.port !== '' || url.username !== '' || url.password !== '' ||
@@ -348,8 +351,9 @@ async function assertSafeRenderUrl(
   }
   let addresses: string[];
   try {
-    addresses = await resolveHost(url.hostname);
-  } catch {
+    addresses = await resolveHostWithSignal(url.hostname, resolveHost, signal);
+  } catch (error) {
+    if (signal.aborted) throw error;
     throw new FigmaImportError(
       'FIGMA_NETWORK_ERROR',
       'Figma 렌더 주소를 확인하지 못했습니다. 네트워크를 확인하고 다시 시도하세요.',
@@ -365,6 +369,21 @@ async function assertSafeRenderUrl(
   }
 }
 
+async function resolveHostWithSignal(
+  hostname: string,
+  resolveHost: (hostname: string) => Promise<string[]>,
+  signal: AbortSignal,
+): Promise<string[]> {
+  if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+  return new Promise<string[]>((resolve, reject) => {
+    const aborted = (): void => reject(new DOMException('aborted', 'AbortError'));
+    signal.addEventListener('abort', aborted, { once: true });
+    void resolveHost(hostname).then(resolve, reject).finally(() => {
+      signal.removeEventListener('abort', aborted);
+    });
+  });
+}
+
 async function downloadFigmaRender(
   initialUrl: URL,
   fetchImplementation: typeof fetch,
@@ -374,7 +393,7 @@ async function downloadFigmaRender(
   return withNetworkTimeout(async (signal) => {
     let current = initialUrl;
     for (let redirects = 0; redirects <= 3; redirects += 1) {
-      await assertSafeRenderUrl(current, resolveHost);
+      await assertSafeRenderUrl(current, resolveHost, signal);
       const response = await fetchImplementation(current, {
         redirect: 'manual',
         signal,
@@ -403,6 +422,12 @@ async function downloadFigmaRender(
     }
     throw new FigmaImportError('FIGMA_RENDER_REDIRECT_REJECTED', 'Figma 렌더 리디렉션을 거부했습니다.', 502);
   }, dependencies);
+}
+
+function assertImportActive(signal: AbortSignal | undefined): void {
+  if (signal?.aborted === true) {
+    throw new FigmaImportError('FIGMA_CANCELLED', 'Figma 가져오기가 취소되었습니다.', 499);
+  }
 }
 
 async function readLimitedBytes(response: Response): Promise<Buffer> {
@@ -500,8 +525,10 @@ export async function importFigmaRender(
     throw new FigmaImportError('FIGMA_RENDER_UNAVAILABLE', 'Figma 렌더 주소가 올바르지 않습니다.', 502);
   }
   const renderBytes = await downloadFigmaRender(renderUrl, fetchImplementation, dependencies);
+  assertImportActive(dependencies.signal);
   const stage = await dependencies.assetStore.stage(renderBytes, 'image/svg+xml');
   try {
+    assertImportActive(dependencies.signal);
     const box = nodeMetadata.absoluteBoundingBox;
     const asset: AssetMetadata = {
       ...stage.metadata,
@@ -525,6 +552,7 @@ export async function importFigmaRender(
     };
     const nodeId = (dependencies.createId ?? (() => `import-${randomUUID()}`))();
     await dependencies.assetStore.read(asset.id);
+    assertImportActive(dependencies.signal);
     const response = await dependencies.service.execute(
       createImportedAssetCommand({
         asset,
@@ -539,6 +567,7 @@ export async function importFigmaRender(
       }),
       input.expectedRevision,
     );
+    await dependencies.assetStore.commitStage(stage);
     return { ...response, nodeId, asset, provenance, lossWarnings };
   } catch (error) {
     await dependencies.assetStore.rollbackStage(

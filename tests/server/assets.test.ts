@@ -44,12 +44,41 @@ describe('AssetStore', () => {
     ).rejects.toMatchObject({ code: 'UNSUPPORTED_ASSET' });
   });
 
+  it('does not unlink a same-hash blob while another concurrent stage can commit it', async () => {
+    const store = new AssetStore(await temporaryDirectory());
+    const stages = await Promise.all([
+      store.stage(pngBytes, 'image/png'),
+      store.stage(pngBytes, 'image/png'),
+    ]);
+    const creator = stages.find((stage) => stage.created);
+    const follower = stages.find((stage) => !stage.created);
+    if (creator === undefined || follower === undefined) throw new Error('expected one creating stage');
+
+    await expect(store.rollbackStage(creator, () => false)).resolves.toBe(false);
+    await expect(store.read(creator.metadata.id)).resolves.toMatchObject({
+      metadata: { id: creator.metadata.id },
+    });
+    await store.commitStage(follower);
+    await expect(store.read(creator.metadata.id)).resolves.toMatchObject({
+      metadata: { id: creator.metadata.id },
+    });
+  });
+
   it('enforces the 10 MB limit before accepting an asset', async () => {
     const store = new AssetStore(await temporaryDirectory());
 
     await expect(
       store.put(Buffer.alloc(MAX_ASSET_BYTES + 1), 'image/png'),
     ).rejects.toMatchObject({ code: 'ASSET_TOO_LARGE' });
+  });
+
+  it('returns a typed Korean recovery message for unsupported asset input', async () => {
+    const store = new AssetStore(await temporaryDirectory());
+
+    await expect(store.put(Buffer.from('not an image'), 'text/plain')).rejects.toMatchObject({
+      code: 'UNSUPPORTED_ASSET',
+      message: '지원하지 않는 자산 형식입니다. PNG, JPG, WebP 또는 SVG 파일을 선택하세요.',
+    });
   });
 
   it('rechecks the sanitized SVG size before hashing or writing', async () => {

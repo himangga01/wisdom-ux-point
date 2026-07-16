@@ -239,15 +239,21 @@ function visualBounds(document: ProjectDocument, node: ResolvedNode, parentMatri
   const localShape = { minX: -stroke, minY: -stroke, maxX: node.width + stroke, maxY: node.height + stroke };
   let result: Bounds | null = shapeVisible ? transformBounds(world, localShape) : null;
   let childBounds: Bounds | null = null;
+  const clippedNode = isClipped(document, node);
   for (const child of node.children) {
-    const bounds = visualBounds(document, child, world);
+    const bounds = visualBounds(document, child, clippedNode ? identityMatrix : world);
     if (bounds !== null) childBounds = childBounds === null ? bounds : unionBounds(childBounds, bounds);
   }
   if (childBounds !== null) {
-    if (isClipped(document, node)) {
-      const clip = transformBounds(world, { minX: 0, minY: 0, maxX: node.width, maxY: node.height });
-      const clipped = intersectBounds(childBounds, clip);
-      if (clipped !== null) result = result === null ? clipped : unionBounds(result, clipped);
+    if (clippedNode) {
+      const clipped = intersectBounds(
+        childBounds,
+        { minX: 0, minY: 0, maxX: node.width, maxY: node.height },
+      );
+      if (clipped !== null) {
+        const transformed = transformBounds(world, clipped);
+        result = result === null ? transformed : unionBounds(result, transformed);
+      }
     } else {
       result = result === null ? childBounds : unionBounds(result, childBounds);
     }
@@ -257,7 +263,9 @@ function visualBounds(document: ProjectDocument, node: ResolvedNode, parentMatri
 
 function reachableNodeIds(document: ProjectDocument, pageId: string): Set<string> {
   const page = document.pages[pageId];
-  if (page === undefined) throw new ExportError('INVALID_EXPORT', `Page ${pageId} does not exist`);
+  if (page === undefined) {
+    throw new ExportError('INVALID_EXPORT', '내보낼 페이지를 찾을 수 없습니다. 페이지를 다시 선택하세요.');
+  }
   const reachable = new Set<string>();
   const pending = [...page.rootIds];
   while (pending.length > 0) {
@@ -284,7 +292,9 @@ function ancestorMatrix(document: ProjectDocument, nodeId: string): Matrix {
 
 function preparedRoots(document: ProjectDocument, options: SerializeSvgOptions): PreparedRoot[] {
   const page = document.pages[options.pageId];
-  if (page === undefined) throw new ExportError('INVALID_EXPORT', `Page ${options.pageId} does not exist`);
+  if (page === undefined) {
+    throw new ExportError('INVALID_EXPORT', '내보낼 페이지를 찾을 수 없습니다. 페이지를 다시 선택하세요.');
+  }
   const reachable = reachableNodeIds(document, options.pageId);
   let rootIds = options.nodeIds === undefined ? [...page.rootIds] : [...new Set(options.nodeIds)];
   if (rootIds.some((nodeId) => !reachable.has(nodeId))) {
@@ -305,7 +315,9 @@ function preparedRoots(document: ProjectDocument, options: SerializeSvgOptions):
   let count = 0;
   const countResolvedNodes = (nodeId: string, activeComponents: Set<string>): void => {
     const node = document.nodes[nodeId];
-    if (node === undefined) throw new ExportError('INVALID_EXPORT', `Node ${nodeId} is missing`);
+    if (node === undefined) {
+      throw new ExportError('INVALID_EXPORT', '내보낼 노드를 찾을 수 없습니다. 선택을 다시 확인하세요.');
+    }
     count += 1;
     if (count > MAX_RESOLVED_NODES) {
       throw new ExportError('EXPORT_LIMIT_EXCEEDED', '내보낼 resolved node가 1,000개를 초과했습니다.', 413);
@@ -316,7 +328,7 @@ function preparedRoots(document: ProjectDocument, options: SerializeSvgOptions):
     }
     const component = document.nodes[node.componentId];
     if (component?.type !== 'component' || activeComponents.has(component.id)) {
-      throw new ExportError('INVALID_EXPORT', `Component ${node.componentId} cannot be resolved`);
+      throw new ExportError('INVALID_EXPORT', '컴포넌트를 해석할 수 없습니다. 인스턴스 연결을 확인하세요.');
     }
     const nextActive = new Set(activeComponents).add(component.id);
     component.children.forEach((childId) => countResolvedNodes(childId, nextActive));
@@ -351,22 +363,38 @@ export function serializeSvg(document: ProjectDocument, options: SerializeSvgOpt
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${svgNumber(width)}" height="${svgNumber(height)}" viewBox="${svgNumber(bounds.minX)} ${svgNumber(bounds.minY)} ${svgNumber(width)} ${svgNumber(height)}">${body}</svg>`;
 }
 
-function collectAssetIds(document: ProjectDocument, request: ExportRequest): Set<string> {
+function collectAssetReferences(document: ProjectDocument, request: ExportRequest): Map<string, number> {
   const roots = preparedRoots(document, request);
-  const ids = new Set<string>();
+  const references = new Map<string, number>();
   const visit = (node: ResolvedNode): void => {
-    if (node.type === 'image' || node.type === 'svg') ids.add(node.assetId);
+    if (node.type === 'image' || node.type === 'svg') {
+      references.set(node.assetId, (references.get(node.assetId) ?? 0) + 1);
+    }
     node.children.forEach(visit);
   };
   roots.forEach((root) => visit(root.node));
-  return ids;
+  return references;
 }
 
-function lossWarningsFor(format: ExportFormat): string[] {
-  if (format === 'svg') return [];
-  const warnings = ['벡터와 텍스트가 래스터 이미지로 변환되었습니다.'];
+function lossWarningsFor(format: ExportFormat, unsafePaint = false): string[] {
+  const warnings = unsafePaint
+    ? ['안전하지 않은 fill/stroke paint를 none으로 대체했습니다.']
+    : [];
+  if (format === 'svg') return warnings;
+  warnings.push('벡터와 텍스트가 래스터 이미지로 변환되었습니다.');
   if (format === 'jpg') warnings.push('JPG의 투명 영역은 흰색 배경으로 합성되었습니다.');
   return warnings;
+}
+
+function containsUnsafePaint(document: ProjectDocument, request: ExportRequest): boolean {
+  const roots = preparedRoots(document, request);
+  const visit = (node: ResolvedNode): boolean => {
+    if (safePaint(node.fill) !== node.fill.trim() || safePaint(node.stroke) !== node.stroke.trim()) {
+      return true;
+    }
+    return node.children.some(visit);
+  };
+  return roots.some((root) => visit(root.node));
 }
 
 function assertInside(directory: string, candidate: string): void {
@@ -388,20 +416,22 @@ export class Exporter {
 
   async export(document: ProjectDocument, request: ExportRequest): Promise<ExportResult> {
     const assetDataUrls: Record<string, string> = {};
-    const assetIds = collectAssetIds(document, request);
-    const estimatedEmbeddedBytes = [...assetIds].reduce((sum, assetId) => {
+    const assetReferences = collectAssetReferences(document, request);
+    const estimatedEmbeddedBytes = [...assetReferences].reduce((sum, [assetId, references]) => {
       const metadata = document.assets[assetId];
-      if (metadata === undefined) throw new ExportError('INVALID_EXPORT', `Asset ${assetId} is missing`);
-      return sum + Math.ceil(metadata.size / 3) * 4;
+      if (metadata === undefined) {
+        throw new ExportError('INVALID_EXPORT', '내보낼 자산을 찾을 수 없습니다. 자산을 다시 가져오세요.');
+      }
+      return sum + Math.ceil(metadata.size / 3) * 4 * references;
     }, 0);
     if (estimatedEmbeddedBytes > MAX_EMBEDDED_ASSET_BYTES) {
       throw new ExportError('EXPORT_LIMIT_EXCEEDED', '포함할 asset data가 40MB 제한을 초과했습니다.', 413);
     }
     let embeddedBytes = 0;
-    for (const assetId of assetIds) {
+    for (const [assetId, references] of assetReferences) {
       const stored = await this.assetStore.read(assetId);
       const encoded = stored.bytes.toString('base64');
-      embeddedBytes += Buffer.byteLength(encoded);
+      embeddedBytes += Buffer.byteLength(encoded) * references;
       if (embeddedBytes > MAX_EMBEDDED_ASSET_BYTES) {
         throw new ExportError('EXPORT_LIMIT_EXCEEDED', '포함된 asset data가 40MB 제한을 초과했습니다.', 413);
       }
@@ -449,7 +479,7 @@ export class Exporter {
       size: bytes.length,
       relativePath: posix.join('exports', fileName),
       url: `/api/exports/${id}`,
-      lossWarnings: lossWarningsFor(request.format),
+      lossWarnings: lossWarningsFor(request.format, containsUnsafePaint(document, request)),
     };
   }
 

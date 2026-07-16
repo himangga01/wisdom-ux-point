@@ -69,3 +69,27 @@
 - 최종 `npm.cmd run typecheck`: app/server TypeScript exit 0.
 - 최종 `npm.cmd run build`: TypeScript build, Vite production build, server build exit 0.
 - 최종 `git diff --check`: exit 0.
+
+## 2차 리뷰 보완 (2026-07-16)
+
+- export embedded-data 예산을 고유 asset 수가 아니라 resolved tree에서 실제 직렬화되는 참조 횟수로 계산한다. 동일한 대형 asset을 반복 배치해도 40MB 제한을 우회하지 못한다.
+- rotated frame의 clip은 자식 bounds를 frame-local 좌표에서 먼저 자른 뒤 조상 회전을 적용해, 회전된 clip AABB 때문에 생기던 불필요한 여백을 제거했다.
+- `AssetStore`에 hash별 비동기 mutex와 stage lease를 추가했다. 같은 hash의 생성 stage가 rollback되어도 동시 follower가 commit/rollback 결정을 마칠 때까지 blob을 삭제하지 않는다.
+- local/Figma import는 request/response close signal을 관찰한다. stage 전, stage 직후, backing read 후 canonical execute 직전에 취소를 확인하고 신규 blob을 rollback하며, 성공 시 stage lease를 명시적으로 commit한다.
+- Figma render host DNS lookup을 abort signal과 명시적으로 race시켜 resolver가 멈춰도 network timeout 안에 `FIGMA_TIMEOUT`으로 종료한다.
+- HTTP client는 fetch뿐 아니라 `response.json()` body read 중 abort도 `REQUEST_ABORTED` typed error로 매핑한다.
+- SVG allowlist가 제거한 unsupported attribute를 `unsupported-attribute` 구조화 reason으로 보고한다. export가 unsafe fill/stroke paint를 `none`으로 치환할 때도 실제 loss warning을 반환한다.
+- Asset/Export 오류 메시지를 typed code와 함께 한국어 복구 안내로 정리했다.
+- export popup을 ARIA `menu`/`menuitem` 의미에 맞추고 ArrowUp/ArrowDown/Home/End/Escape 키보드 이동과 trigger focus 복구를 추가했다.
+
+### 2차 보완 RED/GREEN 근거
+
+- repeated asset budget와 rotated clip bounds 테스트 2개가 기존 구현에서 실패한 뒤 통과했다.
+- same-hash concurrent stage rollback 테스트가 조기 unlink를 재현한 뒤 hash lease 구현으로 통과했다.
+- staged Figma abort, stalled DNS, local request close, client body-read abort 테스트가 각각 기존 commit/대기/오분류를 재현한 뒤 통과했다.
+- unsupported attribute, unsafe paint warning, 한국어 Asset/Export recovery, ARIA menu keyboard 테스트가 RED 후 통과했다.
+- Task 6 집중 회귀: 5 files, 79 tests passed.
+- 전체 workspace 회귀: 29 files, 365 tests passed.
+- `npm.cmd run typecheck`: app/server TypeScript exit 0.
+- `npm.cmd run build`: TypeScript/Vite/server production build exit 0.
+- `git diff --check`: exit 0.

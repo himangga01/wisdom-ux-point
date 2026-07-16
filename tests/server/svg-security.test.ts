@@ -46,4 +46,15 @@ describe('sanitizeSvg', () => {
       'script', 'style', 'foreign-object',
     ]));
   });
+
+  it('reports unsupported attributes that the allowlist removes', () => {
+    const result = sanitizeSvgDetailed(
+      '<svg viewBox="0 0 1 1"><rect data-private="secret" width="1" height="1"/></svg>',
+    );
+
+    expect(result.svg).not.toContain('data-private');
+    expect(result.removals).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'unsupported-attribute', count: 1 }),
+    ]));
+  });
 });

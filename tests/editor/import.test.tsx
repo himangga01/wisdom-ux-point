@@ -162,6 +162,29 @@ describe('HttpApiClient import errors', () => {
       message: expect.stringMatching(/[가-힣]/),
     } satisfies Partial<ApiError>);
   });
+
+  it('maps an aborted response body read to the cancellation error', async () => {
+    const controller = new AbortController();
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      controller.abort();
+      return {
+        ok: true,
+        status: 200,
+        json: async () => { throw new DOMException('body read aborted', 'AbortError'); },
+      } as Response;
+    }));
+    const api = new HttpApiClient();
+
+    await expect(api.importFigma({
+      url: 'https://www.figma.com/design/key/App?node-id=1-2',
+      token: 'secret',
+      expectedRevision: 0,
+      pageId: 'page-1',
+    }, controller.signal)).rejects.toMatchObject({
+      status: 499,
+      code: 'REQUEST_ABORTED',
+    });
+  });
 });
 
 describe('App import and export toolbar', () => {
@@ -184,7 +207,15 @@ describe('App import and export toolbar', () => {
     await user.click(screen.getByRole('button', { name: '가져오기 닫기' }));
 
     await user.click(screen.getByRole('button', { name: '내보내기' }));
-    await user.click(screen.getByRole('button', { name: 'SVG 내보내기' }));
+    await user.keyboard('{ArrowDown}');
+    expect(screen.getByRole('menuitem', { name: 'SVG 내보내기' })).toHaveFocus();
+    await user.keyboard('{ArrowUp}');
+    expect(screen.getByRole('menuitem', { name: 'JPG 내보내기' })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '내보내기' })).toHaveFocus();
+    await user.click(screen.getByRole('button', { name: '내보내기' }));
+    await user.click(screen.getByRole('menuitem', { name: 'SVG 내보내기' }));
     expect(api.exportDocument).toHaveBeenCalledWith({
       expectedRevision: 0,
       pageId: 'page-1',

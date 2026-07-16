@@ -79,7 +79,10 @@ async function requestJson<T>(input: RequestInfo | URL, init?: RequestInit): Pro
   let body: unknown;
   try {
     body = await response.json() as unknown;
-  } catch {
+  } catch (error) {
+    if (isAbortFailure(error, init?.signal ?? undefined)) {
+      throw new ApiError(499, 'REQUEST_ABORTED', '요청이 취소되었습니다.');
+    }
     throw new ApiError(response.status, 'INVALID_RESPONSE', '서버 응답을 해석하지 못했습니다.');
   }
   if (!response.ok) {

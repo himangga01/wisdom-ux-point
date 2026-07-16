@@ -207,6 +207,43 @@ describe('asset import routes', () => {
     expect(response.status).toBe(500);
     await expect(readdir(assetStore.assetDirectory)).resolves.toEqual([]);
   });
+
+  it('observes a closed local-import request before execute and rolls back the stage', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(new JsonRepository(workspace), createDefaultDocument('Abort local'));
+    const execute = vi.spyOn(service, 'execute');
+    const assetStore = new AssetStore(workspace);
+    const rollback = vi.spyOn(assetStore, 'rollbackStage');
+    const originalStage = assetStore.stage.bind(assetStore);
+    let stageStarted!: () => void;
+    let releaseStage!: () => void;
+    const started = new Promise<void>((resolve) => { stageStarted = resolve; });
+    const release = new Promise<void>((resolve) => { releaseStage = resolve; });
+    vi.spyOn(assetStore, 'stage').mockImplementation(async (...args) => {
+      const stage = await originalStage(...args);
+      stageStarted();
+      await release;
+      return stage;
+    });
+    const app = createApp({ service, assetStore });
+    const pending = request(app)
+      .post('/api/import/assets')
+      .field('expectedRevision', '0')
+      .field('pageId', 'page-product')
+      .attach('file', Buffer.from('<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'), {
+        filename: 'cancel.svg', contentType: 'image/svg+xml',
+      });
+    const completion = pending.then(() => undefined, () => undefined);
+
+    await started;
+    pending.abort();
+    releaseStage();
+    await completion;
+    await vi.waitFor(() => expect(rollback).toHaveBeenCalled(), { timeout: 1_000 });
+    expect(execute).not.toHaveBeenCalled();
+    expect(service.getDocument().revision).toBe(0);
+    await expect(readdir(assetStore.assetDirectory)).resolves.toEqual([]);
+  });
 });
 
 describe('importFigmaRender', () => {
@@ -302,6 +339,52 @@ describe('importFigmaRender', () => {
     expect((await assetStore.read(result.asset.id)).bytes.toString('utf8')).not.toMatch(/onclick/i);
   });
 
+  it('rolls back a staged render and skips execute when the request is aborted', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(workspace),
+      createDefaultDocument('Cancelled Figma import'),
+    );
+    const execute = vi.spyOn(service, 'execute');
+    const assetStore = new AssetStore(workspace);
+    const controller = new AbortController();
+    const originalStage = assetStore.stage.bind(assetStore);
+    vi.spyOn(assetStore, 'stage').mockImplementation(async (...args) => {
+      const stage = await originalStage(...args);
+      controller.abort();
+      return stage;
+    });
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/files/')) {
+        return Response.json({
+          nodes: { '1:42': { document: { name: 'Node', absoluteBoundingBox: { width: 10, height: 10 } } } },
+        });
+      }
+      if (url.includes('/v1/images/')) {
+        return Response.json({
+          images: { '1:42': 'https://figma-alpha-api.s3.us-west-2.amazonaws.com/node.svg' },
+        });
+      }
+      return new Response('<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>');
+    });
+
+    await expect(importFigmaRender({
+      url: 'https://www.figma.com/design/abc123/App?node-id=1-42',
+      token: 'secret',
+      expectedRevision: 0,
+      pageId: 'page-product',
+    }, {
+      assetStore,
+      service,
+      fetch: fetchMock as typeof fetch,
+      resolveHost: async () => ['8.8.8.8'],
+      signal: controller.signal,
+    })).rejects.toMatchObject({ code: 'FIGMA_CANCELLED' });
+    expect(execute).not.toHaveBeenCalled();
+    await expect(readdir(assetStore.assetDirectory)).resolves.toEqual([]);
+  });
+
   it.each([
     ['https://evil.test/node.svg', async () => ['8.8.8.8']],
     ['https://figma-alpha-api.s3.us-west-2.amazonaws.com/node.svg', async () => ['127.0.0.1']],
@@ -332,6 +415,36 @@ describe('importFigmaRender', () => {
       fetch: fetchMock as typeof fetch,
       resolveHost,
     })).rejects.toMatchObject({ code: 'FIGMA_RENDER_HOST_FORBIDDEN' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('bounds a stalled render-host DNS lookup with the network timeout', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(new JsonRepository(workspace), createDefaultDocument('DNS timeout'));
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/files/')) {
+        return Response.json({
+          nodes: { '1:42': { document: { name: 'Node', absoluteBoundingBox: { width: 10, height: 10 } } } },
+        });
+      }
+      return Response.json({
+        images: { '1:42': 'https://figma-alpha-api.s3.us-west-2.amazonaws.com/node.svg' },
+      });
+    });
+
+    await expect(importFigmaRender({
+      url: 'https://www.figma.com/design/abc123/App?node-id=1-42',
+      token: 'secret',
+      expectedRevision: 0,
+      pageId: 'page-product',
+    }, {
+      assetStore: new AssetStore(workspace),
+      service,
+      fetch: fetchMock as typeof fetch,
+      resolveHost: async () => new Promise((resolve) => setTimeout(() => resolve(['8.8.8.8']), 30)),
+      timeoutMs: 5,
+    })).rejects.toMatchObject({ code: 'FIGMA_TIMEOUT' });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 

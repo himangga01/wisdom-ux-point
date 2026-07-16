@@ -24,6 +24,7 @@ export function Toolbar({
 }: ToolbarProps) {
   const [isExportMenuOpen, setExportMenuOpen] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement>(null);
+  const exportTriggerRef = useRef<HTMLButtonElement>(null);
   const activeTool = useEditorStore((state) => state.activeTool);
   const setActiveTool = useEditorStore((state) => state.setActiveTool);
   const viewport = useEditorStore((state) => state.viewport);
@@ -33,20 +34,46 @@ export function Toolbar({
     setViewport({ ...viewport, zoom: Math.min(8, Math.max(0.1, zoom)) });
   };
 
+  const focusExportItem = (index: number): void => {
+    queueMicrotask(() => {
+      const items = exportMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
+      if (items === undefined || items.length === 0) return;
+      items[(index + items.length) % items.length]?.focus();
+    });
+  };
+
+  const handleExportMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    const items = Array.from(
+      exportMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [],
+    );
+    const index = items.findIndex((item) => item === document.activeElement);
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      setExportMenuOpen(false);
+      exportTriggerRef.current?.focus();
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      focusExportItem(index + 1);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      focusExportItem(index <= 0 ? items.length - 1 : index - 1);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      focusExportItem(0);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      focusExportItem(items.length - 1);
+    }
+  };
+
   useEffect(() => {
     if (!isExportMenuOpen) return undefined;
-    const closeMenu = (event: MouseEvent | KeyboardEvent): void => {
-      if (event instanceof KeyboardEvent) {
-        if (event.key === 'Escape') setExportMenuOpen(false);
-        return;
-      }
+    const closeMenu = (event: MouseEvent): void => {
       if (!exportMenuRef.current?.contains(event.target as Node)) setExportMenuOpen(false);
     };
     document.addEventListener('mousedown', closeMenu);
-    document.addEventListener('keydown', closeMenu);
     return () => {
       document.removeEventListener('mousedown', closeMenu);
-      document.removeEventListener('keydown', closeMenu);
     };
   }, [isExportMenuOpen]);
 
@@ -80,20 +107,37 @@ export function Toolbar({
         <button type="button" disabled={mutationDisabled} onClick={onOpenImport}>가져오기</button>
         <div ref={exportMenuRef} className="export-menu-wrap">
           <button
+            ref={exportTriggerRef}
             type="button"
             disabled={mutationDisabled}
             aria-haspopup="menu"
             aria-expanded={isExportMenuOpen}
+            aria-controls="export-format-menu"
+            onKeyDown={(event) => {
+              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault();
+                setExportMenuOpen(true);
+                focusExportItem(event.key === 'ArrowDown' ? 0 : -1);
+              }
+            }}
             onClick={() => setExportMenuOpen((open) => !open)}
           >
             내보내기
           </button>
           {isExportMenuOpen && (
-            <div className="export-menu" role="group" aria-label="내보내기 형식">
+            <div
+              id="export-format-menu"
+              className="export-menu"
+              role="menu"
+              aria-label="내보내기 형식"
+              onKeyDown={handleExportMenuKeyDown}
+            >
               {(['svg', 'png', 'jpg'] as const).map((format) => (
                 <button
                   key={format}
                   type="button"
+                  role="menuitem"
+                  tabIndex={-1}
                   disabled={mutationDisabled}
                   aria-label={`${exportFormatLabel[format]} 내보내기`}
                   onClick={() => {

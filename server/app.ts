@@ -137,6 +137,32 @@ function asyncRoute(
   };
 }
 
+function observeRequestAbort(
+  request: express.Request,
+  response: express.Response,
+): { signal: AbortSignal; dispose(): void } {
+  const controller = new AbortController();
+  const abortRequest = (): void => controller.abort();
+  const abortClosedResponse = (): void => {
+    if (!response.writableEnded) controller.abort();
+  };
+  request.once('aborted', abortRequest);
+  response.once('close', abortClosedResponse);
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      request.off('aborted', abortRequest);
+      response.off('close', abortClosedResponse);
+    },
+  };
+}
+
+function assertImportRequestActive(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw new FigmaImportError('REQUEST_ABORTED', '가져오기가 취소되었습니다.', 499);
+  }
+}
+
 function isAllowedOrigin(request: express.Request, options: CreateAppOptions): boolean {
   const origin = request.get('Origin');
   if (origin === undefined) {
@@ -298,6 +324,8 @@ export function createApp(options: CreateAppOptions): express.Express {
       '/api/import/assets',
       importUpload.single('file'),
       asyncRoute(async (request, response) => {
+        const requestAbort = observeRequestAbort(request, response);
+        try {
         if (request.file === undefined) {
           response.status(400).json({ error: 'ASSET_REQUIRED' });
           return;
@@ -320,11 +348,13 @@ export function createApp(options: CreateAppOptions): express.Express {
         } catch {
           throw new AssetError('INVALID_ASSET', '이미지 파일이 손상되었거나 올바르지 않습니다.');
         }
+        assertImportRequestActive(requestAbort.signal);
         const stage = await options.assetStore!.stage(
           request.file.buffer,
           mimeType,
         );
         try {
+          assertImportRequestActive(requestAbort.signal);
           const asset = {
             ...stage.metadata,
             width: positiveDimension(imageMetadata.width, 100),
@@ -342,6 +372,7 @@ export function createApp(options: CreateAppOptions): express.Express {
           if (backing.metadata.relativePath !== stage.metadata.relativePath) {
             throw new AssetError('INVALID_ASSET', '저장된 자산 경로가 올바르지 않습니다.');
           }
+          assertImportRequestActive(requestAbort.signal);
           const result = await options.service.execute(
             createImportedAssetCommand({
               asset,
@@ -354,6 +385,7 @@ export function createApp(options: CreateAppOptions): express.Express {
             }),
             input.expectedRevision,
           );
+          await options.assetStore!.commitStage(stage);
           response.status(201).json({
             ...result,
             nodeId,
@@ -368,6 +400,9 @@ export function createApp(options: CreateAppOptions): express.Express {
           );
           throw error;
         }
+        } finally {
+          requestAbort.dispose();
+        }
       }),
     );
 
@@ -379,25 +414,18 @@ export function createApp(options: CreateAppOptions): express.Express {
           return;
         }
         const input = figmaImportRequestSchema.parse(request.body);
-        const controller = new AbortController();
-        const abortRequest = (): void => controller.abort();
-        const abortClosedResponse = (): void => {
-          if (!response.writableEnded) controller.abort();
-        };
-        request.once('aborted', abortRequest);
-        response.once('close', abortClosedResponse);
+        const requestAbort = observeRequestAbort(request, response);
         try {
           const result = await importFigmaRender(input, {
             assetStore: options.assetStore!,
             service: options.service,
-            signal: controller.signal,
+            signal: requestAbort.signal,
             ...(options.figmaFetch === undefined ? {} : { fetch: options.figmaFetch }),
             ...(options.figmaTimeoutMs === undefined ? {} : { timeoutMs: options.figmaTimeoutMs }),
           });
           response.status(201).json(result);
         } finally {
-          request.off('aborted', abortRequest);
-          response.off('close', abortClosedResponse);
+          requestAbort.dispose();
         }
       }),
     );

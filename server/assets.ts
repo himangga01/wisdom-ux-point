@@ -50,6 +50,12 @@ export interface StagedAsset {
   metadata: AssetMetadata;
   created: boolean;
   removals: SvgRemoval[];
+  leaseId: string;
+}
+
+interface StageLeaseState {
+  active: Set<string>;
+  deleteWhenUnused: boolean;
 }
 
 export type SvgRemovalCode =
@@ -59,6 +65,7 @@ export type SvgRemovalCode =
   | 'event-handler'
   | 'remote-reference'
   | 'unsafe-css'
+  | 'unsupported-attribute'
   | 'unsupported-element';
 
 export interface SvgRemoval {
@@ -231,6 +238,7 @@ const removalMessages: Record<SvgRemovalCode, string> = {
   'event-handler': 'SVG 이벤트 핸들러를 제거했습니다.',
   'remote-reference': 'SVG 외부 또는 실행 가능 참조를 제거했습니다.',
   'unsafe-css': 'SVG의 안전하지 않은 CSS 값을 제거했습니다.',
+  'unsupported-attribute': '지원하지 않는 SVG 속성을 제거했습니다.',
   'unsupported-element': '지원하지 않는 SVG 요소를 제거했습니다.',
 };
 
@@ -240,10 +248,29 @@ export function sanitizeSvgDetailed(source: string): SvgSanitizationResult {
     removalCounts.set(code, (removalCounts.get(code) ?? 0) + 1);
   };
   const allowedLowerTags = new Set(svgTags.map((tag) => tag.toLowerCase()));
+  const allowedLowerAttributes = new Set(svgAttributes.map((attribute) => attribute.toLowerCase()));
   for (const match of source.matchAll(/<\/?([A-Za-z][A-Za-z0-9:.-]*)\b/g)) {
     const tag = match[1]?.toLowerCase();
     if (tag !== undefined && !allowedLowerTags.has(tag) && !['script', 'style', 'foreignobject'].includes(tag)) {
       record('unsupported-element');
+    }
+  }
+  for (const match of source.matchAll(
+    /<([A-Za-z][A-Za-z0-9:.-]*)\b((?:"[^"]*"|'[^']*'|[^'">])*)>/g,
+  )) {
+    const tag = match[1]?.toLowerCase();
+    if (tag === undefined || !allowedLowerTags.has(tag)) continue;
+    const attributes = match[2] ?? '';
+    for (const attribute of attributes.matchAll(
+      /([^\s=/>]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/g,
+    )) {
+      const name = attribute[1]?.toLowerCase();
+      if (
+        name !== undefined && !allowedLowerAttributes.has(name) &&
+        !name.startsWith('on') && name !== 'style'
+      ) {
+        record('unsupported-attribute');
+      }
     }
   }
   const stripTag = (input: string, expression: RegExp, code: SvgRemovalCode): string =>
@@ -314,7 +341,7 @@ export function sanitizeSvgDetailed(source: string): SvgSanitizationResult {
   ).trim();
 
   if (!/^<svg(?:\s|>)/i.test(clean)) {
-    throw new AssetError('INVALID_ASSET', 'SVG content does not contain a safe root element');
+    throw new AssetError('INVALID_ASSET', '안전한 SVG 루트 요소를 찾을 수 없습니다. SVG 파일을 다시 내보내세요.');
   }
   return {
     svg: clean,
@@ -337,36 +364,44 @@ function sanitizeSvgBytes(bytes: Buffer): { bytes: Buffer; removals: SvgRemoval[
 
 function assertSupportedMimeType(mimeType: string): asserts mimeType is SupportedMimeType {
   if (!(mimeType in extensionByMimeType)) {
-    throw new AssetError('UNSUPPORTED_ASSET', `Asset MIME ${mimeType} is not supported`);
+    throw new AssetError(
+      'UNSUPPORTED_ASSET',
+      '지원하지 않는 자산 형식입니다. PNG, JPG, WebP 또는 SVG 파일을 선택하세요.',
+    );
   }
 }
 
 export class AssetStore {
   readonly assetDirectory: string;
+  private readonly stageLeases = new Map<string, StageLeaseState>();
+  private readonly hashLocks = new Map<string, Promise<void>>();
+  private nextLeaseId = 0;
 
   constructor(readonly workspaceDirectory: string) {
     this.assetDirectory = join(workspaceDirectory, 'assets');
   }
 
   async put(inputBytes: Uint8Array, mimeType: string): Promise<AssetMetadata> {
-    return (await this.stage(inputBytes, mimeType)).metadata;
+    const stage = await this.stage(inputBytes, mimeType);
+    await this.commitStage(stage);
+    return stage.metadata;
   }
 
   async stage(inputBytes: Uint8Array, mimeType: string): Promise<StagedAsset> {
     if (inputBytes.byteLength > MAX_ASSET_BYTES) {
-      throw new AssetError('ASSET_TOO_LARGE', 'Assets cannot exceed 10 MB');
+      throw new AssetError('ASSET_TOO_LARGE', '자산은 10MB 이하여야 합니다. 파일 크기를 줄여 다시 시도하세요.');
     }
     const bytes = Buffer.from(inputBytes);
     assertSupportedMimeType(mimeType);
 
     const sniffedMimeType = sniffMimeType(bytes);
     if (sniffedMimeType === null) {
-      throw new AssetError('INVALID_ASSET', 'Asset bytes do not match a supported image format');
+      throw new AssetError('INVALID_ASSET', '이미지 형식을 확인할 수 없습니다. 파일을 다시 내보내세요.');
     }
     if (sniffedMimeType !== mimeType) {
       throw new AssetError(
         'ASSET_MIME_MISMATCH',
-        `Declared MIME ${mimeType} does not match ${sniffedMimeType}`,
+        '파일 내용과 확장자의 이미지 형식이 일치하지 않습니다. 올바른 파일을 선택하세요.',
       );
     }
 
@@ -375,53 +410,99 @@ export class AssetStore {
       : { bytes, removals: [] as SvgRemoval[] };
     const storedBytes = sanitized.bytes;
     if (storedBytes.byteLength > MAX_ASSET_BYTES) {
-      throw new AssetError('ASSET_TOO_LARGE', 'Sanitized assets cannot exceed 10 MB');
+      throw new AssetError('ASSET_TOO_LARGE', '정리된 SVG가 10MB를 초과합니다. SVG를 단순화하세요.');
     }
     const id = sha256(storedBytes);
     const extension = extensionByMimeType[mimeType];
     const fileName = `${id}.${extension}`;
     await mkdir(this.assetDirectory, { recursive: true });
-    let created = false;
-    try {
-      await writeFile(join(this.assetDirectory, fileName), storedBytes, { flag: 'wx' });
-      created = true;
-    } catch (error) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) {
-        throw error;
+    return this.withHashLock(id, async () => {
+      let created = false;
+      try {
+        await writeFile(join(this.assetDirectory, fileName), storedBytes, { flag: 'wx' });
+        created = true;
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) {
+          throw error;
+        }
       }
-    }
-
-    return {
-      created,
-      removals: sanitized.removals,
-      metadata: {
-        id,
-        mimeType,
-        size: storedBytes.length,
-        relativePath: posix.join('assets', fileName),
-      },
-    };
+      const leaseId = `stage-${++this.nextLeaseId}`;
+      const leases = this.stageLeases.get(id) ?? { active: new Set(), deleteWhenUnused: false };
+      leases.active.add(leaseId);
+      this.stageLeases.set(id, leases);
+      return {
+        created,
+        leaseId,
+        removals: sanitized.removals,
+        metadata: {
+          id,
+          mimeType,
+          size: storedBytes.length,
+          relativePath: posix.join('assets', fileName),
+        },
+      };
+    });
   }
 
   async rollbackStage(stage: StagedAsset, isReferenced: () => boolean): Promise<boolean> {
-    if (!stage.created || isReferenced()) return false;
+    const extension = this.assertCanonicalStage(stage);
+    return this.withHashLock(stage.metadata.id, async () => {
+      const leases = this.stageLeases.get(stage.metadata.id);
+      if (leases === undefined || !leases.active.delete(stage.leaseId)) return false;
+      const referenced = isReferenced();
+      if (stage.created && !referenced) leases.deleteWhenUnused = true;
+      if (leases.active.size > 0) return false;
+      this.stageLeases.delete(stage.metadata.id);
+      if (!leases.deleteWhenUnused || referenced || isReferenced()) return false;
+      try {
+        await unlink(join(this.assetDirectory, `${stage.metadata.id}.${extension}`));
+        return true;
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false;
+        throw error;
+      }
+    });
+  }
+
+  async commitStage(stage: StagedAsset): Promise<void> {
+    this.assertCanonicalStage(stage);
+    await this.withHashLock(stage.metadata.id, () => {
+      const leases = this.stageLeases.get(stage.metadata.id);
+      if (leases === undefined || !leases.active.delete(stage.leaseId)) return;
+      if (leases.active.size === 0) this.stageLeases.delete(stage.metadata.id);
+    });
+  }
+
+  private assertCanonicalStage(stage: StagedAsset): string {
     const extension = extensionByMimeType[stage.metadata.mimeType];
     const expectedPath = posix.join('assets', `${stage.metadata.id}.${extension}`);
-    if (stage.metadata.relativePath !== expectedPath || !/^[a-f0-9]{64}$/.test(stage.metadata.id)) {
-      throw new AssetError('INVALID_ASSET', 'Staged asset metadata is invalid');
+    if (
+      extension === undefined || stage.metadata.relativePath !== expectedPath ||
+      !/^[a-f0-9]{64}$/.test(stage.metadata.id) || !/^stage-\d+$/.test(stage.leaseId)
+    ) {
+      throw new AssetError('INVALID_ASSET', '임시 자산 정보가 올바르지 않습니다. 가져오기를 다시 시도하세요.');
     }
+    return extension;
+  }
+
+  private async withHashLock<T>(id: string, operation: () => Promise<T> | T): Promise<T> {
+    const previous = this.hashLocks.get(id) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const queued = previous.then(() => gate);
+    this.hashLocks.set(id, queued);
+    await previous;
     try {
-      await unlink(join(this.assetDirectory, `${stage.metadata.id}.${extension}`));
-      return true;
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false;
-      throw error;
+      return await operation();
+    } finally {
+      release();
+      if (this.hashLocks.get(id) === queued) this.hashLocks.delete(id);
     }
   }
 
   async read(id: string): Promise<StoredAsset> {
     if (!/^[a-f0-9]{64}$/.test(id)) {
-      throw new AssetError('ASSET_NOT_FOUND', 'Asset id is invalid');
+      throw new AssetError('ASSET_NOT_FOUND', '자산 식별자가 올바르지 않습니다. 자산을 다시 가져오세요.');
     }
 
     for (const [extension, mimeType] of mimeTypeByExtension) {
@@ -429,11 +510,11 @@ export class AssetStore {
       try {
         const file = await stat(path);
         if (!file.isFile() || file.size > MAX_ASSET_BYTES) {
-          throw new AssetError('INVALID_ASSET', 'Stored asset is invalid');
+          throw new AssetError('INVALID_ASSET', '저장된 자산이 올바르지 않습니다. 자산을 다시 가져오세요.');
         }
         const bytes = await readFile(path);
         if (sha256(bytes) !== id) {
-          throw new AssetError('INVALID_ASSET', 'Stored asset hash does not match its id');
+          throw new AssetError('INVALID_ASSET', '저장된 자산이 손상되었습니다. 자산을 다시 가져오세요.');
         }
         return {
           metadata: {
@@ -454,6 +535,6 @@ export class AssetStore {
       }
     }
 
-    throw new AssetError('ASSET_NOT_FOUND', `Asset ${id} does not exist`);
+    throw new AssetError('ASSET_NOT_FOUND', '자산을 찾을 수 없습니다. 자산을 다시 가져오세요.');
   }
 }
