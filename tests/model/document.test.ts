@@ -202,6 +202,26 @@ describe('document schema', () => {
 
     expect(() => parseDocument(document)).toThrow(/unrecognized key|unknownDocumentField/i);
   });
+
+  it('rejects unknown page fields instead of silently stripping them', () => {
+    const document = createDefaultDocument('상품 화면');
+    Object.assign(document.pages['page-product']!, { unknownPageField: true });
+
+    expect(() => parseDocument(document)).toThrow(/unrecognized key|unknownPageField/i);
+  });
+
+  it('rejects unknown asset metadata fields instead of silently stripping them', () => {
+    const document = createDefaultDocument('상품 화면');
+    document.assets['asset-1'] = {
+      id: 'asset-1',
+      mimeType: 'image/png',
+      size: 8,
+      relativePath: 'assets/asset-1.png',
+    };
+    Object.assign(document.assets['asset-1']!, { unknownAssetField: true });
+
+    expect(() => parseDocument(document)).toThrow(/unrecognized key|unknownAssetField/i);
+  });
 });
 
 describe('document invariants', () => {

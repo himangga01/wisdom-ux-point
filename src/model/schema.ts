@@ -24,18 +24,18 @@ const autoLayoutSchema = z.object({
   gap: z.number().finite().nonnegative(),
   mainAxisAlignment: z.enum(['start', 'center', 'end', 'space-between']),
   crossAxisAlignment: z.enum(['start', 'center', 'end']),
-});
+}).strict();
 
 const prototypeInteractionSchema = z.discriminatedUnion('action', [
   z.object({
     trigger: z.literal('click'),
     action: z.literal('navigate'),
     destinationPageId: z.string().min(1),
-  }),
+  }).strict(),
   z.object({
     trigger: z.literal('click'),
     action: z.literal('back'),
-  }),
+  }).strict(),
 ]);
 
 const baseNodeShape = {
@@ -115,7 +115,7 @@ const instanceOverrideSchema = z.object({
   fill: z.string().optional(),
   visible: z.boolean().optional(),
   assetId: z.string().min(1).optional(),
-});
+}).strict();
 
 const instanceNodeSchema = z.object({
   ...baseNodeShape,
@@ -140,7 +140,7 @@ const documentPageSchema = z.object({
   name: z.string(),
   rootIds: z.array(z.string().min(1)),
   flowStart: z.boolean().optional(),
-});
+}).strict();
 
 const assetMetadataSchema = z.object({
   id: z.string().min(1),
@@ -149,7 +149,7 @@ const assetMetadataSchema = z.object({
   relativePath: z.string().min(1),
   width: z.number().finite().positive().optional(),
   height: z.number().finite().positive().optional(),
-});
+}).strict();
 
 export const projectDocumentSchema = z
   .object({

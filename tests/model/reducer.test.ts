@@ -277,4 +277,82 @@ describe('applyCommand', () => {
     );
     expect(document.revision).toBe(0);
   });
+
+  it('atomically rejects unknown fields nested in Auto layout', () => {
+    const document = createDefaultDocument('Reducer fixture');
+    const malformedLayout = {
+      direction: 'horizontal',
+      paddingTop: 0,
+      paddingRight: 0,
+      paddingBottom: 0,
+      paddingLeft: 0,
+      gap: 8,
+      mainAxisAlignment: 'start',
+      crossAxisAlignment: 'start',
+      unknownLayoutField: true,
+    } as never;
+
+    expect(() =>
+      applyCommand(document, updateNode('frame-product', { autoLayout: malformedLayout })),
+    ).toThrow(/unrecognized key|unknownLayoutField/i);
+    expect((document.nodes['frame-product'] as FrameNode).autoLayout).toBeNull();
+    expect(document.revision).toBe(0);
+  });
+
+  it.each([
+    {
+      label: 'navigate',
+      interaction: {
+        trigger: 'click',
+        action: 'navigate',
+        destinationPageId: 'page-complete',
+        unknownInteractionField: true,
+      },
+    },
+    {
+      label: 'back',
+      interaction: {
+        trigger: 'click',
+        action: 'back',
+        unknownInteractionField: true,
+      },
+    },
+  ] as const)('atomically rejects unknown fields in $label prototype interactions', ({ interaction }) => {
+    const document = createDefaultDocument('Reducer fixture');
+
+    expect(() =>
+      applyCommand(
+        document,
+        updateNode('frame-product', { prototypeInteraction: interaction as never }),
+      ),
+    ).toThrow(/unrecognized key|unknownInteractionField/i);
+    expect(document.nodes['frame-product']?.prototypeInteraction).toBeUndefined();
+    expect(document.revision).toBe(0);
+  });
+
+  it('atomically rejects unknown fields in instance override entries', () => {
+    const withInstance = applyCommand(createDefaultDocument('Reducer fixture'), {
+      type: 'batch',
+      operations: [
+        { type: 'createNode', pageId: 'page-product', node: component('component-1') },
+        { type: 'createNode', pageId: 'page-product', node: instance('instance-1', 'component-1') },
+      ],
+    }).document;
+
+    expect(() =>
+      applyCommand(
+        withInstance,
+        updateNode('instance-1', {
+          overrides: {
+            'master-label': {
+              fill: '#ff0000',
+              unknownOverrideField: true,
+            } as never,
+          },
+        }),
+      ),
+    ).toThrow(/unrecognized key|unknownOverrideField/i);
+    expect((withInstance.nodes['instance-1'] as InstanceNode).overrides).toEqual({});
+    expect(withInstance.revision).toBe(1);
+  });
 });
