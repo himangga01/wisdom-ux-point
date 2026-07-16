@@ -242,6 +242,7 @@ export interface ReorderNodeCommand {
 }
 
 export interface ReparentNodeCommand {
+  /** Changes hierarchy while preserving the node x/y anchor in page/world coordinates. */
   type: 'reparentNode';
   nodeId: string;
   pageId: string;

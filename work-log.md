@@ -8,6 +8,8 @@
 
 ## 2026-07-16
 
+- 작성 기능 재검토 후속으로 affine ancestor transform을 도입해 reparent world anchor와 회전 부모 내부 생성을 보존하고, leaf parent를 reducer/schema/invariant/REST/MCP에서 차단했다. 회전 선택 삭제, 정확히 하나인 Prototype 시작 페이지, 외부 revision rename draft 동기화, toolbar 밖 export portal을 보강했다.
+- mock reducer 기반 authoring 골든을 실제 Express loopback `HttpApiClient`와 `JsonRepository` 영속화 경로로 교체해 page/shape/text CRUD와 revision 7 reload를 검증했다. 후속 전체 317개 테스트를 통과했다.
 - 1차 비판 검토의 작성 흐름 보강으로 Frame/Rectangle/Ellipse/Text 캔버스 생성, Shift 다중 선택과 그룹 이동·삭제, 레이어 이름·부모·삭제, 페이지 CRUD와 Prototype 시작 페이지, 반응형 속성 drawer를 구현했다. Auto layout text hug에 결정적 측정 fallback을 추가하고 child 자유 이동은 안내와 함께 차단했다.
 - `.localframe.json` v1 strict import/export 경계, 안전한 상대 asset 경로 검증, revision 기반 문서 원자 교체와 undo 복구, 한국어 오류·손실 경고를 추가했다. 실제 툴바 CRUD 골든 테스트와 모델·서버·편집기 회귀 테스트를 테스트 우선으로 보강했다.
 - Task 1 문서 모델, 명령 리듀서, 불변식 검사, 100개 제한 undo/redo 기록을 테스트 우선으로 구현하고 모델 테스트 16개와 앱/서버 TypeScript 검사를 통과했다.

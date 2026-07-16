@@ -49,7 +49,7 @@ function fixtureWithNestedFrames(): ProjectDocument {
     revision: 0,
     pageOrder: ['page-1'],
     pages: {
-      'page-1': { id: 'page-1', name: 'Page 1', rootIds: ['parent'] },
+      'page-1': { id: 'page-1', name: 'Page 1', rootIds: ['parent'], flowStart: true },
     },
     nodes: { parent, child },
     assets: {},

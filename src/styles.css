@@ -65,7 +65,7 @@ button:focus-visible {
 }
 
 .toolbar-group { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: #111218; border: 1px solid var(--border); }
-.toolbar-group button {
+.toolbar-group button, .export-menu button {
   min-width: 34px;
   height: 30px;
   padding: 0 9px;
@@ -75,12 +75,12 @@ button:focus-visible {
   background: transparent;
   cursor: pointer;
 }
-.toolbar-group button:hover { color: var(--text); background: var(--surface-3); }
+.toolbar-group button:hover, .export-menu button:hover { color: var(--text); background: var(--surface-3); }
 .toolbar-group button.is-active { color: white; background: var(--accent); box-shadow: 0 5px 13px rgba(80, 54, 190, .35); }
 .toolbar-group > a { display: inline-flex; align-items: center; height: 30px; border-radius: 6px; padding: 0 9px; color: var(--muted); font-size: 11px; text-decoration: none; }
 .toolbar-group > a:hover, .toolbar-group > a:focus-visible { color: white; background: var(--surface-3); }
 .export-menu-wrap { position: relative; }
-.export-menu { position: absolute; z-index: 30; top: calc(100% + 7px); right: 0; display: grid; min-width: 132px; gap: 3px; border: 1px solid var(--border); border-radius: 9px; padding: 5px; background: #181920; box-shadow: 0 14px 34px rgba(0,0,0,.38); }
+.export-menu { z-index: 60; display: grid; min-width: 150px; gap: 3px; border: 1px solid var(--border); border-radius: 9px; padding: 5px; background: #181920; box-shadow: 0 14px 34px rgba(0,0,0,.38); }
 .export-menu button { justify-content: flex-start; width: 100%; }
 .toolbar-spacer { flex: 1; }
 .zoom-controls .zoom-value { min-width: 58px; color: var(--text); font-size: 12px; }
@@ -275,7 +275,6 @@ button:focus-visible {
   .toolbar { gap: 7px; padding: 0 8px; }
   .toolbar-spacer { display: none; }
   .toolbar-group button { padding: 0 7px; }
-  .export-menu { position: fixed; top: 58px; right: 10px; left: auto; min-width: 150px; }
   .import-section form { grid-template-columns: 1fr; }
   .export-banner { right: 10px; left: 10px; align-items: flex-start; flex-wrap: wrap; }
 }

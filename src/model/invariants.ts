@@ -11,6 +11,8 @@ export type InvariantCode =
   | 'NODE_MULTIPLE_PAGES'
   | 'ORPHAN_NODE'
   | 'INVALID_GEOMETRY'
+  | 'INVALID_PARENT_TYPE'
+  | 'INVALID_FLOW_START'
   | 'INVALID_COMPONENT_REFERENCE'
   | 'INVALID_COMPONENT_OVERRIDE'
   | 'INVALID_PROTOTYPE_DESTINATION'
@@ -48,6 +50,13 @@ function geometryIsValid(node: SceneNode): boolean {
 export function validateInvariants(document: ProjectDocument): InvariantIssue[] {
   const issues: InvariantIssue[] = [];
   const orderedPages = new Set<string>();
+  const flowStarts = Object.values(document.pages).filter((page) => page.flowStart === true);
+  if (flowStarts.length !== 1) {
+    issues.push({
+      code: 'INVALID_FLOW_START',
+      message: `Document must contain exactly one prototype flow start; found ${flowStarts.length}`,
+    });
+  }
 
   for (const [pageKey, page] of Object.entries(document.pages)) {
     if (page.id !== pageKey) {
@@ -129,6 +138,13 @@ export function validateInvariants(document: ProjectDocument): InvariantIssue[] 
 
     const childIds = new Set<string>();
     for (const childId of node.children) {
+      if (node.type !== 'frame' && node.type !== 'component') {
+        issues.push({
+          code: 'INVALID_PARENT_TYPE',
+          message: `Node ${node.id} is not a container for child ${childId}`,
+          nodeId: childId,
+        });
+      }
       if (childIds.has(childId)) {
         issues.push({
           code: 'DUPLICATE_CHILD',

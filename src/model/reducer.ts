@@ -1,5 +1,6 @@
 import { validateInvariants } from './invariants.js';
 import { projectDocumentSchema } from './schema.js';
+import { nodeWorldAnchor, worldPointToParent } from './transforms.js';
 import type {
   ApplyCommandResult,
   AtomicDocumentCommand,
@@ -125,6 +126,9 @@ function applyCreate(
   } else {
     const parent = nodeOrThrow(document, node.parentId);
     assertUnlocked(parent);
+    if (parent.type !== 'frame' && parent.type !== 'component') {
+      throw new CommandError('INVALID_COMMAND', `Parent ${parent.id} is not a container`);
+    }
     if (findPageIdForNode(document, parent.id) !== page.id) {
       throw new CommandError(
         'INVALID_COMMAND',
@@ -274,8 +278,18 @@ function applyReorder(
     }
   }
 
+  const parentChanged = node.parentId !== command.parentId;
+  const worldAnchor = parentChanged ? nodeWorldAnchor(document, node.id) : undefined;
+  const nextLocalAnchor = worldAnchor === undefined
+    ? undefined
+    : worldPointToParent(document, command.parentId, worldAnchor);
+
   detachFromParentOrPage(document, node);
   node.parentId = command.parentId;
+  if (nextLocalAnchor !== undefined) {
+    node.x = nextLocalAnchor.x;
+    node.y = nextLocalAnchor.y;
+  }
 
   if (nextParent === undefined) {
     insertAt(page.rootIds, node.id, command.index);
@@ -358,6 +372,10 @@ function applyDeletePage(
   }
   delete document.pages[page.id];
   document.pageOrder = document.pageOrder.filter((pageId) => pageId !== page.id);
+  if (page.flowStart === true) {
+    const nextPageId = document.pageOrder[0];
+    if (nextPageId !== undefined) document.pages[nextPageId]!.flowStart = true;
+  }
 
   for (const node of Object.values(document.nodes)) {
     if (node.prototypeInteraction?.action === 'navigate' &&

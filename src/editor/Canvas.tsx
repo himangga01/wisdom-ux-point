@@ -9,6 +9,7 @@ import {
 } from 'react';
 
 import { resolveNode } from '../model/components.js';
+import { worldPointToParent } from '../model/transforms.js';
 import type { ProjectDocument, SceneNode } from '../model/types.js';
 import type { DocumentCommand } from '../model/types.js';
 import type { ApiClient } from './api.js';
@@ -153,22 +154,6 @@ function topLevelSelection(document: ProjectDocument, nodeIds: string[]): string
     }
     return true;
   });
-}
-
-function parentWorldOffset(document: ProjectDocument, parentId: string | null): Point {
-  let x = 0;
-  let y = 0;
-  let currentId = parentId;
-  const visited = new Set<string>();
-  while (currentId !== null && !visited.has(currentId)) {
-    visited.add(currentId);
-    const node = document.nodes[currentId];
-    if (node === undefined) break;
-    x += node.x;
-    y += node.y;
-    currentId = node.parentId;
-  }
-  return { x, y };
 }
 
 let createdNodeSequence = 0;
@@ -592,20 +577,17 @@ export function Canvas({
         : current.tool === 'text'
           ? { width: 160, height: 32 }
           : { width: 120, height: 80 };
-      const worldGeometry = wasDragged
+      const localStart = worldPointToParent(document, current.parentId, current.start);
+      const localCurrent = worldPointToParent(document, current.parentId, current.current);
+      const localGeometry = wasDragged
         ? {
-            x: Math.min(current.start.x, current.current.x),
-            y: Math.min(current.start.y, current.current.y),
-            width: Math.max(1, draggedWidth),
-            height: Math.max(1, draggedHeight),
+            x: Math.min(localStart.x, localCurrent.x),
+            y: Math.min(localStart.y, localCurrent.y),
+            width: Math.max(1, Math.abs(localCurrent.x - localStart.x)),
+            height: Math.max(1, Math.abs(localCurrent.y - localStart.y)),
           }
-        : { x: current.start.x, y: current.start.y, ...defaults };
-      const parentOffset = parentWorldOffset(document, current.parentId);
-      const node = createNodeForTool(current.tool, current.parentId, {
-        ...worldGeometry,
-        x: worldGeometry.x - parentOffset.x,
-        y: worldGeometry.y - parentOffset.y,
-      });
+        : { x: localStart.x, y: localStart.y, ...defaults };
+      const node = createNodeForTool(current.tool, current.parentId, localGeometry);
       setCreationPreview(null);
       setSelectedIds([node.id]);
       setActiveTool('select');
@@ -694,7 +676,6 @@ export function Canvas({
       gesture.current !== null
     ) return;
     const editableIds = selectedNodes
-      .filter((node) => !hasRotatedCoordinateSystem(document, node.id))
       .filter((node) => !selectedIds.some((candidateId) => {
         if (candidateId === node.id) return false;
         let parentId = node.parentId;

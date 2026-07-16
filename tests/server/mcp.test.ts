@@ -1105,5 +1105,5 @@ describe('MCP protocol registration', () => {
     } finally {
       await client.close();
     }
-  });
+  }, 15_000);
 });

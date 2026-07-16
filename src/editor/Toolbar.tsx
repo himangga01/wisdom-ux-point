@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 import { useEditorStore } from './store.js';
 import { exportFormatLabel, type ExportFormat } from './export.js';
@@ -27,7 +28,9 @@ export function Toolbar({
   onToggleProperties,
 }: ToolbarProps) {
   const [isExportMenuOpen, setExportMenuOpen] = useState(false);
+  const [exportMenuPosition, setExportMenuPosition] = useState({ top: 0, left: 0 });
   const exportMenuRef = useRef<HTMLDivElement>(null);
+  const exportWrapRef = useRef<HTMLDivElement>(null);
   const exportTriggerRef = useRef<HTMLButtonElement>(null);
   const activeTool = useEditorStore((state) => state.activeTool);
   const setActiveTool = useEditorStore((state) => state.setActiveTool);
@@ -37,6 +40,20 @@ export function Toolbar({
 
   const setZoom = (zoom: number): void => {
     setViewport({ ...viewport, zoom: Math.min(8, Math.max(0.1, zoom)) });
+  };
+
+  const positionExportMenu = (): void => {
+    const bounds = exportTriggerRef.current?.getBoundingClientRect();
+    if (bounds === undefined) return;
+    const menuWidth = 150;
+    const viewportMargin = 8;
+    setExportMenuPosition({
+      top: bounds.bottom + 7,
+      left: Math.max(
+        viewportMargin,
+        Math.min(bounds.right - menuWidth, window.innerWidth - menuWidth - viewportMargin),
+      ),
+    });
   };
 
   const focusExportItem = (index: number): void => {
@@ -74,11 +91,20 @@ export function Toolbar({
   useEffect(() => {
     if (!isExportMenuOpen) return undefined;
     const closeMenu = (event: MouseEvent): void => {
-      if (!exportMenuRef.current?.contains(event.target as Node)) setExportMenuOpen(false);
+      const target = event.target as Node;
+      if (
+        !exportWrapRef.current?.contains(target) &&
+        !exportMenuRef.current?.contains(target)
+      ) setExportMenuOpen(false);
     };
+    const repositionMenu = (): void => positionExportMenu();
     document.addEventListener('mousedown', closeMenu);
+    window.addEventListener('resize', repositionMenu);
+    window.addEventListener('scroll', repositionMenu, true);
     return () => {
       document.removeEventListener('mousedown', closeMenu);
+      window.removeEventListener('resize', repositionMenu);
+      window.removeEventListener('scroll', repositionMenu, true);
     };
   }, [isExportMenuOpen]);
 
@@ -128,7 +154,7 @@ export function Toolbar({
       <div className="toolbar-group interchange-controls" aria-label="가져오기와 내보내기">
         <button type="button" disabled={mutationDisabled} onClick={onOpenImport}>가져오기</button>
         <a href="/api/document/export" download="LocalFrame.localframe.json">문서 JSON</a>
-        <div ref={exportMenuRef} className="export-menu-wrap">
+        <div ref={exportWrapRef} className="export-menu-wrap">
           <button
             ref={exportTriggerRef}
             type="button"
@@ -139,20 +165,30 @@ export function Toolbar({
             onKeyDown={(event) => {
               if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
                 event.preventDefault();
+                positionExportMenu();
                 setExportMenuOpen(true);
                 focusExportItem(event.key === 'ArrowDown' ? 0 : -1);
               }
             }}
-            onClick={() => setExportMenuOpen((open) => !open)}
+            onClick={() => {
+              if (!isExportMenuOpen) positionExportMenu();
+              setExportMenuOpen((open) => !open);
+            }}
           >
             내보내기
           </button>
-          {isExportMenuOpen && (
+          {isExportMenuOpen && createPortal(
             <div
+              ref={exportMenuRef}
               id="export-format-menu"
               className="export-menu"
               role="menu"
               aria-label="내보내기 형식"
+              style={{
+                position: 'fixed',
+                top: exportMenuPosition.top,
+                left: exportMenuPosition.left,
+              }}
               onKeyDown={handleExportMenuKeyDown}
             >
               {(['svg', 'png', 'jpg'] as const).map((format) => (
@@ -171,7 +207,8 @@ export function Toolbar({
                   {exportFormatLabel[format]}
                 </button>
               ))}
-            </div>
+            </div>,
+            document.body,
           )}
         </div>
       </div>

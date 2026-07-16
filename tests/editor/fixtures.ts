@@ -62,7 +62,7 @@ export function rectDocument(): ProjectDocument {
     revision: 0,
     pageOrder: ['page-1'],
     pages: {
-      'page-1': { id: 'page-1', name: '모바일 앱', rootIds: [frame.id] },
+      'page-1': { id: 'page-1', name: '모바일 앱', rootIds: [frame.id], flowStart: true },
     },
     nodes: { [frame.id]: frame, [rect.id]: rect },
     assets: {},

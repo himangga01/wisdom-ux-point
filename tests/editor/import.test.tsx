@@ -241,6 +241,30 @@ describe('HttpApiClient import errors', () => {
 });
 
 describe('App import and export toolbar', () => {
+  it('portals the desktop export menu outside the horizontally scrolling toolbar viewport', async () => {
+    const user = userEvent.setup();
+    Object.defineProperty(window, 'innerWidth', { value: 1200, configurable: true });
+    render(<App api={fixtureApi()} />);
+    const trigger = await screen.findByRole('button', { name: '내보내기' });
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+      x: 1120,
+      y: 8,
+      width: 72,
+      height: 32,
+      top: 8,
+      right: 1192,
+      bottom: 40,
+      left: 1120,
+      toJSON: () => ({}),
+    });
+
+    await user.click(trigger);
+
+    const menu = screen.getByRole('menu', { name: '내보내기 형식' });
+    expect(menu.parentElement).toBe(document.body);
+    expect(menu).toHaveStyle({ position: 'fixed', top: '47px', left: '1042px' });
+  });
+
   it('opens import UX and exposes an export download returned by the service', async () => {
     const user = userEvent.setup();
     const api = fixtureApi();

@@ -56,6 +56,16 @@ describe('LocalFrame canonical document interchange', () => {
     expect(() => parseLocalFrameDocument(document)).toThrow(/자산 경로|asset path/i);
   });
 
+  it('requires exactly one prototype flow start in imported canonical documents', () => {
+    const withoutStart = createDefaultDocument('No start');
+    delete withoutStart.pages['page-product']!.flowStart;
+    expect(() => parseLocalFrameDocument(withoutStart)).toThrow(/프로토타입 시작|flow start/i);
+
+    const duplicateStart = createDefaultDocument('Two starts');
+    duplicateStart.pages['page-complete']!.flowStart = true;
+    expect(() => parseLocalFrameDocument(duplicateStart)).toThrow(/프로토타입 시작|flow start/i);
+  });
+
   it('atomically replaces a document as one undoable revision', async () => {
     const { service } = await harness();
     const replacement = createDefaultDocument('가져온 문서');
@@ -128,5 +138,44 @@ describe('LocalFrame canonical document interchange', () => {
       },
     });
     expect(reparented.status).toBe(200);
+  });
+
+  it('rejects non-container create parents through REST and MCP without committing', async () => {
+    const { service, app } = await harness();
+    const source = service.getDocument().nodes['frame-product']!;
+    const leaf = {
+      id: 'leaf-parent',
+      type: 'rect' as const,
+      name: 'Leaf',
+      parentId: null,
+      children: [],
+      x: 0,
+      y: 0,
+      width: source.width,
+      height: source.height,
+      rotation: 0,
+      visible: true,
+      locked: false,
+      opacity: 1,
+      fill: '#fff',
+      stroke: '',
+      strokeWidth: 0,
+      cornerRadius: 0,
+      horizontalSizing: 'fixed' as const,
+      verticalSizing: 'fixed' as const,
+    };
+    await service.execute({ type: 'createNode', pageId: 'page-product', node: leaf }, 0);
+    const child = { ...leaf, id: 'illegal-child', name: 'Illegal', parentId: leaf.id };
+
+    await request(app).post('/api/commands').send({
+      expectedRevision: 1,
+      command: { type: 'createNode', pageId: 'page-product', node: child },
+    }).expect(400);
+    await request(app).post('/api/mcp/commands').send({
+      expectedRevision: 1,
+      command: { type: 'createNode', pageId: 'page-product', node: child },
+    }).expect(400);
+    expect(service.getDocument()).toMatchObject({ revision: 1 });
+    expect(service.getDocument().nodes['illegal-child']).toBeUndefined();
   });
 });

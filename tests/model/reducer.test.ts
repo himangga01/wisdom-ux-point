@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
 import { createDefaultDocument } from '../../src/model/factory.js';
+import { validateInvariants } from '../../src/model/invariants.js';
 import { applyCommand } from '../../src/model/reducer.js';
+import { projectDocumentSchema } from '../../src/model/schema.js';
 import type {
   ComponentNode,
   CreateNodeCommand,
@@ -177,6 +179,88 @@ describe('applyCommand', () => {
       parentId: null,
       index: 0,
     })).toThrow(/does not belong|page/i);
+  });
+
+  it('preserves the node world anchor when reparenting between translated containers', () => {
+    const document = createDefaultDocument('World position');
+    document.nodes['frame-product']!.x = 80;
+    document.nodes['frame-product']!.y = 40;
+    const withRoot = applyCommand(document, {
+      type: 'createNode',
+      pageId: 'page-product',
+      node: { ...rect('world-rect', null), x: 100, y: 70 },
+    }).document;
+
+    const nested = applyCommand(withRoot, {
+      type: 'reparentNode',
+      nodeId: 'world-rect',
+      pageId: 'page-product',
+      parentId: 'frame-product',
+      index: 0,
+    }).document;
+
+    expect(nested.nodes['world-rect']).toMatchObject({ x: 20, y: 30 });
+  });
+
+  it('uses the inverse rotated ancestor transform when reparenting', () => {
+    const document = createDefaultDocument('Rotated world position');
+    Object.assign(document.nodes['frame-product']!, {
+      x: 80, y: 60, width: 200, height: 100, rotation: 90,
+    });
+    const withRoot = applyCommand(document, {
+      type: 'createNode',
+      pageId: 'page-product',
+      node: { ...rect('rotated-world-rect', null), x: 220, y: 30 },
+    }).document;
+
+    const nested = applyCommand(withRoot, {
+      type: 'reparentNode',
+      nodeId: 'rotated-world-rect',
+      pageId: 'page-product',
+      parentId: 'frame-product',
+      index: 0,
+    }).document;
+    expect(nested.nodes['rotated-world-rect']!.x).toBeCloseTo(20);
+    expect(nested.nodes['rotated-world-rect']!.y).toBeCloseTo(10);
+
+    const rooted = applyCommand(nested, {
+      type: 'reparentNode',
+      nodeId: 'rotated-world-rect',
+      pageId: 'page-product',
+      parentId: null,
+      index: 1,
+    }).document;
+    expect(rooted.nodes['rotated-world-rect']!.x).toBeCloseTo(220);
+    expect(rooted.nodes['rotated-world-rect']!.y).toBeCloseTo(30);
+  });
+
+  it('rejects createNode children under leaves at reducer, schema, and invariant boundaries', () => {
+    const document = createDefaultDocument('Container boundary');
+    const withLeaf = applyCommand(document, createRect('leaf-root', null)).document;
+
+    expect(() => applyCommand(withLeaf, createRect('illegal-child', 'leaf-root')))
+      .toThrow(/container|parent/i);
+
+    const invalid = structuredClone(withLeaf);
+    invalid.nodes['leaf-root']!.children = ['illegal-child'];
+    invalid.nodes['illegal-child'] = rect('illegal-child', 'leaf-root');
+    expect(validateInvariants(invalid)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'INVALID_PARENT_TYPE', nodeId: 'illegal-child' }),
+    ]));
+    expect(projectDocumentSchema.safeParse(invalid).success).toBe(false);
+  });
+
+  it('keeps exactly one prototype flow start through update and deletion commands', () => {
+    const document = createDefaultDocument('Flow start invariant');
+
+    expect(() => applyCommand(document, {
+      type: 'updatePage', pageId: 'page-product', patch: { flowStart: false },
+    })).toThrow(/flow start|prototype/i);
+
+    const deletedStart = applyCommand(document, {
+      type: 'deletePage', pageId: 'page-product',
+    }).document;
+    expect(deletedStart.pages['page-complete']?.flowStart).toBe(true);
   });
 
   it('applies a batch as one revision and reports changed nodes', () => {

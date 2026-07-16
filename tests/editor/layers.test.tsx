@@ -50,6 +50,68 @@ describe('layers panel', () => {
     }, 1);
   });
 
+  it('syncs pristine node and page rename drafts after an external revision', async () => {
+    const user = userEvent.setup();
+    const api = fixtureApi();
+    render(<App api={api} />);
+    await user.click(await screen.findByLabelText('Rectangle 이름 바꾸기'));
+    await user.click(screen.getByLabelText('모바일 앱 페이지 이름 바꾸기'));
+
+    const external = rectDocument();
+    external.revision = 1;
+    external.nodes['rect-1']!.name = 'MCP Rectangle';
+    external.pages['page-1']!.name = 'MCP Page';
+    api.getDocument.mockResolvedValueOnce(external);
+    api.emitRevision({ revision: 1, changedNodeIds: ['rect-1'] });
+
+    expect(await screen.findByLabelText('MCP Page 페이지 이름')).toHaveValue('MCP Page');
+    await user.click(screen.getByLabelText('MCP Rectangle 이름 바꾸기'));
+    expect(screen.getByLabelText('MCP Rectangle 레이어 이름')).toHaveValue('MCP Rectangle');
+  });
+
+  it('preserves a dirty rename draft when MCP refreshes the same node', async () => {
+    const user = userEvent.setup();
+    const api = fixtureApi();
+    render(<App api={api} />);
+    await user.click(await screen.findByLabelText('Rectangle 이름 바꾸기'));
+    const draft = screen.getByLabelText('Rectangle 레이어 이름');
+    await user.clear(draft);
+    await user.type(draft, '로컬 초안');
+
+    const external = rectDocument();
+    external.revision = 1;
+    external.nodes['rect-1']!.name = 'MCP 이름';
+    api.getDocument.mockResolvedValueOnce(external);
+    api.emitRevision({ revision: 1, changedNodeIds: ['rect-1'] });
+
+    expect(await screen.findByLabelText('MCP 이름 레이어 이름')).toHaveValue('로컬 초안');
+  });
+
+  it('reconciles a submitted node name and then an undo without restoring a stale draft', async () => {
+    const user = userEvent.setup();
+    const api = fixtureApi();
+    render(<App api={api} />);
+    await user.click(await screen.findByLabelText('Rectangle 이름 바꾸기'));
+    const input = screen.getByLabelText('Rectangle 레이어 이름');
+    await user.clear(input);
+    await user.type(input, 'CTA');
+
+    const renamed = rectDocument();
+    renamed.revision = 1;
+    renamed.nodes['rect-1']!.name = 'CTA';
+    api.getDocument.mockResolvedValueOnce(renamed);
+    await user.keyboard('{Enter}');
+    await screen.findByLabelText('CTA 레이어 선택');
+
+    const undone = rectDocument();
+    undone.revision = 2;
+    api.getDocument.mockResolvedValueOnce(undone);
+    await user.click(screen.getByLabelText('실행 취소'));
+    await user.click(await screen.findByLabelText('Rectangle 이름 바꾸기'));
+
+    expect(screen.getByLabelText('Rectangle 레이어 이름')).toHaveValue('Rectangle');
+  });
+
   it('deletes an ordinary layer from the explicit layer action', async () => {
     const user = userEvent.setup();
     const api = fixtureApi();
@@ -85,11 +147,7 @@ describe('layers panel', () => {
       1,
     );
 
-    await user.click(screen.getByLabelText('모바일 앱 프로토타입 시작으로 설정'));
-    expect(api.execute).toHaveBeenCalledWith(
-      { type: 'updatePage', pageId: 'page-1', patch: { flowStart: true } },
-      2,
-    );
+    expect(screen.getByLabelText('모바일 앱 프로토타입 시작으로 설정')).toBeDisabled();
     expect(screen.getByLabelText('모바일 앱 페이지 삭제')).toBeDisabled();
   });
   it('sends one reorder command from the layer control', async () => {

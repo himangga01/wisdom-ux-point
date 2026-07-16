@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 
 import type { DocumentCommand, ProjectDocument, SceneNode } from '../model/types.js';
 import { isNodeEffectivelyInteractive, useEditorStore } from './store.js';
@@ -61,6 +61,7 @@ function pageContainers(document: ProjectDocument, pageId: string, excludedNodeI
 function LayerRow({ document, pageId, mutationDisabled, onSelectPage, execute, node, depth }: LayerRowProps) {
   const [renaming, setRenaming] = useState(false);
   const [nameDraft, setNameDraft] = useState(node.name);
+  const [nameDirty, setNameDirty] = useState(false);
   const selectedIds = useEditorStore((state) => state.selectedIds);
   const setSelectedIds = useEditorStore((state) => state.setSelectedIds);
   const siblings = node.parentId === null
@@ -71,6 +72,10 @@ function LayerRow({ document, pageId, mutationDisabled, onSelectPage, execute, n
   const isInteractive = isNodeEffectivelyInteractive(document, node.id);
   const isAncestorInteractive = node.parentId === null ||
     isNodeEffectivelyInteractive(document, node.parentId);
+
+  useLayoutEffect(() => {
+    if (!nameDirty) setNameDraft(node.name);
+  }, [nameDirty, node.name]);
 
   const select = (shiftKey: boolean): void => {
     if (!isInteractive) return;
@@ -97,8 +102,10 @@ function LayerRow({ document, pageId, mutationDisabled, onSelectPage, execute, n
     const name = nameDraft.trim();
     if (name === '' || name === node.name) {
       setNameDraft(node.name);
+      setNameDirty(false);
       return;
     }
+    setNameDirty(false);
     execute({ type: 'updateNode', nodeId: node.id, patch: { name } });
   };
   const containers = pageContainers(document, pageId, node.id);
@@ -116,12 +123,16 @@ function LayerRow({ document, pageId, mutationDisabled, onSelectPage, execute, n
               aria-label={`${node.name} 레이어 이름`}
               autoFocus
               value={nameDraft}
-              onChange={(event) => setNameDraft(event.target.value)}
+              onChange={(event) => {
+                setNameDraft(event.target.value);
+                setNameDirty(true);
+              }}
               onBlur={commitName}
               onKeyDown={(event) => {
                 if (event.key === 'Enter') event.currentTarget.blur();
                 if (event.key === 'Escape') {
                   setNameDraft(node.name);
+                  setNameDirty(false);
                   setRenaming(false);
                 }
               }}
@@ -259,14 +270,20 @@ function PageRow({
   const page = document.pages[pageId];
   const [renaming, setRenaming] = useState(false);
   const [nameDraft, setNameDraft] = useState(page?.name ?? '');
+  const [nameDirty, setNameDirty] = useState(false);
+  useLayoutEffect(() => {
+    if (!nameDirty && page !== undefined) setNameDraft(page.name);
+  }, [nameDirty, page?.name]);
   if (page === undefined) return null;
   const commitName = (): void => {
     setRenaming(false);
     const name = nameDraft.trim();
     if (name === '' || name === page.name) {
       setNameDraft(page.name);
+      setNameDirty(false);
       return;
     }
+    setNameDirty(false);
     execute({ type: 'updatePage', pageId: page.id, patch: { name } });
   };
   return (
@@ -276,12 +293,16 @@ function PageRow({
           aria-label={`${page.name} 페이지 이름`}
           autoFocus
           value={nameDraft}
-          onChange={(event) => setNameDraft(event.target.value)}
+          onChange={(event) => {
+            setNameDraft(event.target.value);
+            setNameDirty(true);
+          }}
           onBlur={commitName}
           onKeyDown={(event) => {
             if (event.key === 'Enter') event.currentTarget.blur();
             if (event.key === 'Escape') {
               setNameDraft(page.name);
+              setNameDirty(false);
               setRenaming(false);
             }
           }}

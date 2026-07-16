@@ -176,6 +176,34 @@ describe('SVG canvas', () => {
     );
   });
 
+  it('creates inside a rotated frame using the exact inverse parent transform', () => {
+    const document = rectDocument();
+    Object.assign(document.nodes['frame-1']!, {
+      x: 80, y: 60, width: 200, height: 100, rotation: 90,
+    });
+    useEditorStore.setState({ activeTool: 'rect' });
+    const api = renderCanvas(document);
+    const canvas = screen.getByLabelText('디자인 캔버스');
+
+    // Canvas world (220, 30) is parent-local (20, 10) after the inverse 90° transform.
+    fireEvent.pointerDown(screen.getByTestId('node-frame-1'), {
+      clientX: 316, clientY: 102, pointerId: 53,
+    });
+    fireEvent.pointerUp(canvas, { clientX: 316, clientY: 102, pointerId: 53 });
+
+    expect(api.execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'createNode',
+        node: expect.objectContaining({
+          parentId: 'frame-1',
+          x: expect.closeTo(20),
+          y: expect.closeTo(10),
+        }),
+      }),
+      0,
+    );
+  });
+
   it('disables free dragging for Auto layout children and explains the constraint', () => {
     const document = rectDocument();
     const frame = document.nodes['frame-1'];
@@ -577,5 +605,19 @@ describe('SVG canvas', () => {
     expect(screen.queryByTestId('selection-overlay')).not.toBeInTheDocument();
     expect(screen.getByText('회전된 레이어의 이동과 크기 조절은 지원하지 않습니다.')).toBeInTheDocument();
     expect(api.execute).not.toHaveBeenCalled();
+  });
+
+  it.each(['Delete', 'Backspace'])('allows %s to delete a selection under rotation', (key) => {
+    const document = rectDocument();
+    document.nodes['frame-1']!.rotation = 15;
+    useEditorStore.setState({ selectedIds: ['rect-1'] });
+    const api = renderCanvas(document);
+
+    fireEvent.keyDown(screen.getByLabelText('디자인 캔버스'), { key });
+
+    expect(api.execute).toHaveBeenCalledWith(
+      { type: 'deleteNode', nodeId: 'rect-1' },
+      0,
+    );
   });
 });

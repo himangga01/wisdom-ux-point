@@ -195,6 +195,15 @@ export const projectDocumentSchema = z
   })
   .strict()
   .superRefine((document, context) => {
+    const flowStartCount = Object.values(document.pages)
+      .filter((page) => page.flowStart === true).length;
+    if (flowStartCount !== 1) {
+      context.addIssue({
+        code: 'custom',
+        message: `Document must contain exactly one prototype flow start; found ${flowStartCount}`,
+        path: ['pages'],
+      });
+    }
     for (const [pageKey, page] of Object.entries(document.pages)) {
       if (page.id !== pageKey) {
         context.addIssue({
@@ -243,6 +252,14 @@ export const projectDocumentSchema = z
           code: 'custom',
           message: `Node record key ${nodeKey} must match embedded id ${node.id}`,
           path: ['nodes', nodeKey, 'id'],
+        });
+      }
+
+      if (node.children.length > 0 && node.type !== 'frame' && node.type !== 'component') {
+        context.addIssue({
+          code: 'custom',
+          message: `Node ${nodeKey} is not a container and cannot have children`,
+          path: ['nodes', nodeKey, 'children'],
         });
       }
 

@@ -28,6 +28,21 @@ export function parseLocalFrameDocument(input: unknown): ProjectDocument {
     );
   }
 
+  const pages = 'pages' in input && typeof input.pages === 'object' && input.pages !== null &&
+    !Array.isArray(input.pages)
+    ? Object.values(input.pages)
+    : undefined;
+  if (pages !== undefined) {
+    const flowStartCount = pages.filter((page) =>
+      typeof page === 'object' && page !== null && 'flowStart' in page && page.flowStart === true,
+    ).length;
+    if (flowStartCount !== 1) {
+      throw new LocalFrameDocumentError(
+        `프로토타입 시작 페이지는 정확히 하나여야 합니다. 현재 ${flowStartCount}개입니다.`,
+      );
+    }
+  }
+
   let document: ProjectDocument;
   try {
     document = parseDocument(input);
