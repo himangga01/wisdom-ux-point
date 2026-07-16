@@ -1030,6 +1030,7 @@ describe('Local Document Service API', () => {
     ].join('\r\n'));
 
     const closing = running.close();
+    expect(running.close()).toBe(closing);
     const outcome = await Promise.race([
       closing.then(
         () => ({ state: 'resolved' as const }),
@@ -1043,7 +1044,9 @@ describe('Local Document Service API', () => {
         state: 'rejected',
         error: { code: 'SERVER_SHUTDOWN_TIMEOUT' },
       });
-      expect(running.close()).toBe(closing);
+      const retryClose = running.close();
+      expect(retryClose).not.toBe(closing);
+      await expect(retryClose).resolves.toBeUndefined();
     } finally {
       socket.destroy();
       await closing.catch(() => undefined);
@@ -1104,12 +1107,101 @@ describe('Local Document Service API', () => {
     expect(running.service.retainsAsset(asset.id)).toBe(false);
 
     const closing = running.close();
+    expect(running.close()).toBe(closing);
     await expect(closing).rejects.toMatchObject({ code: 'SERVER_SHUTDOWN_TIMEOUT' });
     await expect(originalRead(asset.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
 
     releaseRead();
     await exporting;
-    expect(running.close()).toBe(closing);
+    const retryClose = running.close();
+    expect(retryClose).not.toBe(closing);
+    await expect(retryClose).resolves.toBeUndefined();
+  }, 20_000);
+
+  it('times out a blocked durable command shutdown and retries remaining close phases after save settles', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const seededStore = new AssetStore(workspaceDirectory);
+    const asset = await seededStore.put(pngBytes, 'image/png');
+    const document = createDefaultDocument('Blocked save shutdown');
+    addAssetImage(document, asset, 'blocked-save-image');
+    await new JsonRepository(workspaceDirectory).save(document);
+    const originalSave = JsonRepository.prototype.save;
+    let markSaveStarted!: () => void;
+    let releaseSave!: () => void;
+    const saveStarted = new Promise<void>((resolve) => { markSaveStarted = resolve; });
+    const saveGate = new Promise<void>((resolve) => { releaseSave = resolve; });
+    const save = vi.spyOn(JsonRepository.prototype, 'save').mockImplementation(async function (
+      this: JsonRepository,
+      candidate: ProjectDocument,
+    ) {
+      markSaveStarted();
+      await saveGate;
+      await originalSave.call(this, candidate);
+    });
+    const running = await startLocalFrameServer({
+      workspaceDirectory,
+      port: 0,
+      shutdownTimeoutMs: 50,
+    });
+    const address = running.server.address();
+    if (address === null || typeof address === 'string') {
+      await running.close();
+      throw new Error('Expected a TCP test server address');
+    }
+    const commandRequest = fetch(`http://127.0.0.1:${address.port}/api/commands`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedRevision: 0,
+        command: { type: 'updateNode', nodeId: 'frame-product', patch: { x: 71 } },
+      }),
+    }).then(
+      (response) => ({ response }),
+      (error: unknown) => ({ error }),
+    );
+    await saveStarted;
+
+    const firstClose = running.close();
+    expect(running.close()).toBe(firstClose);
+    const firstOutcome = await Promise.race([
+      firstClose.then(
+        () => ({ state: 'resolved' as const }),
+        (error: unknown) => ({ state: 'rejected' as const, error }),
+      ),
+      new Promise<{ state: 'hung' }>((resolve) =>
+        setTimeout(() => resolve({ state: 'hung' }), 500)),
+    ]);
+    try {
+      expect(firstOutcome).toMatchObject({
+        state: 'rejected',
+        error: { code: 'SERVER_SHUTDOWN_TIMEOUT' },
+      });
+      expect(running.server.listening).toBe(false);
+
+      releaseSave();
+      await running.service.flush();
+      await commandRequest;
+      const retryClose = running.close();
+      expect(retryClose).not.toBe(firstClose);
+      expect(running.close()).toBe(retryClose);
+      await expect(retryClose).resolves.toBeUndefined();
+
+      await expect(new JsonRepository(workspaceDirectory).load()).resolves.toMatchObject({
+        revision: 1,
+        nodes: { 'frame-product': expect.objectContaining({ x: 71 }) },
+      });
+      await expect(running.assetStore.read(asset.id)).resolves.toMatchObject({
+        metadata: { id: asset.id },
+      });
+    } finally {
+      releaseSave();
+      await firstClose.catch(() => undefined);
+      await running.close().catch(() => undefined);
+      save.mockRestore();
+    }
   }, 20_000);
 
   it('serves the production editor and never falls back over unknown API routes', async () => {

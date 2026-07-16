@@ -131,49 +131,75 @@ export async function startLocalFrameServer(
   }
 
   let closePromise: Promise<void> | undefined;
+  let httpShutdownStarted = false;
+  let httpShutdownResultConsumed = false;
+  let httpShutdown: Promise<void> = Promise.resolve();
+  let sseClosed = false;
+
+  const performCloseAttempt = async (): Promise<void> => {
+    const errors: unknown[] = [];
+    if (!httpShutdownStarted) {
+      httpShutdownStarted = true;
+      httpShutdown = closeServer(server, shutdownTimeoutMs);
+    }
+    if (!sseClosed) {
+      try {
+        sseClients.closeAll();
+        sseClosed = true;
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    try {
+      server.closeIdleConnections();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (!httpShutdownResultConsumed) {
+      try {
+        await httpShutdown;
+      } catch (error) {
+        errors.push(error);
+      } finally {
+        httpShutdownResultConsumed = true;
+      }
+    }
+    const requestDrainGraceMs = Math.max(50, Math.min(shutdownTimeoutMs, 1_000));
+    if (!await requestRegistry.waitForIdle(requestDrainGraceMs)) {
+      if (!errors.some((error) => error instanceof ServerShutdownTimeoutError)) {
+        errors.push(new ServerShutdownTimeoutError(shutdownTimeoutMs));
+      }
+      if (errors.length === 1) throw errors[0];
+      throw new AggregateError(errors, 'LocalFrame shutdown timed out');
+    }
+    try {
+      await assetStore.waitForLeaseCleanup();
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
+      await service.close();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'LocalFrame shutdown failed');
+  };
+
   return {
     server,
     service,
     assetStore,
     close() {
-      closePromise ??= (async () => {
-        const errors: unknown[] = [];
-        const serverClosing = closeServer(server, shutdownTimeoutMs);
-        try {
-          sseClients.closeAll();
-        } catch (error) {
-          errors.push(error);
-        }
-        try {
-          server.closeIdleConnections();
-        } catch (error) {
-          errors.push(error);
-        }
-        try {
-          await serverClosing;
-        } catch (error) {
-          errors.push(error);
-        }
-        const requestDrainGraceMs = Math.max(50, Math.min(shutdownTimeoutMs, 1_000));
-        if (!await requestRegistry.waitForIdle(requestDrainGraceMs)) {
-          if (!errors.some((error) =>
-            error instanceof ServerShutdownTimeoutError)) {
-            errors.push(new ServerShutdownTimeoutError(shutdownTimeoutMs));
-          }
-        }
-        try {
-          await assetStore.waitForLeaseCleanup();
-        } catch (error) {
-          errors.push(error);
-        }
-        try {
-          await service.close();
-        } catch (error) {
-          errors.push(error);
-        }
-        if (errors.length === 1) throw errors[0];
-        if (errors.length > 1) throw new AggregateError(errors, 'LocalFrame shutdown failed');
-      })();
+      if (closePromise !== undefined) return closePromise;
+      const attempt = performCloseAttempt();
+      closePromise = attempt;
+      void attempt.then(
+        () => undefined,
+        () => {
+          if (closePromise === attempt) closePromise = undefined;
+        },
+      );
       return closePromise;
     },
   };

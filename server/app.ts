@@ -406,12 +406,18 @@ export function createApp(options: CreateAppOptions): express.Express {
   app.post(
     '/api/commands',
     trackedAsyncRoute(async (request, response) => {
-      const input = parseCommandPayload(commandRequestSchema, request.body);
-      const result = await options.service.execute(
-        input.command as DocumentCommand,
-        input.expectedRevision,
-      );
-      response.json(result);
+      const requestAbort = observeRequestAbort(request, response);
+      try {
+        const input = parseCommandPayload(commandRequestSchema, request.body);
+        const result = await options.service.execute(
+          input.command as DocumentCommand,
+          input.expectedRevision,
+          requestAbort.signal,
+        );
+        response.json(result);
+      } finally {
+        requestAbort.dispose();
+      }
     }),
   );
 
