@@ -1,5 +1,5 @@
 import { get } from 'node:http';
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../../server/app.js';
 import { DocumentService } from '../../server/documentService.js';
+import { Exporter } from '../../server/exporter.js';
 import { startLocalFrameServer } from '../../server/main.js';
 import { JsonRepository } from '../../server/repository.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
@@ -780,6 +781,42 @@ describe('Local Document Service API', () => {
       await expect(new JsonRepository(workspaceDirectory).load()).resolves.toMatchObject({
         revision: 0,
       });
+    } finally {
+      await running.close();
+    }
+  });
+
+  it('removes only stale canonical atomic-write orphans before startup quota checks', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const assets = join(workspaceDirectory, 'assets');
+    const exports = join(workspaceDirectory, 'exports');
+    await Promise.all([mkdir(assets), mkdir(exports)]);
+    const uuid = '00000000-0000-4000-8000-000000000001';
+    const assetOrphan = join(assets, `.${'a'.repeat(64)}.png.${uuid}.tmp`);
+    const exportOrphan = join(exports, `.${'b'.repeat(32)}.svg.${uuid}.tmp`);
+    const youngTemp = join(exports, `.${'d'.repeat(32)}.svg.${uuid}.tmp`);
+    const userFile = join(exports, `.${'c'.repeat(32)}.svg.not-our-temp.tmp`);
+    await Promise.all([
+      writeFile(assetOrphan, 'partial asset'),
+      writeFile(exportOrphan, ''),
+      writeFile(youngTemp, 'active'),
+      writeFile(userFile, 'keep me'),
+    ]);
+    await truncate(exportOrphan, 300 * 1024 * 1024);
+    const old = new Date(Date.now() - 10 * 60 * 1000);
+    await Promise.all([utimes(assetOrphan, old, old), utimes(exportOrphan, old, old)]);
+
+    const running = await startLocalFrameServer({ workspaceDirectory, port: 0 });
+    try {
+      await expect(stat(assetOrphan)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(stat(exportOrphan)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(stat(youngTemp)).resolves.toMatchObject({ size: 6 });
+      await expect(stat(userFile)).resolves.toMatchObject({ size: 7 });
+      const exporter = new Exporter(workspaceDirectory, running.assetStore);
+      await expect(exporter.export(running.service.getDocument(), {
+        pageId: 'page-product',
+        format: 'svg',
+      })).resolves.toMatchObject({ format: 'svg' });
     } finally {
       await running.close();
     }

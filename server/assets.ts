@@ -379,7 +379,6 @@ export class AssetStore {
   readonly assetDirectory: string;
   private readonly stageLeases = new Map<string, StageLeaseState>();
   private readonly useLeases = new Map<string, number>();
-  private readonly deferredGarbage = new Set<string>();
   private readonly hashLocks = new Map<string, Promise<void>>();
   private nextLeaseId = 0;
 
@@ -535,11 +534,9 @@ export class AssetStore {
       await this.withHashLock(assetId, async () => {
         await this.storage.runExclusive(async () => {
           if (retainedAssetIds.has(assetId)) {
-            this.deferredGarbage.delete(assetId);
             return;
           }
           if ((this.useLeases.get(assetId) ?? 0) > 0) {
-            this.deferredGarbage.add(assetId);
             return;
           }
           if ((this.stageLeases.get(assetId)?.active.size ?? 0) > 0) return;
@@ -548,7 +545,6 @@ export class AssetStore {
             const metadata = await stat(assetPath);
             if (!metadata.isFile()) return;
             await unlink(assetPath);
-            this.deferredGarbage.delete(assetId);
             removed += 1;
           } catch (error) {
             if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
@@ -566,7 +562,7 @@ export class AssetStore {
       for (const assetId of leased) {
         await this.withHashLock(assetId, async () => {
           if (!/^[a-f0-9]{64}$/.test(assetId)) {
-            throw new AssetError('ASSET_NOT_FOUND', '?먯궛 ?앸퀎?먭? ?щ컮瑜댁? ?딆뒿?덈떎. ?먯궛???ㅼ떆 媛?몄삤?몄슂.');
+            throw new AssetError('ASSET_NOT_FOUND', '자산 식별자가 올바르지 않습니다. 자산을 다시 가져오세요.');
           }
           let exists = false;
           for (const extension of Object.values(extensionByMimeType)) {
@@ -581,7 +577,7 @@ export class AssetStore {
             }
           }
           if (!exists) {
-            throw new AssetError('ASSET_NOT_FOUND', '?먯궛 ?앸퀎?먭? ?щ컮瑜댁? ?딆뒿?덈떎. ?먯궛???ㅼ떆 媛?몄삤?몄슂.');
+            throw new AssetError('ASSET_NOT_FOUND', '자산 식별자가 올바르지 않습니다. 자산을 다시 가져오세요.');
           }
           this.useLeases.set(assetId, (this.useLeases.get(assetId) ?? 0) + 1);
           acquired.push(assetId);
@@ -605,24 +601,6 @@ export class AssetStore {
         const remaining = (this.useLeases.get(assetId) ?? 1) - 1;
         if (remaining > 0) this.useLeases.set(assetId, remaining);
         else this.useLeases.delete(assetId);
-        await this.storage.runExclusive(async () => {
-          if (
-            this.useLeases.has(assetId) ||
-            (this.stageLeases.get(assetId)?.active.size ?? 0) > 0 ||
-            !this.deferredGarbage.delete(assetId)
-          ) {
-            return;
-          }
-          for (const extension of Object.values(extensionByMimeType)) {
-            try {
-              await unlink(join(this.assetDirectory, `${assetId}.${extension}`));
-            } catch (error) {
-              if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
-                throw error;
-              }
-            }
-          }
-        });
       });
     }
   }

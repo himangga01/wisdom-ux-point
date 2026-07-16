@@ -1,5 +1,7 @@
 # Work Log
 
+- Round 2 re-review follow-up removed stale lease-triggered asset deletion, applies quarantine retention on every startup path, cleans only aged canonical atomic-write orphans before quota checks, and stabilizes initial editor page selection. Two consecutive 376-test full runs passed.
+
 - Round 2 review hardening prevents cross-page async selection leaks, cancels queued canonical imports before commit, serializes asset leases and GC per hash, and publishes asset/export bytes through fsynced temporary files. Reducer error codes now survive the HTTP/MCP boundary, MCP schemas advertise strict inputs, SSE teardown is close-safe, quarantine usage is bounded and observable, and production MCP runs from `dist-server`.
 
 - Final Round 1 critical-review closure aligned persisted current/backup bytes with the compact 8 MiB canonical limit, bounded recovery metadata at 64 KiB with non-blocking path-free diagnostics, and closed the post-scan asset-GC/export-lease race. Focused 39 tests, the fresh default 360-test suite, typecheck, clean build, production HTTP, and real stdio MCP smokes passed.

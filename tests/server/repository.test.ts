@@ -57,6 +57,17 @@ function oversizedDocument(name: string) {
   return document;
 }
 
+async function seedQuarantines(directory: string, count: number): Promise<string[]> {
+  const names: string[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const suffix = index.toString(16).padStart(12, '0');
+    const name = `document.corrupt-${1000 + index}-00000000-0000-4000-8000-${suffix}.json`;
+    await writeFile(join(directory, name), `old-${index}`, 'utf8');
+    names.push(name);
+  }
+  return names;
+}
+
 function compactLimitDocument() {
   const document = createDefaultDocument('Compact persistence');
   document.pages = {};
@@ -218,6 +229,56 @@ describe('JsonRepository', () => {
     await expect(readFile(repository.recoveryPath, 'utf8')).resolves.toContain(
       `"quarantineCount": ${MAX_QUARANTINE_FILES}`,
     );
+  });
+
+  it('enforces quarantine retention on a healthy startup and preserves the latest recovery event', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    const document = createDefaultDocument('Healthy quarantine startup');
+    await repository.save(document);
+    const names = await seedQuarantines(repository.workspaceDirectory, MAX_QUARANTINE_FILES + 3);
+    await writeFile(repository.recoveryPath, JSON.stringify({
+      state: 'recovered-from-backup',
+      message: 'Prior recovery',
+      quarantinedFile: names[0],
+      quarantinedFiles: [names[0]],
+      recoveredAt: '2026-07-16T00:00:00.000Z',
+    }), 'utf8');
+
+    await expect(repository.load()).resolves.toEqual(document);
+
+    const remaining = (await readdir(repository.workspaceDirectory))
+      .filter((name) => /^document\.corrupt-/.test(name));
+    expect(remaining).toHaveLength(MAX_QUARANTINE_FILES);
+    expect(remaining).toContain(names[0]);
+    expect(repository.getRecoveryStatus()).toMatchObject({
+      state: 'recovered-from-backup',
+      quarantinedFile: names[0],
+      quarantineCount: MAX_QUARANTINE_FILES,
+      quarantineBytes: expect.any(Number),
+    });
+    expect(JSON.parse(await readFile(repository.recoveryPath, 'utf8'))).toMatchObject({
+      quarantineCount: MAX_QUARANTINE_FILES,
+    });
+  });
+
+  it('enforces quarantine retention when both current and backup are absent', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    await seedQuarantines(repository.workspaceDirectory, MAX_QUARANTINE_FILES + 3);
+
+    await expect(repository.load()).resolves.toBeNull();
+
+    const remaining = (await readdir(repository.workspaceDirectory))
+      .filter((name) => /^document\.corrupt-/.test(name));
+    expect(remaining).toHaveLength(MAX_QUARANTINE_FILES);
+    expect(repository.getRecoveryStatus()).toMatchObject({
+      state: 'clean',
+      quarantineCount: MAX_QUARANTINE_FILES,
+      quarantineBytes: expect.any(Number),
+    });
+    expect(JSON.parse(await readFile(repository.recoveryPath, 'utf8'))).toMatchObject({
+      state: 'clean',
+      quarantineCount: MAX_QUARANTINE_FILES,
+    });
   });
 
   it('keeps the prior valid revision when replacing the current document', async () => {

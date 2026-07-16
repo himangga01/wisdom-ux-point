@@ -171,6 +171,7 @@ export class JsonRepository {
     try {
       const document = await readValidDocument(this.documentPath, this.validator);
       await this.loadPersistedRecoveryStatus();
+      await this.refreshQuarantinePolicy();
       return document;
     } catch (currentError) {
       if (!isRecoverableDocumentRead(currentError)) {
@@ -199,6 +200,7 @@ export class JsonRepository {
         }
         if (isMissing(currentError) && isMissing(backupError)) {
           await this.loadPersistedRecoveryStatus();
+          await this.refreshQuarantinePolicy();
           return null;
         }
 
@@ -327,6 +329,31 @@ export class JsonRepository {
       }
     }
     return { quarantineCount, quarantineBytes };
+  }
+
+  private async refreshQuarantinePolicy(): Promise<void> {
+    const protectedNames = new Set<string>();
+    const candidates = [
+      ...(this.recoveryStatus.quarantinedFiles ?? []),
+      ...(this.recoveryStatus.quarantinedFile === undefined
+        ? []
+        : [this.recoveryStatus.quarantinedFile]),
+    ];
+    for (const name of candidates) {
+      if (/^document\.corrupt-\d+-[a-f0-9-]+\.json$/.test(name)) protectedNames.add(name);
+    }
+    const usage = await this.enforceQuarantinePolicy(protectedNames);
+    if (
+      this.recoveryStatus.quarantineCount === usage.quarantineCount &&
+      this.recoveryStatus.quarantineBytes === usage.quarantineBytes
+    ) return;
+    const nextStatus = { ...this.recoveryStatus, ...usage };
+    try {
+      await this.setRecoveryStatus(nextStatus);
+    } catch {
+      await rm(this.recoveryTemporaryPath, { force: true }).catch(() => undefined);
+      this.recoveryStatus = structuredClone(nextStatus);
+    }
   }
 
   private async assertReplaceableBackupPath(): Promise<void> {

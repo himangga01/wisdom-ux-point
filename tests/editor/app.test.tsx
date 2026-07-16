@@ -60,6 +60,7 @@ describe('editor shell', () => {
     const user = userEvent.setup();
     render(<App api={fixtureApi(twoPageDocument())} />);
     await screen.findByText('Rectangle');
+    await waitFor(() => expect(useEditorStore.getState().activePageId).toBe('page-1'));
     useEditorStore.setState({ selectedIds: ['frame-1', 'rect-1'] });
 
     expect(await screen.findByText('2개 레이어를 선택했습니다.')).toBeInTheDocument();

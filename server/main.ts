@@ -8,6 +8,7 @@ import { AssetStore } from './assets.js';
 import { DocumentService } from './documentService.js';
 import { Exporter } from './exporter.js';
 import { JsonRepository } from './repository.js';
+import { WorkspaceStorageCoordinator } from './storageQuota.js';
 
 export const LOOPBACK_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4310;
@@ -49,10 +50,12 @@ export async function startLocalFrameServer(
     mkdir(resolve(workspaceDirectory, 'assets'), { recursive: true }),
     mkdir(resolve(workspaceDirectory, 'exports'), { recursive: true }),
   ]);
+  const storage = new WorkspaceStorageCoordinator(workspaceDirectory);
+  await storage.cleanupOrphanedAtomicTemps();
 
   const repository = new JsonRepository(workspaceDirectory);
   const service = await DocumentService.open(repository);
-  const assetStore = new AssetStore(workspaceDirectory);
+  const assetStore = new AssetStore(workspaceDirectory, storage);
   const exporter = new Exporter(workspaceDirectory, assetStore);
   const sseClients = new SseClientRegistry();
   const development = options.development ?? process.env.NODE_ENV !== 'production';

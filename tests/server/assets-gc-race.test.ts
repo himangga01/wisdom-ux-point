@@ -8,6 +8,9 @@ const deleteControl = vi.hoisted(() => ({
   target: '' as string,
   beforeDeleteCheck: undefined as (() => Promise<void>) | undefined,
   paused: false,
+  scanTarget: '' as string,
+  beforeScan: undefined as (() => Promise<void>) | undefined,
+  scanPaused: false,
 }));
 
 vi.mock('node:fs/promises', async () => {
@@ -24,6 +27,17 @@ vi.mock('node:fs/promises', async () => {
   };
   return {
     ...actual,
+    readdir: async (path: Parameters<typeof actual.readdir>[0], options?: Parameters<typeof actual.readdir>[1]) => {
+      if (
+        String(path) === deleteControl.scanTarget &&
+        deleteControl.beforeScan !== undefined &&
+        !deleteControl.scanPaused
+      ) {
+        deleteControl.scanPaused = true;
+        await deleteControl.beforeScan();
+      }
+      return actual.readdir(path, options as never);
+    },
     stat: async (path: Parameters<typeof actual.stat>[0], options?: Parameters<typeof actual.stat>[1]) => {
       await pauseOnce(path);
       return actual.stat(path, options as never);
@@ -38,6 +52,8 @@ vi.mock('node:fs/promises', async () => {
 });
 
 import { AssetStore } from '../../server/assets.js';
+import { JsonRepository } from '../../server/repository.js';
+import { createDefaultDocument } from '../../src/model/factory.js';
 
 const directories: string[] = [];
 const pngBytes = Buffer.from([
@@ -48,6 +64,9 @@ afterEach(async () => {
   deleteControl.target = '';
   deleteControl.beforeDeleteCheck = undefined;
   deleteControl.paused = false;
+  deleteControl.scanTarget = '';
+  deleteControl.beforeScan = undefined;
+  deleteControl.scanPaused = false;
   await Promise.all(directories.splice(0).map((directory) =>
     rm(directory, { recursive: true, force: true })));
 });
@@ -76,5 +95,43 @@ describe('AssetStore garbage collection lease race', () => {
 
     await expect(leasing).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
     await expect(store.read(asset.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+  });
+
+  it('never lets an old lease release delete an asset durably re-retained before a new GC', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'localframe-gc-reretain-'));
+    directories.push(workspace);
+    const store = new AssetStore(workspace);
+    const asset = await store.put(pngBytes, 'image/png');
+    const release = await store.leaseAssets([asset.id]);
+
+    expect(await store.collectGarbage(new Set())).toBe(0);
+    const imported = createDefaultDocument('Durably re-retained');
+    imported.assets[asset.id] = asset;
+    imported.nodes['reimported-image'] = {
+      id: 'reimported-image', type: 'image', name: 'Reimported', parentId: 'frame-product',
+      children: [], x: 0, y: 0, width: 10, height: 10, rotation: 0,
+      visible: true, locked: false, opacity: 1, fill: 'transparent', stroke: 'transparent',
+      strokeWidth: 0, cornerRadius: 0, horizontalSizing: 'fixed', verticalSizing: 'fixed',
+      assetId: asset.id, fit: 'fit',
+    };
+    imported.nodes['frame-product']!.children.push('reimported-image');
+    await new JsonRepository(workspace).save(imported);
+
+    deleteControl.scanTarget = store.assetDirectory;
+    let reachedScan!: () => void;
+    let resumeScan!: () => void;
+    const atScan = new Promise<void>((resolve) => { reachedScan = resolve; });
+    const scanGate = new Promise<void>((resolve) => { resumeScan = resolve; });
+    deleteControl.beforeScan = async () => {
+      reachedScan();
+      await scanGate;
+    };
+    const collecting = store.collectGarbage(new Set([asset.id]));
+    await atScan;
+    await release();
+    resumeScan();
+    expect(await collecting).toBe(0);
+
+    await expect(store.read(asset.id)).resolves.toMatchObject({ metadata: { id: asset.id } });
   });
 });

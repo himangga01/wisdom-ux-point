@@ -15,6 +15,13 @@ export const DEFAULT_WORKSPACE_STORAGE_LIMITS: WorkspaceStorageLimits = {
   exportFiles: 200,
 };
 
+export const ORPHAN_ATOMIC_TEMP_MIN_AGE_MS = 5 * 60 * 1000;
+
+const atomicTemporaryPatterns = {
+  assets: /^\.[a-f0-9]{64}\.(?:png|jpg|webp|svg)\.[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/,
+  exports: /^\.[a-f0-9]{32}\.(?:svg|png|jpg)\.[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/,
+} as const;
+
 export class WorkspaceQuotaError extends Error {
   readonly code = 'WORKSPACE_QUOTA_EXCEEDED';
   readonly status = 507;
@@ -65,6 +72,42 @@ export class WorkspaceStorageCoordinator {
     } finally {
       release();
     }
+  }
+
+  async cleanupOrphanedAtomicTemps(now = Date.now()): Promise<number> {
+    return this.runExclusive(async () => {
+      let removed = 0;
+      for (const directoryName of ['assets', 'exports'] as const) {
+        const directory = join(this.workspaceDirectory, directoryName);
+        await mkdir(directory, { recursive: true });
+        const entries = await readdir(directory, { withFileTypes: true });
+        for (const entry of entries) {
+          if (
+            !entry.isFile() || entry.isSymbolicLink() ||
+            !atomicTemporaryPatterns[directoryName].test(entry.name)
+          ) continue;
+          const path = join(directory, entry.name);
+          const first = await lstat(path);
+          if (
+            !first.isFile() || first.isSymbolicLink() ||
+            now - first.mtimeMs < ORPHAN_ATOMIC_TEMP_MIN_AGE_MS
+          ) continue;
+          try {
+            const current = await lstat(path);
+            if (
+              !current.isFile() || current.isSymbolicLink() ||
+              current.size !== first.size || current.mtimeMs !== first.mtimeMs ||
+              now - current.mtimeMs < ORPHAN_ATOMIC_TEMP_MIN_AGE_MS
+            ) continue;
+            await unlink(path);
+            removed += 1;
+          } catch (error) {
+            if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+          }
+        }
+      }
+      return removed;
+    });
   }
 
   async ensureAssetCapacity(additionalBytes: number): Promise<void> {

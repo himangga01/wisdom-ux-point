@@ -72,6 +72,8 @@ canonical 문서는 직렬화 8 MiB, 노드 10,000개, asset metadata 10,000개�
 
 asset은 SHA-256 ID로 중복 제거하고 읽기·동일 해시 재사용 때 내용을 다시 검증합니다. export도 format+bytes 해시를 읽기와 쓰기 양쪽에서 확인하며, 임의 경로가 아닌 `workspace-data/exports`에만 저장합니다. raw `POST /api/assets`는 지원하지 않고 revisioned `/api/import/assets`만 사용합니다. 이 폴더는 로컬 작업 데이터이므로 필요한 경우 별도로 백업하세요.
 
+서비스 시작 시 5분보다 오래된 원자 저장 임시 파일을 정리합니다. LocalFrame의 정확한 hash·확장자·UUID 패턴과 일치하는 일반 파일만 대상으로 하며, 최근 파일·심볼릭 링크·임의 사용자 파일은 건드리지 않습니다.
+
 격리 파일 사용량은 `/api/status`의 `recovery.quarantineCount`와 `recovery.quarantineBytes`로 관찰할 수 있습니다. 이름이 정확히 `document.corrupt-<timestamp>-<id>.json`인 일반 파일만 오래된 순서대로 정리하며 최신 복구 사건의 파일은 보호합니다. 기본 보존 한도는 20개 또는 총 128 MiB이고, 다른 사용자 파일·디렉터리·심볼릭 링크는 삭제하지 않습니다.
 
 ## Figma와 파일 교환
