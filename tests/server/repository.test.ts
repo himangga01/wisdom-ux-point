@@ -1,12 +1,13 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { JsonRepository } from '../../server/repository.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
 import { parseDocument } from '../../src/model/schema.js';
+import type { RectNode } from '../../src/model/types.js';
 
 const temporaryDirectories: string[] = [];
 
@@ -23,6 +24,30 @@ afterEach(async () => {
     ),
   );
 });
+
+function fillRect(id: string): RectNode {
+  return {
+    id,
+    type: 'rect',
+    name: id,
+    parentId: 'frame-product',
+    children: [],
+    x: 0,
+    y: 0,
+    width: 100,
+    height: 100,
+    rotation: 0,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    fill: '#ffffff',
+    stroke: '#000000',
+    strokeWidth: 0,
+    cornerRadius: 0,
+    horizontalSizing: 'fill',
+    verticalSizing: 'fixed',
+  };
+}
 
 describe('JsonRepository', () => {
   it('returns null when no document has been saved', async () => {
@@ -56,5 +81,89 @@ describe('JsonRepository', () => {
     await writeFile(repository.documentPath, '{broken', 'utf8');
 
     await expect(repository.load()).resolves.toEqual(original);
+  });
+
+  it('rejects a schema-valid backup that fails full layout validation', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    const cyclic = createDefaultDocument('Cyclic backup');
+    const frame = cyclic.nodes['frame-product'];
+    if (frame?.type !== 'frame') throw new Error('Expected frame fixture');
+    frame.horizontalSizing = 'hug';
+    frame.autoLayout = {
+      direction: 'horizontal',
+      paddingTop: 0,
+      paddingRight: 0,
+      paddingBottom: 0,
+      paddingLeft: 0,
+      gap: 0,
+      mainAxisAlignment: 'start',
+      crossAxisAlignment: 'start',
+    };
+    frame.children.push('fill-child');
+    cyclic.nodes['fill-child'] = fillRect('fill-child');
+    await writeFile(repository.documentPath, '{broken', 'utf8');
+    await writeFile(repository.backupPath, JSON.stringify(cyclic), 'utf8');
+
+    await expect(repository.load()).rejects.toThrow(
+      'No valid LocalFrame document or backup could be loaded',
+    );
+  });
+
+  it('uses an injected validator for current and backup recovery', async () => {
+    const directory = await temporaryDirectory();
+    const validator = vi.fn((input: unknown) => {
+      const document = parseDocument(input);
+      if (document.name === 'Rejected current') {
+        throw new Error('Rejected by test validator');
+      }
+      return { ...document, name: `Validated ${document.name}` };
+    });
+    const repository = new JsonRepository(directory, validator);
+    const current = createDefaultDocument('Rejected current');
+    const backup = createDefaultDocument('Accepted backup');
+    await writeFile(repository.documentPath, JSON.stringify(current), 'utf8');
+    await writeFile(repository.backupPath, JSON.stringify(backup), 'utf8');
+
+    await expect(repository.load()).resolves.toMatchObject({
+      name: 'Validated Accepted backup',
+    });
+    expect(validator).toHaveBeenCalledTimes(2);
+    expect(parseDocument(JSON.parse(await readFile(repository.documentPath, 'utf8')))).toMatchObject(
+      { name: 'Validated Accepted backup' },
+    );
+  });
+
+  it('propagates operational load errors without attempting backup restoration', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    const backup = createDefaultDocument('Untouched backup');
+    await mkdir(repository.documentPath);
+    await writeFile(repository.backupPath, JSON.stringify(backup), 'utf8');
+
+    const error = await repository.load().then(
+      () => null,
+      (reason: unknown) => reason,
+    );
+
+    expect(error).toMatchObject({ code: expect.stringMatching(/EISDIR|EACCES|EPERM/) });
+    await expect(stat(repository.documentPath)).resolves.toMatchObject({});
+    await expect(stat(repository.temporaryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(repository.backupPath, 'utf8')).toBe(JSON.stringify(backup));
+  });
+
+  it('propagates operational save errors before writing or deleting files', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    const backup = createDefaultDocument('Untouched backup');
+    await mkdir(repository.documentPath);
+    await writeFile(repository.backupPath, JSON.stringify(backup), 'utf8');
+
+    const error = await repository.save(createDefaultDocument('New document')).then(
+      () => null,
+      (reason: unknown) => reason,
+    );
+
+    expect(error).toMatchObject({ code: expect.stringMatching(/EISDIR|EACCES|EPERM/) });
+    await expect(stat(repository.documentPath)).resolves.toMatchObject({});
+    await expect(stat(repository.temporaryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(repository.backupPath, 'utf8')).toBe(JSON.stringify(backup));
   });
 });

@@ -3,7 +3,7 @@ import type { Server } from 'node:http';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { createApp } from './app.js';
+import { createApp, SseClientRegistry } from './app.js';
 import { AssetStore } from './assets.js';
 import { DocumentService } from './documentService.js';
 import { JsonRepository } from './repository.js';
@@ -21,7 +21,6 @@ export interface StartLocalFrameServerOptions {
 export interface RunningLocalFrameServer {
   server: Server;
   service: DocumentService;
-  repository: JsonRepository;
   assetStore: AssetStore;
   close(): Promise<void>;
 }
@@ -52,9 +51,11 @@ export async function startLocalFrameServer(
   const repository = new JsonRepository(workspaceDirectory);
   const service = await DocumentService.open(repository);
   const assetStore = new AssetStore(workspaceDirectory);
+  const sseClients = new SseClientRegistry();
   const app = createApp({
     service,
     assetStore,
+    sseClients,
     development: options.development ?? process.env.NODE_ENV !== 'production',
     editorOrigin: options.editorOrigin ?? 'http://127.0.0.1:5173',
   });
@@ -70,17 +71,26 @@ export async function startLocalFrameServer(
     throw error;
   }
 
-  let closed = false;
+  let closePromise: Promise<void> | undefined;
   return {
     server,
     service,
-    repository,
     assetStore,
-    async close() {
-      if (closed) return;
-      closed = true;
-      await closeServer(server);
-      await service.close();
+    close() {
+      closePromise ??= (async () => {
+        let serviceError: unknown;
+        try {
+          await service.close();
+        } catch (error) {
+          serviceError = error;
+        }
+        sseClients.closeAll();
+        await closeServer(server);
+        if (serviceError !== undefined) {
+          throw serviceError;
+        }
+      })();
+      return closePromise;
     },
   };
 }

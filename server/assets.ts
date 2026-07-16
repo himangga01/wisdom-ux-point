@@ -152,6 +152,38 @@ const svgAttributes = [
   'preserveAspectRatio',
 ];
 
+function canonicalizeCssValue(value: string): string | null {
+  const withoutComments = value.replace(/\/\*[\s\S]*?\*\//g, '');
+  const canonical = withoutComments.replace(
+    /\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\\([^\r\n\f0-9a-fA-F])/g,
+    (_match, hexEscape: string | undefined, characterEscape: string | undefined) => {
+      if (hexEscape !== undefined) {
+        const codePoint = Number.parseInt(hexEscape, 16);
+        if (codePoint === 0 || codePoint > 0x10ffff) return '\uFFFD';
+        return String.fromCodePoint(codePoint);
+      }
+      return characterEscape ?? '';
+    },
+  ).trim();
+  const lower = canonical.toLowerCase();
+
+  if (
+    /[\u0000-\u001f\u007f]/.test(canonical) ||
+    lower.includes('@import') ||
+    lower.includes('javascript:') ||
+    lower.includes('http:') ||
+    lower.includes('https:') ||
+    lower.includes('//')
+  ) {
+    return null;
+  }
+
+  if (/url\s*\(/i.test(canonical)) {
+    return /^url\(#[A-Za-z_][A-Za-z0-9_.:-]*\)$/.test(canonical) ? canonical : null;
+  }
+  return canonical;
+}
+
 function sanitizeSvg(bytes: Buffer): Buffer {
   const source = bytes
     .toString('utf8')
@@ -171,7 +203,6 @@ function sanitizeSvg(bytes: Buffer): Buffer {
         const safeAttributes: Record<string, string> = {};
         for (const [name, value] of Object.entries(attributes)) {
           const lowerName = name.toLowerCase();
-          const lowerValue = value.toLowerCase();
           if (lowerName === 'xmlns' && value === 'http://www.w3.org/2000/svg') {
             safeAttributes[name] = value;
             continue;
@@ -179,17 +210,11 @@ function sanitizeSvg(bytes: Buffer): Buffer {
           if (lowerName.startsWith('on') || lowerName === 'style') {
             continue;
           }
-          if (
-            lowerValue.includes('javascript:') ||
-            lowerValue.includes('@import') ||
-            lowerValue.includes('http:') ||
-            lowerValue.includes('https:') ||
-            lowerValue.includes('//') ||
-            (/url\s*\(/i.test(value) && !/url\s*\(\s*["']?#/i.test(value))
-          ) {
+          const canonicalValue = canonicalizeCssValue(value);
+          if (canonicalValue === null) {
             continue;
           }
-          safeAttributes[name] = value;
+          safeAttributes[name] = canonicalValue;
         }
         return { tagName, attribs: safeAttributes };
       },
@@ -216,10 +241,10 @@ export class AssetStore {
   }
 
   async put(inputBytes: Uint8Array, mimeType: string): Promise<AssetMetadata> {
-    const bytes = Buffer.from(inputBytes);
-    if (bytes.length > MAX_ASSET_BYTES) {
+    if (inputBytes.byteLength > MAX_ASSET_BYTES) {
       throw new AssetError('ASSET_TOO_LARGE', 'Assets cannot exceed 10 MB');
     }
+    const bytes = Buffer.from(inputBytes);
     assertSupportedMimeType(mimeType);
 
     const sniffedMimeType = sniffMimeType(bytes);

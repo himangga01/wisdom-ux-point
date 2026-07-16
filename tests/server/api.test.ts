@@ -138,6 +138,34 @@ describe('Local Document Service API', () => {
     ).toHaveLength(1);
   });
 
+  it('waits for an accepted mutation before close and rejects later mutations', async () => {
+    const directory = await temporaryDirectory();
+    const repository = new JsonRepository(directory);
+    const service = new DocumentService(repository, createDefaultDocument('Close race'), {
+      persistenceDelayMs: 60_000,
+    });
+    activeServices.push(service);
+
+    const execution = service.execute(
+      { type: 'updateNode', nodeId: 'frame-product', patch: { x: 72 } },
+      0,
+    );
+    const closing = service.close();
+
+    await execution;
+    await closing;
+    await expect(repository.load()).resolves.toMatchObject({
+      revision: 1,
+      nodes: { 'frame-product': expect.objectContaining({ x: 72 }) },
+    });
+    await expect(
+      service.execute(
+        { type: 'updateNode', nodeId: 'frame-product', patch: { x: 96 } },
+        1,
+      ),
+    ).rejects.toMatchObject({ code: 'SERVICE_CLOSING' });
+  });
+
   it('uses the same revisioned history for undo and redo', async () => {
     const { app } = await createHarness();
     const command: UpdateNodeCommand = {
@@ -268,7 +296,28 @@ describe('Local Document Service API', () => {
       .set('Origin', 'http://malicious.example');
 
     expect(allowed.headers['access-control-allow-origin']).toBe('http://127.0.0.1:5173');
+    expect(allowed.status).toBe(200);
+    expect(denied.status).toBe(403);
+    expect(denied.body.error).toBe('ORIGIN_FORBIDDEN');
     expect(denied.headers['access-control-allow-origin']).toBeUndefined();
+  });
+
+  it('enforces same-origin requests in production', async () => {
+    const { service } = await createHarness();
+    const app = createApp({ service, development: false });
+
+    const sameOrigin = await request(app)
+      .get('/api/document')
+      .set('Host', 'localframe.test:4310')
+      .set('Origin', 'http://localframe.test:4310');
+    const crossOrigin = await request(app)
+      .get('/api/document')
+      .set('Host', 'localframe.test:4310')
+      .set('Origin', 'https://malicious.example');
+
+    expect(sameOrigin.status).toBe(200);
+    expect(crossOrigin.status).toBe(403);
+    expect(crossOrigin.body.error).toBe('ORIGIN_FORBIDDEN');
   });
 
   it('streams revision events over SSE after a committed mutation', async () => {
@@ -329,9 +378,66 @@ describe('Local Document Service API', () => {
       expect(address).toMatchObject({ address: '127.0.0.1' });
       await expect(stat(join(workspaceDirectory, 'assets'))).resolves.toMatchObject({});
       await expect(stat(join(workspaceDirectory, 'exports'))).resolves.toMatchObject({});
-      await expect(running.repository.load()).resolves.toMatchObject({ revision: 0 });
+      expect(running).not.toHaveProperty('repository');
+      await expect(new JsonRepository(workspaceDirectory).load()).resolves.toMatchObject({
+        revision: 0,
+      });
     } finally {
       await running.close();
     }
+  });
+
+  it('closes promptly with active SSE and persists the last accepted revision', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const running = await startLocalFrameServer({ workspaceDirectory, port: 0 });
+    const address = running.server.address();
+    if (address === null || typeof address === 'string') {
+      await running.close();
+      throw new Error('Expected a TCP test server address');
+    }
+
+    let clientResponse: import('node:http').IncomingMessage | undefined;
+    const connected = new Promise<void>((resolve, reject) => {
+      const clientRequest = get(
+        `http://127.0.0.1:${address.port}/api/events`,
+        (response) => {
+          clientResponse = response;
+          response.resume();
+          if (response.statusCode === 200) {
+            resolve();
+          } else {
+            reject(new Error(`Expected SSE status 200, received ${response.statusCode}`));
+          }
+        },
+      );
+      clientRequest.on('error', reject);
+    });
+    await connected;
+    const disconnected = new Promise<void>((resolve) => {
+      clientResponse!.once('close', resolve);
+    });
+
+    await running.service.execute(
+      { type: 'updateNode', nodeId: 'frame-product', patch: { x: 36 } },
+      0,
+    );
+    const closing = running.close();
+    try {
+      await Promise.race([
+        closing,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error('Server close timed out with active SSE')), 500),
+        ),
+      ]);
+      await disconnected;
+    } finally {
+      clientResponse?.destroy();
+      await closing;
+    }
+
+    await expect(new JsonRepository(workspaceDirectory).load()).resolves.toMatchObject({
+      revision: 1,
+      nodes: { 'frame-product': expect.objectContaining({ x: 36 }) },
+    });
   });
 });

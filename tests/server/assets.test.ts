@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
@@ -52,6 +52,20 @@ describe('AssetStore', () => {
     ).rejects.toMatchObject({ code: 'ASSET_TOO_LARGE' });
   });
 
+  it('checks byteLength before attempting to copy oversized input', async () => {
+    const store = new AssetStore(await temporaryDirectory());
+    const oversized = new Proxy(new Uint8Array(0), {
+      get(target, property) {
+        if (property === 'byteLength') return MAX_ASSET_BYTES + 1;
+        return Reflect.get(target, property, target);
+      },
+    });
+
+    await expect(store.put(oversized, 'image/png')).rejects.toMatchObject({
+      code: 'ASSET_TOO_LARGE',
+    });
+  });
+
   it('rejects declared MIME that does not match the byte signature', async () => {
     const store = new AssetStore(await temporaryDirectory());
 
@@ -80,6 +94,25 @@ describe('AssetStore', () => {
     expect(svg).not.toMatch(/script|foreignObject|onclick|@import|bad\.example/i);
     expect(isAbsolute(metadata.relativePath)).toBe(false);
     expect(metadata.relativePath).toMatch(/^assets\//);
+  });
+
+  it('rejects CSS-escaped and comment-obfuscated external SVG references', async () => {
+    const store = new AssetStore(await temporaryDirectory());
+    const obfuscatedSvg = Buffer.from(String.raw`
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+        <defs><clipPath id="safe"><rect width="5" height="5" /></clipPath></defs>
+        <rect id="escaped-url" fill="u\72l(\68ttps:\2f\2fevil.example/a)" />
+        <rect id="comment-url" stroke="u/**/rl(\2f\2fevil.example/b)" />
+        <rect id="escaped-scheme" fill="\6a avascript:evil.example" />
+        <g id="local-reference" clip-path="url(#safe)"></g>
+      </svg>
+    `);
+
+    const metadata = await store.put(obfuscatedSvg, 'image/svg+xml');
+    const svg = (await store.read(metadata.id)).bytes.toString('utf8');
+
+    expect(svg).toContain('clip-path="url(#safe)"');
+    expect(svg).not.toMatch(/evil\.example|javascript|u\\72|\\2f|\/\*\*\//i);
   });
 
   it('serves stored bytes with immutable same-origin headers', async () => {
@@ -121,5 +154,56 @@ describe('AssetStore', () => {
       url: expect.stringMatching(/^\/api\/assets\/[a-f0-9]{64}$/),
     });
     expect(response.body.relativePath).toMatch(/^assets\//);
+  });
+
+  it('rejects a disallowed Origin before multipart bytes reach the asset store', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const store = new AssetStore(workspaceDirectory);
+    await mkdir(store.assetDirectory, { recursive: true });
+    const service = new DocumentService(
+      new JsonRepository(workspaceDirectory),
+      createDefaultDocument('Asset origin'),
+    );
+    const app = createApp({
+      service,
+      assetStore: store,
+      development: true,
+      editorOrigin: 'http://127.0.0.1:5173',
+    });
+
+    const response = await request(app)
+      .post('/api/assets')
+      .set('Origin', 'https://malicious.example')
+      .attach('file', pngBytes, { filename: 'asset.png', contentType: 'image/png' });
+
+    expect(response.status).toBe(403);
+    expect(response.body.error).toBe('ORIGIN_FORBIDDEN');
+    await expect(readdir(store.assetDirectory)).resolves.toEqual([]);
+  });
+
+  it('rejects extra multipart files and fields without storing an asset', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const store = new AssetStore(workspaceDirectory);
+    await mkdir(store.assetDirectory, { recursive: true });
+    const service = new DocumentService(
+      new JsonRepository(workspaceDirectory),
+      createDefaultDocument('Asset limits'),
+    );
+    const app = createApp({ service, assetStore: store });
+
+    const extraFile = await request(app)
+      .post('/api/assets')
+      .attach('file', pngBytes, { filename: 'first.png', contentType: 'image/png' })
+      .attach('file', pngBytes, { filename: 'second.png', contentType: 'image/png' });
+    const extraField = await request(app)
+      .post('/api/assets')
+      .field('description', 'not allowed')
+      .attach('file', pngBytes, { filename: 'asset.png', contentType: 'image/png' });
+
+    expect(extraFile.status).toBe(400);
+    expect(extraFile.body.error).toBe('INVALID_MULTIPART');
+    expect(extraField.status).toBe(400);
+    expect(extraField.body.error).toBe('INVALID_MULTIPART');
+    await expect(readdir(store.assetDirectory)).resolves.toEqual([]);
   });
 });

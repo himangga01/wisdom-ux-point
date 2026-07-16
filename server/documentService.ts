@@ -49,6 +49,15 @@ export class HistoryUnavailableError extends Error {
   }
 }
 
+export class ServiceClosingError extends Error {
+  readonly code = 'SERVICE_CLOSING';
+
+  constructor() {
+    super('The LocalFrame document service is closing');
+    this.name = 'ServiceClosingError';
+  }
+}
+
 function cloneDocument(document: ProjectDocument): ProjectDocument {
   return structuredClone(document);
 }
@@ -91,6 +100,8 @@ export class DocumentService {
   private persistenceTimer: ReturnType<typeof setTimeout> | undefined;
   private persistenceDirty = false;
   private readonly persistenceDelayMs: number;
+  private closing = false;
+  private closePromise: Promise<void> | undefined;
 
   constructor(
     private readonly repository: JsonRepository,
@@ -221,9 +232,14 @@ export class DocumentService {
     await this.persistenceQueue;
   }
 
-  async close(): Promise<void> {
-    await this.flush();
-    this.listeners.clear();
+  close(): Promise<void> {
+    this.closing = true;
+    this.closePromise ??= (async () => {
+      await this.mutationQueue;
+      await this.flush();
+      this.listeners.clear();
+    })();
+    return this.closePromise;
   }
 
   private validateAndLayout(input: ProjectDocument): ProjectDocument {
@@ -271,6 +287,9 @@ export class DocumentService {
   }
 
   private serializeMutation<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.closing) {
+      return Promise.reject(new ServiceClosingError());
+    }
     const result = this.mutationQueue.then(operation);
     this.mutationQueue = result.then(
       () => undefined,

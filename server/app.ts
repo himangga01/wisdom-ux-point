@@ -12,6 +12,7 @@ import {
   DocumentService,
   HistoryUnavailableError,
   RevisionConflictError,
+  ServiceClosingError,
 } from './documentService.js';
 
 const nodePatchSchema = z.record(z.string(), z.unknown());
@@ -73,8 +74,27 @@ const historyRequestSchema = z
 export interface CreateAppOptions {
   service: DocumentService;
   assetStore?: AssetStore;
+  sseClients?: SseClientRegistry;
   development?: boolean;
   editorOrigin?: string;
+}
+
+export class SseClientRegistry {
+  private readonly responses = new Set<express.Response>();
+
+  add(response: express.Response): () => void {
+    this.responses.add(response);
+    return () => {
+      this.responses.delete(response);
+    };
+  }
+
+  closeAll(): void {
+    for (const response of this.responses) {
+      response.end();
+    }
+    this.responses.clear();
+  }
 }
 
 function asyncRoute(
@@ -85,17 +105,45 @@ function asyncRoute(
   };
 }
 
+function isAllowedOrigin(request: express.Request, options: CreateAppOptions): boolean {
+  const origin = request.get('Origin');
+  if (origin === undefined) {
+    return true;
+  }
+
+  const host = request.get('Host');
+  if (host !== undefined && origin === `${request.protocol}://${host}`) {
+    return true;
+  }
+
+  if (!options.development || options.editorOrigin === undefined) {
+    return false;
+  }
+
+  try {
+    return origin === new URL(options.editorOrigin).origin;
+  } catch {
+    return false;
+  }
+}
+
 export function createApp(options: CreateAppOptions): express.Express {
   const app = express();
+  const sseClients = options.sseClients ?? new SseClientRegistry();
   app.disable('x-powered-by');
 
+  app.use((request, response, next) => {
+    if (!isAllowedOrigin(request, options)) {
+      response.status(403).json({ error: 'ORIGIN_FORBIDDEN' });
+      return;
+    }
+    next();
+  });
+
   if (options.development) {
-    const editorOrigin = options.editorOrigin;
     app.use(
       cors({
-        origin(origin, callback) {
-          callback(null, origin === undefined || origin === editorOrigin);
-        },
+        origin: true,
       }),
     );
   }
@@ -144,16 +192,27 @@ export function createApp(options: CreateAppOptions): express.Express {
     });
     response.flushHeaders();
 
+    const removeClient = sseClients.add(response);
     const unsubscribe = options.service.subscribe((event) => {
       response.write(`event: revision\ndata: ${JSON.stringify(event)}\n\n`);
     });
-    request.on('close', unsubscribe);
+    const cleanup = (): void => {
+      unsubscribe();
+      removeClient();
+    };
+    request.once('close', cleanup);
+    response.once('close', cleanup);
   });
 
   if (options.assetStore !== undefined) {
     const upload = multer({
       storage: multer.memoryStorage(),
-      limits: { fileSize: MAX_ASSET_BYTES },
+      limits: {
+        fileSize: MAX_ASSET_BYTES,
+        files: 1,
+        fields: 0,
+        parts: 2,
+      },
     });
 
     app.post(
@@ -208,6 +267,10 @@ export function createApp(options: CreateAppOptions): express.Express {
       });
       return;
     }
+    if (error instanceof ServiceClosingError) {
+      response.status(503).json({ error: 'SERVICE_CLOSING' });
+      return;
+    }
     if (
       error instanceof z.ZodError ||
       error instanceof CommandError ||
@@ -229,8 +292,12 @@ export function createApp(options: CreateAppOptions): express.Express {
       response.status(status).json({ error: error.code, message: error.message });
       return;
     }
-    if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
-      response.status(413).json({ error: 'ASSET_TOO_LARGE' });
+    if (error instanceof multer.MulterError) {
+      if (error.code === 'LIMIT_FILE_SIZE') {
+        response.status(413).json({ error: 'ASSET_TOO_LARGE' });
+      } else {
+        response.status(400).json({ error: 'INVALID_MULTIPART' });
+      }
       return;
     }
     response.status(500).json({ error: 'INTERNAL_ERROR' });

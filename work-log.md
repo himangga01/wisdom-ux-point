@@ -9,3 +9,4 @@
 - `.fig/.jam/.deck` 직접 파싱 대신 공식 REST render import와 SVG/PNG/JPG 교환을 채택했다.
 - Task 3 Local Document Service를 테스트 우선으로 구현했다. 원자적 JSON/backup 복구, 직렬화된 revision 명령과 undo/redo, Auto Layout 사전 검증, SSE, 개발 origin 제한, SHA-256 asset 저장·SVG 정제·10MB 제한, `127.0.0.1` 전용 entry를 추가했다.
 - Task 3 검증에서 모델·서버 집중 테스트 89개, 앱 TypeScript 검사, 서버 TypeScript 검사를 통과했다.
+- Task 3 review 후속으로 queued mutation 종료 경쟁, active SSE shutdown, origin 사전 차단, multipart 제한, CSS escape SVG URL 정제, repository corruption/operational error 분리를 실패 테스트로 재현하고 보강했다.
