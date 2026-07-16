@@ -1,0 +1,157 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { Canvas } from '../../src/editor/Canvas.js';
+import { resetEditorStore, useEditorStore } from '../../src/editor/store.js';
+import { fixtureApi, rectDocument, rendererDocument } from './fixtures.js';
+
+afterEach(() => {
+  cleanup();
+  resetEditorStore();
+});
+
+function renderCanvas(document = rectDocument()) {
+  const api = fixtureApi(document);
+  render(
+    <Canvas
+      api={api}
+      document={document}
+      pageId="page-1"
+      onMutationError={vi.fn()}
+    />,
+  );
+  return api;
+}
+
+describe('SVG canvas', () => {
+  it('commits one transform command after a complete drag gesture', () => {
+    const api = renderCanvas();
+    const node = screen.getByTestId('node-rect-1');
+    const canvas = screen.getByLabelText('디자인 캔버스');
+
+    fireEvent.pointerDown(node, { clientX: 10, clientY: 10, button: 0 });
+    fireEvent.pointerMove(canvas, { clientX: 40, clientY: 25, buttons: 1 });
+    fireEvent.pointerMove(canvas, { clientX: 70, clientY: 40, buttons: 1 });
+
+    expect(api.execute).not.toHaveBeenCalled();
+    expect(screen.getByTestId('node-rect-1')).toHaveAttribute(
+      'transform',
+      expect.stringContaining('translate(60 30)'),
+    );
+
+    fireEvent.pointerUp(canvas, { clientX: 70, clientY: 40, button: 0 });
+
+    expect(api.execute).toHaveBeenCalledTimes(1);
+    expect(api.execute).toHaveBeenCalledWith(
+      { type: 'updateNode', nodeId: 'rect-1', patch: { x: 60, y: 30 } },
+      0,
+    );
+  });
+
+  it('selects one node and adds or removes nodes with Shift', () => {
+    renderCanvas(rendererDocument());
+    const canvas = screen.getByLabelText('디자인 캔버스');
+
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), { clientX: 10, clientY: 10 });
+    fireEvent.pointerUp(canvas, { clientX: 10, clientY: 10 });
+    fireEvent.pointerDown(screen.getByTestId('node-image-1'), {
+      clientX: 20,
+      clientY: 20,
+      shiftKey: true,
+    });
+    fireEvent.pointerUp(canvas, { clientX: 20, clientY: 20, shiftKey: true });
+
+    expect(useEditorStore.getState().selectedIds).toEqual(['rect-1', 'image-1']);
+
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), {
+      clientX: 10,
+      clientY: 10,
+      shiftKey: true,
+    });
+    fireEvent.pointerUp(canvas, { clientX: 10, clientY: 10, shiftKey: true });
+    expect(useEditorStore.getState().selectedIds).toEqual(['image-1']);
+  });
+
+  it('does not render hidden nodes or interact with locked nodes', () => {
+    const api = renderCanvas(rendererDocument());
+    const canvas = screen.getByLabelText('디자인 캔버스');
+
+    expect(screen.queryByTestId('node-hidden-1')).not.toBeInTheDocument();
+    fireEvent.pointerDown(screen.getByTestId('node-locked-1'), {
+      clientX: 30,
+      clientY: 30,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 90, clientY: 90 });
+    fireEvent.pointerUp(canvas, { clientX: 90, clientY: 90 });
+
+    expect(useEditorStore.getState().selectedIds).toEqual([]);
+    expect(api.execute).not.toHaveBeenCalled();
+  });
+
+  it('renders nested clipping, asset images, and resolved component overrides', () => {
+    renderCanvas(rendererDocument());
+
+    expect(document.querySelectorAll('clipPath')).toHaveLength(2);
+    expect(screen.getByText('인스턴스 제목')).toBeInTheDocument();
+    expect(screen.getByTestId('node-image-1').querySelector('image')).toHaveAttribute(
+      'href',
+      '/api/assets/asset-1',
+    );
+
+    fireEvent.pointerDown(screen.getByText('인스턴스 제목'), { clientX: 20, clientY: 20 });
+    expect(useEditorStore.getState().selectedIds).toEqual(['instance-1']);
+  });
+
+  it('shows eight handles and commits one resize command on pointer up', () => {
+    const api = renderCanvas();
+    const canvas = screen.getByLabelText('디자인 캔버스');
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), { clientX: 0, clientY: 0 });
+    fireEvent.pointerUp(canvas, { clientX: 0, clientY: 0 });
+
+    expect(screen.getAllByTestId(/^resize-handle-/)).toHaveLength(8);
+    fireEvent.pointerDown(screen.getByTestId('resize-handle-se'), {
+      clientX: 120,
+      clientY: 80,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 150, clientY: 100 });
+    expect(api.execute).not.toHaveBeenCalled();
+    fireEvent.pointerUp(canvas, { clientX: 150, clientY: 100 });
+
+    expect(api.execute).toHaveBeenCalledTimes(1);
+    expect(api.execute).toHaveBeenCalledWith(
+      {
+        type: 'updateNode',
+        nodeId: 'rect-1',
+        patch: { x: 0, y: 0, width: 150, height: 100 },
+      },
+      0,
+    );
+  });
+
+  it('zooms around the pointer and pans with the middle mouse button', () => {
+    renderCanvas();
+    const canvas = screen.getByLabelText('디자인 캔버스');
+    const before = useEditorStore.getState().viewport;
+    const worldX = (200 - before.x) / before.zoom;
+    const worldY = (150 - before.y) / before.zoom;
+
+    fireEvent.wheel(canvas, { clientX: 200, clientY: 150, deltaY: -100 });
+    const zoomed = useEditorStore.getState().viewport;
+    expect(zoomed.zoom).toBeGreaterThan(before.zoom);
+    expect((200 - zoomed.x) / zoomed.zoom).toBeCloseTo(worldX);
+    expect((150 - zoomed.y) / zoomed.zoom).toBeCloseTo(worldY);
+
+    fireEvent.pointerDown(canvas, { clientX: 100, clientY: 80, button: 1 });
+    fireEvent.pointerMove(canvas, { clientX: 150, clientY: 120, buttons: 4 });
+    fireEvent.pointerUp(canvas, { clientX: 150, clientY: 120, button: 1 });
+
+    expect(useEditorStore.getState().viewport).toMatchObject({
+      x: zoomed.x + 50,
+      y: zoomed.y + 40,
+      zoom: zoomed.zoom,
+    });
+  });
+});

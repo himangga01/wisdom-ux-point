@@ -1,0 +1,207 @@
+import { vi } from 'vitest';
+
+import type { ApiClient, RevisionEvent } from '../../src/editor/api.js';
+import type {
+  ComponentNode,
+  DocumentCommand,
+  FrameNode,
+  ImageNode,
+  InstanceNode,
+  ProjectDocument,
+  RectNode,
+  TextNode,
+} from '../../src/model/types.js';
+
+function baseNode(id: string, name: string, parentId: string | null) {
+  return {
+    id,
+    name,
+    parentId,
+    children: [] as string[],
+    x: 0,
+    y: 0,
+    width: 120,
+    height: 80,
+    rotation: 0,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    fill: '#6c5ce7',
+    stroke: '#a29bfe',
+    strokeWidth: 1,
+    cornerRadius: 8,
+    horizontalSizing: 'fixed' as const,
+    verticalSizing: 'fixed' as const,
+  };
+}
+
+export function rectDocument(): ProjectDocument {
+  const frame: FrameNode = {
+    ...baseNode('frame-1', '모바일 앱', null),
+    type: 'frame',
+    children: ['rect-1'],
+    x: 80,
+    y: 60,
+    width: 390,
+    height: 844,
+    fill: '#ffffff',
+    stroke: '#dfe6e9',
+    cornerRadius: 24,
+    autoLayout: null,
+    clipContent: true,
+  };
+  const rect: RectNode = {
+    ...baseNode('rect-1', 'Rectangle', frame.id),
+    type: 'rect',
+  };
+
+  return {
+    schemaVersion: 1,
+    id: 'document-editor-test',
+    name: '테스트 문서',
+    revision: 0,
+    pageOrder: ['page-1'],
+    pages: {
+      'page-1': { id: 'page-1', name: '모바일 앱', rootIds: [frame.id] },
+    },
+    nodes: { [frame.id]: frame, [rect.id]: rect },
+    assets: {},
+  };
+}
+
+export function rendererDocument(): ProjectDocument {
+  const document = rectDocument();
+  const frame = document.nodes['frame-1'] as FrameNode;
+  frame.children = [
+    'rect-1',
+    'hidden-1',
+    'locked-1',
+    'nested-frame',
+    'image-1',
+    'instance-1',
+  ];
+
+  const hidden: RectNode = {
+    ...baseNode('hidden-1', '숨긴 레이어', frame.id),
+    type: 'rect',
+    x: 20,
+    y: 120,
+    visible: false,
+  };
+  const locked: RectNode = {
+    ...baseNode('locked-1', '잠긴 레이어', frame.id),
+    type: 'rect',
+    x: 20,
+    y: 220,
+    locked: true,
+  };
+  const image: ImageNode = {
+    ...baseNode('image-1', '사진', frame.id),
+    type: 'image',
+    x: 20,
+    y: 320,
+    assetId: 'asset-1',
+    fit: 'crop',
+  };
+  const nestedFrame: FrameNode = {
+    ...baseNode('nested-frame', '중첩 프레임', frame.id),
+    type: 'frame',
+    children: ['nested-child'],
+    x: 20,
+    y: 430,
+    width: 180,
+    height: 140,
+    autoLayout: null,
+    clipContent: true,
+  };
+  const nestedChild: RectNode = {
+    ...baseNode('nested-child', '중첩 사각형', nestedFrame.id),
+    type: 'rect',
+    x: 120,
+    y: 80,
+  };
+  const component: ComponentNode = {
+    ...baseNode('component-1', '카드', null),
+    type: 'component',
+    children: ['component-label'],
+    componentKey: 'card',
+    autoLayout: null,
+    clipContent: true,
+  };
+  const label: TextNode = {
+    ...baseNode('component-label', '카드 제목', component.id),
+    type: 'text',
+    width: 100,
+    height: 24,
+    text: '기본 제목',
+    fontFamily: 'Inter',
+    fontSize: 16,
+    fontWeight: 600,
+    lineHeight: 24,
+    textAlign: 'left',
+  };
+  const instance: InstanceNode = {
+    ...baseNode('instance-1', '카드 인스턴스', frame.id),
+    type: 'instance',
+    x: 170,
+    y: 320,
+    componentId: component.id,
+    overrides: { 'component-label': { text: '인스턴스 제목' } },
+  };
+
+  document.nodes[hidden.id] = hidden;
+  document.nodes[locked.id] = locked;
+  document.nodes[image.id] = image;
+  document.nodes[nestedFrame.id] = nestedFrame;
+  document.nodes[nestedChild.id] = nestedChild;
+  document.nodes[component.id] = component;
+  document.nodes[label.id] = label;
+  document.nodes[instance.id] = instance;
+  document.assets['asset-1'] = {
+    id: 'asset-1',
+    mimeType: 'image/png',
+    size: 4,
+    relativePath: 'assets/asset-1.png',
+  };
+  return document;
+}
+
+export interface FixtureApi extends ApiClient {
+  getDocument: ReturnType<typeof vi.fn<ApiClient['getDocument']>>;
+  execute: ReturnType<typeof vi.fn<ApiClient['execute']>>;
+  undo: ReturnType<typeof vi.fn<ApiClient['undo']>>;
+  redo: ReturnType<typeof vi.fn<ApiClient['redo']>>;
+  emitRevision(event?: RevisionEvent): void;
+}
+
+export function fixtureApi(initial = rectDocument()): FixtureApi {
+  let document = structuredClone(initial);
+  const listeners = new Set<(event: RevisionEvent) => void>();
+  const api: FixtureApi = {
+    getDocument: vi.fn(async () => structuredClone(document)),
+    execute: vi.fn(async (_command: DocumentCommand) => ({
+      revision: document.revision + 1,
+      changedNodeIds: [],
+      document: { ...structuredClone(document), revision: document.revision + 1 },
+    })),
+    undo: vi.fn(async () => ({
+      revision: document.revision + 1,
+      changedNodeIds: [],
+      document: { ...structuredClone(document), revision: document.revision + 1 },
+    })),
+    redo: vi.fn(async () => ({
+      revision: document.revision + 1,
+      changedNodeIds: [],
+      document: { ...structuredClone(document), revision: document.revision + 1 },
+    })),
+    subscribeRevisions: vi.fn((listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    }),
+    emitRevision(event = { revision: document.revision + 1, changedNodeIds: [] }) {
+      document = { ...document, revision: event.revision };
+      listeners.forEach((listener) => listener(event));
+    },
+  };
+  return api;
+}

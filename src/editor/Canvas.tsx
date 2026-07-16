@@ -1,0 +1,350 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  type PointerEvent as ReactPointerEvent,
+  type WheelEvent as ReactWheelEvent,
+} from 'react';
+
+import { resolveNode } from '../model/components.js';
+import type { ProjectDocument, SceneNode } from '../model/types.js';
+import type { ApiClient } from './api.js';
+import { NodeView } from './NodeView.js';
+import {
+  SelectionOverlay,
+  type ResizeHandle,
+  type SelectionGeometry,
+} from './SelectionOverlay.js';
+import { useEditorStore, type TransformPreview, type Viewport } from './store.js';
+
+export interface CanvasProps {
+  api: ApiClient;
+  document: ProjectDocument;
+  pageId: string;
+  onMutationError(error: unknown): void;
+}
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+type Gesture =
+  | {
+      kind: 'drag';
+      nodeId: string;
+      start: Point;
+      origin: TransformPreview;
+      zoom: number;
+    }
+  | {
+      kind: 'resize';
+      nodeId: string;
+      handle: ResizeHandle;
+      start: Point;
+      origin: TransformPreview;
+      zoom: number;
+    }
+  | {
+      kind: 'pan';
+      start: Point;
+      origin: Viewport;
+    };
+
+function previewFor(node: SceneNode): TransformPreview {
+  return {
+    nodeId: node.id,
+    x: node.x,
+    y: node.y,
+    width: node.width,
+    height: node.height,
+  };
+}
+
+function worldGeometry(
+  document: ProjectDocument,
+  nodeId: string,
+  preview: TransformPreview | null,
+): SelectionGeometry | null {
+  const node = document.nodes[nodeId];
+  if (node === undefined) return null;
+  const geometry = preview?.nodeId === nodeId ? preview : node;
+  let x = geometry.x;
+  let y = geometry.y;
+  let parentId = node.parentId;
+  const visited = new Set<string>();
+  while (parentId !== null && !visited.has(parentId)) {
+    visited.add(parentId);
+    const parent = document.nodes[parentId];
+    if (parent === undefined) break;
+    x += parent.x;
+    y += parent.y;
+    parentId = parent.parentId;
+  }
+  return { x, y, width: geometry.width, height: geometry.height };
+}
+
+function resizedPreview(
+  origin: TransformPreview,
+  handle: ResizeHandle,
+  dx: number,
+  dy: number,
+): TransformPreview {
+  const minimum = 1;
+  let { x, y, width, height } = origin;
+  if (handle.includes('w')) {
+    width = Math.max(minimum, origin.width - dx);
+    x = origin.x + origin.width - width;
+  }
+  if (handle.includes('e')) width = Math.max(minimum, origin.width + dx);
+  if (handle.includes('n')) {
+    height = Math.max(minimum, origin.height - dy);
+    y = origin.y + origin.height - height;
+  }
+  if (handle.includes('s')) height = Math.max(minimum, origin.height + dy);
+  return { nodeId: origin.nodeId, x, y, width, height };
+}
+
+function hasTransformChanged(origin: TransformPreview, preview: TransformPreview): boolean {
+  return (
+    origin.x !== preview.x ||
+    origin.y !== preview.y ||
+    origin.width !== preview.width ||
+    origin.height !== preview.height
+  );
+}
+
+function isCanvasBackground(target: EventTarget | null, canvas: SVGSVGElement): boolean {
+  return target === canvas || (
+    target instanceof Element && target.getAttribute('data-canvas-background') === 'true'
+  );
+}
+
+export function Canvas({ api, document, pageId, onMutationError }: CanvasProps) {
+  const selectedIds = useEditorStore((state) => state.selectedIds);
+  const activeTool = useEditorStore((state) => state.activeTool);
+  const viewport = useEditorStore((state) => state.viewport);
+  const transformPreview = useEditorStore((state) => state.transformPreview);
+  const setSelectedIds = useEditorStore((state) => state.setSelectedIds);
+  const setViewport = useEditorStore((state) => state.setViewport);
+  const setTransformPreview = useEditorStore((state) => state.setTransformPreview);
+  const gesture = useRef<Gesture | null>(null);
+  const spacePressed = useRef(false);
+
+  const page = document.pages[pageId];
+  const roots = useMemo(
+    () => (page?.rootIds ?? []).map((id) => resolveNode(document, id)),
+    [document, page?.rootIds],
+  );
+  const selectedNode = selectedIds.length === 1 ? document.nodes[selectedIds[0] ?? ''] : undefined;
+  const selectionGeometry = selectedNode === undefined
+    ? null
+    : worldGeometry(document, selectedNode.id, transformPreview);
+
+  useEffect(() => {
+    const keyDown = (event: KeyboardEvent): void => {
+      if (event.code === 'Space' && !(event.target instanceof HTMLInputElement)) {
+        spacePressed.current = true;
+        event.preventDefault();
+      }
+    };
+    const keyUp = (event: KeyboardEvent): void => {
+      if (event.code === 'Space') spacePressed.current = false;
+    };
+    window.addEventListener('keydown', keyDown);
+    window.addEventListener('keyup', keyUp);
+    return () => {
+      window.removeEventListener('keydown', keyDown);
+      window.removeEventListener('keyup', keyUp);
+    };
+  }, []);
+
+  useEffect(() => {
+    const validSelection = selectedIds.filter((id) => {
+      const node = document.nodes[id];
+      return node !== undefined && node.visible && !node.locked;
+    });
+    if (validSelection.length !== selectedIds.length) setSelectedIds(validSelection);
+  }, [document, selectedIds, setSelectedIds]);
+
+  const beginNodeGesture = (
+    nodeId: string,
+    event: ReactPointerEvent<SVGGElement>,
+  ): void => {
+    if (event.button !== 0 || activeTool === 'hand' || spacePressed.current) return;
+    event.stopPropagation();
+    const node = document.nodes[nodeId];
+    if (node === undefined || !node.visible || node.locked) return;
+
+    const isSelected = selectedIds.includes(nodeId);
+    if (event.shiftKey) {
+      setSelectedIds(
+        isSelected ? selectedIds.filter((id) => id !== nodeId) : [...selectedIds, nodeId],
+      );
+      return;
+    }
+
+    setSelectedIds([nodeId]);
+    const origin = previewFor(node);
+    setTransformPreview(origin);
+    gesture.current = {
+      kind: 'drag',
+      nodeId,
+      start: { x: event.clientX, y: event.clientY },
+      origin,
+      zoom: viewport.zoom,
+    };
+  };
+
+  const beginResize = (
+    handle: ResizeHandle,
+    event: ReactPointerEvent<SVGRectElement>,
+  ): void => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (selectedNode === undefined) return;
+    const origin = previewFor(selectedNode);
+    setTransformPreview(origin);
+    gesture.current = {
+      kind: 'resize',
+      nodeId: selectedNode.id,
+      handle,
+      start: { x: event.clientX, y: event.clientY },
+      origin,
+      zoom: viewport.zoom,
+    };
+  };
+
+  const handlePointerDown = (event: ReactPointerEvent<SVGSVGElement>): void => {
+    const shouldPan = event.button === 1 || (
+      event.button === 0 && (activeTool === 'hand' || spacePressed.current)
+    );
+    if (shouldPan) {
+      event.preventDefault();
+      gesture.current = {
+        kind: 'pan',
+        start: { x: event.clientX, y: event.clientY },
+        origin: viewport,
+      };
+      return;
+    }
+    if (event.button === 0 && isCanvasBackground(event.target, event.currentTarget)) {
+      setSelectedIds([]);
+    }
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<SVGSVGElement>): void => {
+    const current = gesture.current;
+    if (current === null) return;
+    const dx = event.clientX - current.start.x;
+    const dy = event.clientY - current.start.y;
+    if (current.kind === 'pan') {
+      setViewport({
+        x: current.origin.x + dx,
+        y: current.origin.y + dy,
+        zoom: current.origin.zoom,
+      });
+      return;
+    }
+    const worldDx = dx / current.zoom;
+    const worldDy = dy / current.zoom;
+    if (current.kind === 'drag') {
+      setTransformPreview({
+        ...current.origin,
+        x: current.origin.x + worldDx,
+        y: current.origin.y + worldDy,
+      });
+      return;
+    }
+    setTransformPreview(resizedPreview(current.origin, current.handle, worldDx, worldDy));
+  };
+
+  const finishGesture = (): void => {
+    const current = gesture.current;
+    gesture.current = null;
+    if (current === null || current.kind === 'pan') return;
+    const preview = useEditorStore.getState().transformPreview;
+    setTransformPreview(null);
+    if (preview === null || !hasTransformChanged(current.origin, preview)) return;
+    const patch = current.kind === 'drag'
+      ? { x: preview.x, y: preview.y }
+      : { x: preview.x, y: preview.y, width: preview.width, height: preview.height };
+    void api.execute(
+      { type: 'updateNode', nodeId: current.nodeId, patch },
+      document.revision,
+    ).catch(onMutationError);
+  };
+
+  const cancelGesture = (): void => {
+    gesture.current = null;
+    setTransformPreview(null);
+  };
+
+  const handleWheel = (event: ReactWheelEvent<SVGSVGElement>): void => {
+    event.preventDefault();
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const pointerX = event.clientX - bounds.left;
+    const pointerY = event.clientY - bounds.top;
+    const worldX = (pointerX - viewport.x) / viewport.zoom;
+    const worldY = (pointerY - viewport.y) / viewport.zoom;
+    const zoom = Math.min(8, Math.max(0.1, viewport.zoom * Math.exp(-event.deltaY * 0.0015)));
+    setViewport({
+      x: pointerX - worldX * zoom,
+      y: pointerY - worldY * zoom,
+      zoom,
+    });
+  };
+
+  return (
+    <main className="canvas-panel">
+      <svg
+        className={`design-canvas tool-${activeTool}`}
+        aria-label="디자인 캔버스"
+        role="application"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={finishGesture}
+        onPointerCancel={cancelGesture}
+        onWheel={handleWheel}
+      >
+        <defs>
+          <pattern id="canvas-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+            <circle cx="1" cy="1" r="0.8" fill="rgba(255,255,255,.08)" />
+          </pattern>
+          <filter id="frame-shadow" x="-20%" y="-20%" width="140%" height="140%">
+            <feDropShadow dx="0" dy="16" stdDeviation="20" floodColor="#000000" floodOpacity=".28" />
+          </filter>
+        </defs>
+        <rect
+          data-canvas-background="true"
+          width="100%"
+          height="100%"
+          fill="url(#canvas-grid)"
+        />
+        <g transform={`translate(${viewport.x} ${viewport.y}) scale(${viewport.zoom})`}>
+          {roots.map((root, index) => (
+            <NodeView
+              key={root.id}
+              document={document}
+              node={root}
+              preview={transformPreview}
+              renderPath={`root-${index}`}
+              onNodePointerDown={beginNodeGesture}
+            />
+          ))}
+          {selectionGeometry !== null && selectedNode !== undefined && (
+            <SelectionOverlay
+              geometry={selectionGeometry}
+              zoom={viewport.zoom}
+              onHandlePointerDown={beginResize}
+            />
+          )}
+        </g>
+      </svg>
+      <div className="canvas-status" aria-hidden="true">
+        <span>{page?.name ?? '빈 페이지'}</span>
+        <span>{Math.round(viewport.zoom * 100)}%</span>
+      </div>
+    </main>
+  );
+}
