@@ -1,5 +1,7 @@
 # Work Log
 
+- Final Round 1 critical-review closure aligned persisted current/backup bytes with the compact 8 MiB canonical limit, bounded recovery metadata at 64 KiB with non-blocking path-free diagnostics, and closed the post-scan asset-GC/export-lease race. Focused 39 tests, the fresh default 360-test suite, typecheck, clean build, production HTTP, and real stdio MCP smokes passed.
+
 - Task 7 legacy page-root review filters lone-surrogate `rootIds` consistently in service and adapter projections, keeps projection-compatible node/asset counts, and preserves valid root order plus emoji/Korean resource URIs. Actual loopback `listResources`, focused 36 tests, all 279 tests, typecheck, production build, and real npm stdio smoke passed.
 - Task 7 final Unicode review added one shared well-formed identifier schema, rejects lone UTF-16 surrogates as MCP `INVALID_TOOL_INPUT` or HTTP `COMMAND_VALIDATION_ERROR` before commit, preserves emoji/Korean/opaque ID round-trip, and skips malformed legacy list entries without aborting all MCP resources. Focused 78 tests, all 277 tests, typecheck, build, and real npm stdio smoke passed.
 - Task 7 final re-review closed listed `%xx`/dot-segment/backslash ID round-trip with a canonical opaque resource codec, routed the current-document resource through the typed 8 MiB MCP projection boundary, and made dry-run use the same bounded changed-ID metadata as commit. Real loopback regressions, all 269 tests, typecheck, production build, and npm stdio smoke passed.

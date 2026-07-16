@@ -551,7 +551,14 @@ export class AssetStore {
         }
         if (activeStageIds.has(assetId)) continue;
         try {
-          await unlink(join(this.assetDirectory, entry.name));
+          const assetPath = join(this.assetDirectory, entry.name);
+          const metadata = await stat(assetPath);
+          if (!metadata.isFile()) continue;
+          if ((this.useLeases.get(assetId) ?? 0) > 0) {
+            this.deferredGarbage.add(assetId);
+            continue;
+          }
+          await unlink(assetPath);
           this.deferredGarbage.delete(assetId);
           removed += 1;
         } catch (error) {

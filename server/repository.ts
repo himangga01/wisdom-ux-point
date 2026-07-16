@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { validateInvariants } from '../src/model/invariants.js';
@@ -9,6 +9,7 @@ import type { ProjectDocument } from '../src/model/types.js';
 import { assertDocumentLimits, MAX_SERIALIZED_DOCUMENT_BYTES } from './limits.js';
 
 export const MAX_PERSISTED_DOCUMENT_BYTES = MAX_SERIALIZED_DOCUMENT_BYTES + 4 * 1024 * 1024;
+export const MAX_RECOVERY_METADATA_BYTES = 64 * 1024;
 
 export class RepositoryError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -32,6 +33,7 @@ export type RecoveryState =
 export interface RepositoryRecoveryStatus {
   state: RecoveryState;
   message: string;
+  diagnostic?: 'recovery-metadata-ignored';
   quarantinedFile?: string;
   quarantinedFiles?: string[];
   recoveredAt?: string;
@@ -109,6 +111,30 @@ async function readValidDocument(
     throw new DocumentCorruptionError(`Document at ${path} failed validation`, {
       cause: error,
     });
+  }
+}
+
+async function readBoundedTextFile(path: string, maximumBytes: number): Promise<string> {
+  const handle = await open(path, 'r');
+  try {
+    const metadata = await handle.stat();
+    if (!metadata.isFile() || metadata.size > maximumBytes) {
+      throw new Error('Bounded metadata file is not safe to read');
+    }
+    const capacity = Math.min(metadata.size + 1, maximumBytes + 1);
+    const bytes = Buffer.allocUnsafe(capacity);
+    let offset = 0;
+    while (offset < capacity) {
+      const result = await handle.read(bytes, offset, capacity - offset, null);
+      if (result.bytesRead === 0) break;
+      offset += result.bytesRead;
+    }
+    if (offset > maximumBytes) {
+      throw new Error('Bounded metadata file exceeds its size limit');
+    }
+    return bytes.subarray(0, offset).toString('utf8');
+  } finally {
+    await handle.close();
   }
 }
 
@@ -201,7 +227,7 @@ export class JsonRepository {
   async save(inputDocument: ProjectDocument): Promise<void> {
     const document = this.validator(inputDocument);
     assertDocumentLimits(document);
-    const contents = `${JSON.stringify(document, null, 2)}\n`;
+    const contents = `${JSON.stringify(document)}\n`;
     await mkdir(this.workspaceDirectory, { recursive: true });
 
     let currentIsValid = false;
@@ -246,7 +272,7 @@ export class JsonRepository {
   }
 
   private async restoreCurrentFromBackup(document: ProjectDocument): Promise<void> {
-    const contents = `${JSON.stringify(document, null, 2)}\n`;
+    const contents = `${JSON.stringify(document)}\n`;
     await mkdir(this.workspaceDirectory, { recursive: true });
     await this.writeTemporary(this.temporaryPath, contents);
     await rm(this.documentPath, { force: true });
@@ -298,12 +324,20 @@ export class JsonRepository {
 
   private async loadPersistedRecoveryStatus(): Promise<void> {
     try {
-      const input = JSON.parse(await readFile(this.recoveryPath, 'utf8')) as unknown;
-      if (typeof input !== 'object' || input === null || !('state' in input)) return;
+      const source = await readBoundedTextFile(
+        this.recoveryPath,
+        MAX_RECOVERY_METADATA_BYTES,
+      );
+      const input = JSON.parse(source) as unknown;
+      if (typeof input !== 'object' || input === null || !('state' in input)) {
+        throw new Error('Recovery metadata has an invalid shape');
+      }
       const record = input as Record<string, unknown>;
       if (![
         'clean', 'recovered-from-backup', 'started-fresh-after-corruption',
-      ].includes(String(record.state))) return;
+      ].includes(String(record.state))) {
+        throw new Error('Recovery metadata has an invalid state');
+      }
       this.recoveryStatus = {
         state: record.state as RecoveryState,
         message: typeof record.message === 'string'
@@ -325,7 +359,11 @@ export class JsonRepository {
         ...(typeof record.recoveredAt === 'string' ? { recoveredAt: record.recoveredAt } : {}),
       };
     } catch (error) {
-      if (!isMissing(error) && !(error instanceof SyntaxError)) throw error;
+      if (isMissing(error)) return;
+      this.recoveryStatus = {
+        ...cleanRecoveryStatus,
+        diagnostic: 'recovery-metadata-ignored',
+      };
     }
   }
 }

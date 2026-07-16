@@ -57,11 +57,90 @@ function oversizedDocument(name: string) {
   return document;
 }
 
+function compactLimitDocument() {
+  const document = createDefaultDocument('Compact persistence');
+  document.pages = {};
+  document.pageOrder = [];
+  document.nodes = {};
+  for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
+    const pageId = `large-page-${pageIndex}`;
+    const rootIds: string[] = [];
+    document.pageOrder.push(pageId);
+    document.pages[pageId] = {
+      id: pageId,
+      name: pageId,
+      rootIds,
+      ...(pageIndex === 0 ? { flowStart: true } : {}),
+    };
+    for (let nodeIndex = 0; nodeIndex < 500; nodeIndex += 1) {
+      const nodeId = `large-node-${pageIndex}-${nodeIndex}`;
+      rootIds.push(nodeId);
+      document.nodes[nodeId] = {
+        ...fillRect(nodeId),
+        name: nodeId,
+        parentId: null,
+        provenance: {
+          source: 'local-asset',
+          fetchedAt: '2026-01-01T00:00:00.000Z',
+          lossWarnings: Array.from({ length: 60 }, () => 'x'),
+        },
+      };
+    }
+  }
+  return document;
+}
+
 describe('JsonRepository', () => {
   it('returns null when no document has been saved', async () => {
     const repository = new JsonRepository(await temporaryDirectory());
 
     await expect(repository.load()).resolves.toBeNull();
+  });
+
+  it('round-trips a 6 MiB canonical document in compact current and backup files', async () => {
+    const directory = await temporaryDirectory();
+    const repository = new JsonRepository(directory);
+    const document = compactLimitDocument();
+    const canonicalBytes = Buffer.byteLength(JSON.stringify(document), 'utf8');
+    expect(canonicalBytes).toBeGreaterThan(6 * 1024 * 1024);
+    expect(canonicalBytes).toBeLessThan(MAX_SERIALIZED_DOCUMENT_BYTES);
+
+    await repository.save(document);
+
+    expect((await stat(repository.documentPath)).size).toBe(canonicalBytes + 1);
+    expect((await stat(repository.backupPath)).size).toBe(canonicalBytes + 1);
+    await expect(repository.load()).resolves.toEqual(document);
+    expect(repository.getRecoveryStatus()).toMatchObject({ state: 'clean' });
+
+    const restarted = new JsonRepository(directory);
+    await expect(restarted.load()).resolves.toEqual(document);
+    expect(restarted.getRecoveryStatus()).toMatchObject({ state: 'clean' });
+  }, 15_000);
+
+  it.each([
+    ['directory', async (repository: JsonRepository) => mkdir(repository.recoveryPath)],
+    ['malformed JSON', async (repository: JsonRepository) =>
+      writeFile(repository.recoveryPath, '{not-json', 'utf8')],
+    ['oversized JSON', async (repository: JsonRepository) =>
+      writeFile(repository.recoveryPath, JSON.stringify({
+        state: 'recovered-from-backup',
+        message: 'x'.repeat(70 * 1024),
+      }), 'utf8')],
+  ])('ignores unsafe %s recovery metadata without blocking a valid document', async (_name, arrange) => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    const document = createDefaultDocument('Valid current');
+    await repository.save(document);
+    await rm(repository.recoveryPath, { recursive: true, force: true });
+    await arrange(repository);
+
+    await expect(repository.load()).resolves.toEqual(document);
+    expect(repository.getRecoveryStatus()).toMatchObject({
+      state: 'clean',
+      diagnostic: 'recovery-metadata-ignored',
+    });
+    expect(JSON.stringify(repository.getRecoveryStatus())).not.toContain(
+      repository.workspaceDirectory,
+    );
   });
 
   it('atomically reloads the last valid document from its backup', async () => {
