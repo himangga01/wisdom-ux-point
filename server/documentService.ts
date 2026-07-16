@@ -191,13 +191,37 @@ function assertMcpProjectionSize<T>(value: T): T {
   return value;
 }
 
+function isMcpIdentifier(value: string): boolean {
+  return value.length > 0 && value.length <= 256 && isWellFormedUnicode(value);
+}
+
 function assertMcpIdentifier(value: string, label: string): void {
-  if (value.length === 0 || value.length > 256 || !isWellFormedUnicode(value)) {
+  if (!isMcpIdentifier(value)) {
     throw new McpProjectionError(
       'MCP_RESPONSE_TOO_LARGE',
       `${label} is outside the MCP identifier contract`,
     );
   }
+}
+
+function normalizeMcpIdentifierList(
+  values: string[],
+  label: string,
+  max?: number,
+): string[] {
+  const normalized = values.filter((value) => {
+    if (value.length === 0 || value.length > 256) {
+      assertMcpIdentifier(value, label);
+    }
+    return isWellFormedUnicode(value);
+  });
+  if (max !== undefined && normalized.length > max) {
+    throw new McpProjectionError(
+      'MCP_RESPONSE_TOO_LARGE',
+      `${label} exceeds the MCP item limit`,
+    );
+  }
+  return normalized;
 }
 
 function assertMcpIdentifierList(values: string[], label: string, max?: number): void {
@@ -330,19 +354,19 @@ export class DocumentService {
       revision: this.document.revision,
       schemaVersion: this.document.schemaVersion,
       pageCount: this.document.pageOrder.length,
-      nodeCount: Object.keys(this.document.nodes).length,
-      assetCount: Object.keys(this.document.assets).length,
+      nodeCount: Object.keys(this.document.nodes).filter(isMcpIdentifier).length,
+      assetCount: Object.keys(this.document.assets).filter(isMcpIdentifier).length,
       pages: this.document.pageOrder.map((pageId) => {
         const page = this.document.pages[pageId];
         if (page === undefined) {
           throw new McpProjectionError('MCP_RESOURCE_NOT_FOUND', `Page ${pageId} was not found`);
         }
         assertMcpIdentifier(page.id, 'Page ID');
-        assertMcpIdentifierList(page.rootIds, 'Page root ID');
+        const rootIds = normalizeMcpIdentifierList(page.rootIds, 'Page root ID');
         return {
           id: page.id,
           name: page.name,
-          rootIds: [...page.rootIds],
+          rootIds,
           flowStart: page.flowStart === true,
         };
       }),
@@ -409,7 +433,11 @@ export class DocumentService {
       throw new McpProjectionError('MCP_RESOURCE_NOT_FOUND', `Page ${pageId} was not found`);
     }
     assertMcpIdentifier(page.id, 'Page ID');
-    assertMcpIdentifierList(page.rootIds, 'Page root ID', MAX_MCP_PROJECTED_NODES);
+    const rootIds = normalizeMcpIdentifierList(
+      page.rootIds,
+      'Page root ID',
+      MAX_MCP_PROJECTED_NODES,
+    );
     const nodeIds = [...reachableNodeIds(this.document, pageId)];
     if (nodeIds.length > MAX_MCP_PROJECTED_NODES) {
       throw new McpProjectionError(
@@ -419,7 +447,7 @@ export class DocumentService {
     }
     return assertMcpProjectionSize({
       revision: this.document.revision,
-      page: structuredClone(page),
+      page: { ...structuredClone(page), rootIds },
       nodes: nodeIds.flatMap((nodeId) => {
         const node = this.document.nodes[nodeId];
         return node === undefined ? [] : [structuredClone(node)];

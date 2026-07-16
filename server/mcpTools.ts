@@ -28,6 +28,7 @@ const MAX_BINARY_RESPONSE_BYTES = 50 * 1024 * 1024;
 const MAX_IDEMPOTENCY_ENTRIES = 1_000;
 
 const identifierSchema = documentIdentifierSchema.max(256);
+const listableIdentifierSchema = z.string().min(1).max(256);
 export const getDocumentSummaryInputSchema = z.object({}).strict();
 export const listNodesInputSchema = z.object({
   pageId: identifierSchema.optional(),
@@ -77,17 +78,17 @@ const documentSummarySchema = z.object({
   pages: z.array(z.object({
     id: identifierSchema,
     name: z.string(),
-    rootIds: z.array(identifierSchema),
+    rootIds: z.array(listableIdentifierSchema),
     flowStart: z.boolean(),
   }).strict()),
 }).strict();
 
 const listableNodeSchema = z.object({
-  id: z.string().min(1).max(256),
+  id: listableIdentifierSchema,
   type: z.enum(['frame', 'rect', 'ellipse', 'text', 'image', 'svg', 'component', 'instance']),
   name: z.string().max(1_024),
-  parentId: z.string().min(1).max(256).nullable(),
-  children: z.array(z.string().min(1).max(256)).max(500),
+  parentId: listableIdentifierSchema.nullable(),
+  children: z.array(listableIdentifierSchema).max(500),
   x: z.number().finite(),
   y: z.number().finite(),
   width: z.number().finite().nonnegative(),
@@ -472,11 +473,18 @@ export function createMcpTools(client: LocalServiceClient): McpTools {
 
     async getDocumentSummary(input) {
       parseInput(getDocumentSummaryInputSchema, input);
-      return parseServiceResponse(
+      const result = parseServiceResponse(
         documentSummarySchema,
         await client.get('/api/mcp/summary'),
         'document summary',
       );
+      return {
+        ...result,
+        pages: result.pages.map((page) => ({
+          ...page,
+          rootIds: page.rootIds.filter(isWellFormedUnicode),
+        })),
+      };
     },
 
     async listNodes(input) {

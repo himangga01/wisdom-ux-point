@@ -222,6 +222,19 @@ function clientFor(document = createDefaultDocument('MCP 테스트')): LocalServ
 }
 
 describe('LocalFrame MCP tools', () => {
+  it('normalizes malformed legacy page roots in a compact summary response', async () => {
+    const document = createDefaultDocument('Legacy summary roots');
+    const invalidRoot = 'legacy-root-\uD800';
+    document.pages['page-product']!.rootIds.push(invalidRoot);
+
+    const result = await createMcpTools(clientFor(document)).getDocumentSummary({});
+
+    expect(result.pages.find((page) => page.id === 'page-product')?.rootIds).toEqual([
+      'frame-product',
+    ]);
+    expect(result.nodeCount).toBe(2);
+  });
+
   it.each(['\uD800', '\uDC00'])(
     'rejects an isolated surrogate ID as typed tool input before HTTP',
     async (invalidId) => {
@@ -781,6 +794,51 @@ describe('HTTP Local Document Service client', () => {
 });
 
 describe('MCP protocol registration', () => {
+  it('normalizes malformed legacy page roots over real loopback without aborting resources', async () => {
+    const directory = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(directory),
+      createDefaultDocument('Legacy page roots'),
+    );
+    activeServices.push(service);
+    const legacy = service.getDocument();
+    const emojiId = 'emoji-😀';
+    const koreanId = '한글-root';
+    const invalidRoot = 'legacy-root-\uD800';
+    legacy.nodes[emojiId] = rect(emojiId);
+    legacy.nodes[koreanId] = rect(koreanId);
+    legacy.pages['page-product']!.rootIds.push(emojiId, koreanId, invalidRoot);
+    (service as unknown as { document: ProjectDocument }).document = legacy;
+    const baseUrl = await listen(createApp({ service }));
+    const server = createLocalFrameMcpServer(new HttpLocalServiceClient(baseUrl));
+    const client = new Client({ name: 'localframe-legacy-root-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const summaryResult = await client.callTool({
+        name: 'get_document_summary',
+        arguments: {},
+      });
+      expect(summaryResult.isError).not.toBe(true);
+      expect(summaryResult.structuredContent).toMatchObject({ nodeCount: 4 });
+      const productPage = (
+        summaryResult.structuredContent as { pages: Array<{ id: string; rootIds: string[] }> }
+      ).pages.find((page) => page.id === 'page-product');
+      expect(productPage?.rootIds).toEqual(['frame-product', emojiId, koreanId]);
+
+      const listed = await client.listResources();
+      expect(listed.resources.map((resource) => resource.uri)).toEqual(expect.arrayContaining([
+        `localframe://nodes/${encodeURIComponent(emojiId)}`,
+        `localframe://nodes/${encodeURIComponent(koreanId)}`,
+      ]));
+      expect(listed.resources.map((resource) => resource.name)).not.toContain(invalidRoot);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it('round-trips every listed public ID through the real loopback adapter', async () => {
     const directory = await temporaryDirectory();
     const service = new DocumentService(
