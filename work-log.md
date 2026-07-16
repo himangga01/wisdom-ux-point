@@ -7,3 +7,5 @@
 - 세 에이전트가 핵심 기능, 파일 호환성, 로컬 아키텍처를 독립 조사하고 두 차례 교차 비판했다.
 - React SVG, 독립 문서 모델, 단일 Local Document Service, stdio MCP adapter 구조를 채택했다.
 - `.fig/.jam/.deck` 직접 파싱 대신 공식 REST render import와 SVG/PNG/JPG 교환을 채택했다.
+- Task 3 Local Document Service를 테스트 우선으로 구현했다. 원자적 JSON/backup 복구, 직렬화된 revision 명령과 undo/redo, Auto Layout 사전 검증, SSE, 개발 origin 제한, SHA-256 asset 저장·SVG 정제·10MB 제한, `127.0.0.1` 전용 entry를 추가했다.
+- Task 3 검증에서 모델·서버 집중 테스트 89개, 앱 TypeScript 검사, 서버 TypeScript 검사를 통과했다.

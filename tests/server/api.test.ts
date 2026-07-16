@@ -1,0 +1,337 @@
+import { get } from 'node:http';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import request from 'supertest';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { createApp } from '../../server/app.js';
+import { DocumentService } from '../../server/documentService.js';
+import { startLocalFrameServer } from '../../server/main.js';
+import { JsonRepository } from '../../server/repository.js';
+import { createDefaultDocument } from '../../src/model/factory.js';
+import type { RectNode, UpdateNodeCommand } from '../../src/model/types.js';
+
+const temporaryDirectories: string[] = [];
+const activeServices: DocumentService[] = [];
+
+async function temporaryDirectory(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), 'localframe-api-'));
+  temporaryDirectories.push(directory);
+  return directory;
+}
+
+async function createHarness() {
+  const directory = await temporaryDirectory();
+  const repository = new JsonRepository(directory);
+  const service = new DocumentService(repository, createDefaultDocument('API 테스트'), {
+    persistenceDelayMs: 5,
+  });
+  activeServices.push(service);
+  const app = createApp({
+    service,
+    development: true,
+    editorOrigin: 'http://127.0.0.1:5173',
+  });
+  return { app, repository, service };
+}
+
+function rect(id: string): RectNode {
+  return {
+    id,
+    type: 'rect',
+    name: id,
+    parentId: 'frame-product',
+    children: [],
+    x: 0,
+    y: 0,
+    width: 100,
+    height: 100,
+    rotation: 0,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    fill: '#ffffff',
+    stroke: '#000000',
+    strokeWidth: 0,
+    cornerRadius: 0,
+    horizontalSizing: 'fixed',
+    verticalSizing: 'fixed',
+  };
+}
+
+afterEach(async () => {
+  await Promise.all(activeServices.splice(0).map((service) => service.close()));
+  await Promise.all(
+    temporaryDirectories.splice(0).map((directory) =>
+      rm(directory, { recursive: true, force: true }),
+    ),
+  );
+});
+
+describe('Local Document Service API', () => {
+  it('returns the current document', async () => {
+    const { app } = await createHarness();
+
+    const response = await request(app).get('/api/document');
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ revision: 0, name: 'API 테스트' });
+  });
+
+  it('executes one command and flushes it through the service repository', async () => {
+    const { app, repository, service } = await createHarness();
+    const command = {
+      type: 'createNode' as const,
+      pageId: 'page-product',
+      node: rect('rect-api'),
+    };
+
+    const response = await request(app)
+      .post('/api/commands')
+      .send({ expectedRevision: 0, command });
+    await service.flush();
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ revision: 1, changedNodeIds: ['rect-api'] });
+    expect(response.body.document.nodes['rect-api']).toMatchObject({ id: 'rect-api' });
+    await expect(repository.load()).resolves.toMatchObject({ revision: 1 });
+  });
+
+  it('rejects stale revisions without mutating history', async () => {
+    const { app, service } = await createHarness();
+    const command = {
+      type: 'createNode' as const,
+      pageId: 'page-product',
+      node: rect('rect-stale'),
+    };
+
+    const response = await request(app)
+      .post('/api/commands')
+      .send({ expectedRevision: 9, command });
+
+    expect(response.status).toBe(409);
+    expect(response.body).toEqual({ error: 'REVISION_CONFLICT', currentRevision: 0 });
+    expect(service.getDocument().nodes['rect-stale']).toBeUndefined();
+    expect(service.canUndo()).toBe(false);
+  });
+
+  it('serializes competing mutations so only one matching revision commits', async () => {
+    const { app, service } = await createHarness();
+
+    const responses = await Promise.all([
+      request(app).post('/api/commands').send({
+        expectedRevision: 0,
+        command: { type: 'createNode', pageId: 'page-product', node: rect('rect-first') },
+      }),
+      request(app).post('/api/commands').send({
+        expectedRevision: 0,
+        command: { type: 'createNode', pageId: 'page-product', node: rect('rect-second') },
+      }),
+    ]);
+
+    expect(responses.map(({ status }) => status).sort()).toEqual([200, 409]);
+    expect(service.getDocument().revision).toBe(1);
+    expect(
+      ['rect-first', 'rect-second'].filter((nodeId) => service.getDocument().nodes[nodeId]),
+    ).toHaveLength(1);
+  });
+
+  it('uses the same revisioned history for undo and redo', async () => {
+    const { app } = await createHarness();
+    const command: UpdateNodeCommand = {
+      type: 'updateNode',
+      nodeId: 'frame-product',
+      patch: { x: 48 },
+    };
+
+    await request(app).post('/api/commands').send({ expectedRevision: 0, command }).expect(200);
+    const undone = await request(app)
+      .post('/api/history/undo')
+      .send({ expectedRevision: 1 });
+    const redone = await request(app)
+      .post('/api/history/redo')
+      .send({ expectedRevision: 2 });
+
+    expect(undone.status).toBe(200);
+    expect(undone.body).toMatchObject({ revision: 2 });
+    expect(undone.body.document.nodes['frame-product'].x).toBe(0);
+    expect(redone.status).toBe(200);
+    expect(redone.body).toMatchObject({ revision: 3 });
+    expect(redone.body.document.nodes['frame-product'].x).toBe(48);
+  });
+
+  it('applies layout before publishing a committed document', async () => {
+    const { app } = await createHarness();
+
+    const response = await request(app)
+      .post('/api/commands')
+      .send({
+        expectedRevision: 0,
+        command: {
+          type: 'batch',
+          operations: [
+            {
+              type: 'updateNode',
+              nodeId: 'frame-product',
+              patch: {
+                autoLayout: {
+                  direction: 'horizontal',
+                  paddingTop: 10,
+                  paddingRight: 10,
+                  paddingBottom: 10,
+                  paddingLeft: 10,
+                  gap: 8,
+                  mainAxisAlignment: 'start',
+                  crossAxisAlignment: 'start',
+                },
+              },
+            },
+            {
+              type: 'createNode',
+              pageId: 'page-product',
+              node: { ...rect('rect-layout'), x: 999, y: 999 },
+            },
+          ],
+        },
+      });
+
+    expect(response.status).toBe(200);
+    expect(response.body.document.nodes['rect-layout']).toMatchObject({ x: 10, y: 10 });
+  });
+
+  it('rejects malformed command payloads without changing the document', async () => {
+    const { app, service } = await createHarness();
+
+    const response = await request(app).post('/api/commands').send({
+      expectedRevision: 0,
+      command: { type: 'updateNode', nodeId: 'frame-product', patch: { x: 'not-a-number' } },
+    });
+
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe('INVALID_REQUEST');
+    expect(service.getDocument().revision).toBe(0);
+  });
+
+  it('rejects cyclic Auto Layout before committing document or history state', async () => {
+    const { app, service } = await createHarness();
+
+    const response = await request(app)
+      .post('/api/commands')
+      .send({
+        expectedRevision: 0,
+        command: {
+          type: 'batch',
+          operations: [
+            {
+              type: 'updateNode',
+              nodeId: 'frame-product',
+              patch: {
+                horizontalSizing: 'hug',
+                autoLayout: {
+                  direction: 'horizontal',
+                  paddingTop: 0,
+                  paddingRight: 0,
+                  paddingBottom: 0,
+                  paddingLeft: 0,
+                  gap: 0,
+                  mainAxisAlignment: 'start',
+                  crossAxisAlignment: 'start',
+                },
+              },
+            },
+            {
+              type: 'createNode',
+              pageId: 'page-product',
+              node: { ...rect('rect-cyclic-layout'), horizontalSizing: 'fill' },
+            },
+          ],
+        },
+      });
+
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe('INVALID_REQUEST');
+    expect(service.getDocument()).toMatchObject({ revision: 0 });
+    expect(service.getDocument().nodes['rect-cyclic-layout']).toBeUndefined();
+    expect(service.canUndo()).toBe(false);
+  });
+
+  it('allows only the configured editor origin during development', async () => {
+    const { app } = await createHarness();
+
+    const allowed = await request(app)
+      .get('/api/document')
+      .set('Origin', 'http://127.0.0.1:5173');
+    const denied = await request(app)
+      .get('/api/document')
+      .set('Origin', 'http://malicious.example');
+
+    expect(allowed.headers['access-control-allow-origin']).toBe('http://127.0.0.1:5173');
+    expect(denied.headers['access-control-allow-origin']).toBeUndefined();
+  });
+
+  it('streams revision events over SSE after a committed mutation', async () => {
+    const { app, service } = await createHarness();
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => server.once('listening', resolve));
+    const address = server.address();
+    if (address === null || typeof address === 'string') {
+      throw new Error('Expected a TCP test server address');
+    }
+
+    let connected!: () => void;
+    const connectionReady = new Promise<void>((resolve) => {
+      connected = resolve;
+    });
+    const eventText = new Promise<string>((resolve, reject) => {
+      const clientRequest = get(
+        `http://127.0.0.1:${address.port}/api/events`,
+        (response) => {
+          connected();
+          if (response.statusCode !== 200) {
+            reject(new Error(`Expected SSE status 200, received ${response.statusCode}`));
+            clientRequest.destroy();
+            return;
+          }
+          response.setEncoding('utf8');
+          let source = '';
+          response.on('data', (chunk: string) => {
+            source += chunk;
+            if (source.includes('\n\n')) {
+              resolve(source);
+              clientRequest.destroy();
+            }
+          });
+          response.on('error', reject);
+        },
+      );
+      clientRequest.on('error', reject);
+    });
+
+    await connectionReady;
+    await service.execute(
+      { type: 'updateNode', nodeId: 'frame-product', patch: { x: 24 } },
+      0,
+    );
+
+    await expect(eventText).resolves.toContain('event: revision\ndata: {"revision":1');
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error === undefined ? resolve() : reject(error))),
+    );
+  });
+
+  it('starts the local entry point on IPv4 loopback and creates workspace directories', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const running = await startLocalFrameServer({ workspaceDirectory, port: 0 });
+    try {
+      const address = running.server.address();
+      expect(address).toMatchObject({ address: '127.0.0.1' });
+      await expect(stat(join(workspaceDirectory, 'assets'))).resolves.toMatchObject({});
+      await expect(stat(join(workspaceDirectory, 'exports'))).resolves.toMatchObject({});
+      await expect(running.repository.load()).resolves.toMatchObject({ revision: 0 });
+    } finally {
+      await running.close();
+    }
+  });
+});

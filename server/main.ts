@@ -1,0 +1,117 @@
+import { mkdir } from 'node:fs/promises';
+import type { Server } from 'node:http';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+import { createApp } from './app.js';
+import { AssetStore } from './assets.js';
+import { DocumentService } from './documentService.js';
+import { JsonRepository } from './repository.js';
+
+export const LOOPBACK_HOST = '127.0.0.1';
+export const DEFAULT_PORT = 4310;
+
+export interface StartLocalFrameServerOptions {
+  workspaceDirectory?: string;
+  port?: number;
+  development?: boolean;
+  editorOrigin?: string;
+}
+
+export interface RunningLocalFrameServer {
+  server: Server;
+  service: DocumentService;
+  repository: JsonRepository;
+  assetStore: AssetStore;
+  close(): Promise<void>;
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolveClose, reject) => {
+    server.close((error) => {
+      if (error === undefined) {
+        resolveClose();
+      } else {
+        reject(error);
+      }
+    });
+  });
+}
+
+export async function startLocalFrameServer(
+  options: StartLocalFrameServerOptions = {},
+): Promise<RunningLocalFrameServer> {
+  const workspaceDirectory = resolve(
+    options.workspaceDirectory ?? resolve(process.cwd(), 'workspace-data'),
+  );
+  await Promise.all([
+    mkdir(resolve(workspaceDirectory, 'assets'), { recursive: true }),
+    mkdir(resolve(workspaceDirectory, 'exports'), { recursive: true }),
+  ]);
+
+  const repository = new JsonRepository(workspaceDirectory);
+  const service = await DocumentService.open(repository);
+  const assetStore = new AssetStore(workspaceDirectory);
+  const app = createApp({
+    service,
+    assetStore,
+    development: options.development ?? process.env.NODE_ENV !== 'production',
+    editorOrigin: options.editorOrigin ?? 'http://127.0.0.1:5173',
+  });
+  const server = app.listen(options.port ?? DEFAULT_PORT, LOOPBACK_HOST);
+
+  try {
+    await new Promise<void>((resolveListening, reject) => {
+      server.once('listening', resolveListening);
+      server.once('error', reject);
+    });
+  } catch (error) {
+    await service.close();
+    throw error;
+  }
+
+  let closed = false;
+  return {
+    server,
+    service,
+    repository,
+    assetStore,
+    async close() {
+      if (closed) return;
+      closed = true;
+      await closeServer(server);
+      await service.close();
+    },
+  };
+}
+
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  return entry !== undefined && import.meta.url === pathToFileURL(resolve(entry)).href;
+}
+
+if (isDirectExecution()) {
+  void startLocalFrameServer()
+    .then((running) => {
+      process.stderr.write(
+        `LocalFrame service listening at http://${LOOPBACK_HOST}:${DEFAULT_PORT}\n`,
+      );
+      const shutdown = (): void => {
+        void running.close().then(
+          () => {
+            process.exitCode = 0;
+          },
+          (error: unknown) => {
+            process.stderr.write(`LocalFrame shutdown failed: ${String(error)}\n`);
+            process.exitCode = 1;
+          },
+        );
+      };
+      process.once('SIGINT', shutdown);
+      process.once('SIGTERM', shutdown);
+    })
+    .catch((error: unknown) => {
+      process.stderr.write(`LocalFrame startup failed: ${String(error)}\n`);
+      process.exitCode = 1;
+    });
+}
