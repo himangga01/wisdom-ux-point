@@ -1204,6 +1204,159 @@ describe('Local Document Service API', () => {
     }
   }, 20_000);
 
+  it('bounds a gated lease cleanup phase and retries it after garbage collection settles', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const running = await startLocalFrameServer({
+      workspaceDirectory,
+      port: 0,
+      shutdownTimeoutMs: 50,
+    });
+    const asset = await running.assetStore.put(pngBytes, 'image/png');
+    const release = await running.assetStore.leaseAssets([asset.id]);
+    const originalCollect = running.assetStore.collectGarbage.bind(running.assetStore);
+    let markCleanupStarted!: () => void;
+    let releaseCleanup!: () => void;
+    const cleanupStarted = new Promise<void>((resolve) => { markCleanupStarted = resolve; });
+    const cleanupGate = new Promise<void>((resolve) => { releaseCleanup = resolve; });
+    const collect = vi.spyOn(running.assetStore, 'collectGarbage').mockImplementation(async (
+      retainedAssetIds,
+    ) => {
+      markCleanupStarted();
+      await cleanupGate;
+      return originalCollect(retainedAssetIds);
+    });
+    await release();
+    await cleanupStarted;
+
+    const firstClose = running.close();
+    expect(running.close()).toBe(firstClose);
+    const firstOutcome = await Promise.race([
+      firstClose.then(
+        () => ({ state: 'resolved' as const }),
+        (error: unknown) => ({ state: 'rejected' as const, error }),
+      ),
+      new Promise<{ state: 'hung' }>((resolve) =>
+        setTimeout(() => resolve({ state: 'hung' }), 500)),
+    ]);
+    try {
+      expect(firstOutcome).toMatchObject({
+        state: 'rejected',
+        error: { code: 'SERVER_SHUTDOWN_TIMEOUT', phase: 'asset-cleanup' },
+      });
+      expect(running.server.listening).toBe(false);
+
+      releaseCleanup();
+      await running.assetStore.waitForLeaseCleanup();
+      const retryClose = running.close();
+      expect(retryClose).not.toBe(firstClose);
+      expect(running.close()).toBe(retryClose);
+      await expect(retryClose).resolves.toBeUndefined();
+      await expect(running.assetStore.read(asset.id)).rejects.toMatchObject({
+        code: 'ASSET_NOT_FOUND',
+      });
+    } finally {
+      releaseCleanup();
+      await firstClose.catch(() => undefined);
+      await running.close().catch(() => undefined);
+      collect.mockRestore();
+    }
+  });
+
+  it('bounds a gated service close phase and retries the same underlying close after it settles', async () => {
+    const running = await startLocalFrameServer({
+      workspaceDirectory: await temporaryDirectory(),
+      port: 0,
+      shutdownTimeoutMs: 50,
+    });
+    const originalClose = running.service.close.bind(running.service);
+    let markServiceCloseStarted!: () => void;
+    let releaseServiceClose!: () => void;
+    const serviceCloseStarted = new Promise<void>((resolve) => {
+      markServiceCloseStarted = resolve;
+    });
+    const serviceCloseGate = new Promise<void>((resolve) => {
+      releaseServiceClose = resolve;
+    });
+    const serviceClose = vi.spyOn(running.service, 'close').mockImplementation(async () => {
+      markServiceCloseStarted();
+      await serviceCloseGate;
+      await originalClose();
+    });
+
+    const firstClose = running.close();
+    expect(running.close()).toBe(firstClose);
+    await serviceCloseStarted;
+    const firstOutcome = await Promise.race([
+      firstClose.then(
+        () => ({ state: 'resolved' as const }),
+        (error: unknown) => ({ state: 'rejected' as const, error }),
+      ),
+      new Promise<{ state: 'hung' }>((resolve) =>
+        setTimeout(() => resolve({ state: 'hung' }), 500)),
+    ]);
+    try {
+      expect(firstOutcome).toMatchObject({
+        state: 'rejected',
+        error: { code: 'SERVER_SHUTDOWN_TIMEOUT', phase: 'service-close' },
+      });
+      expect(running.server.listening).toBe(false);
+
+      releaseServiceClose();
+      await originalClose();
+      const retryClose = running.close();
+      expect(retryClose).not.toBe(firstClose);
+      expect(running.close()).toBe(retryClose);
+      await expect(retryClose).resolves.toBeUndefined();
+    } finally {
+      releaseServiceClose();
+      await firstClose.catch(() => undefined);
+      await running.close().catch(() => undefined);
+      serviceClose.mockRestore();
+    }
+  });
+
+  it('contains a late service-close rejection after timeout and permits a clean retry', async () => {
+    const running = await startLocalFrameServer({
+      workspaceDirectory: await temporaryDirectory(),
+      port: 0,
+      shutdownTimeoutMs: 50,
+    });
+    const originalClose = running.service.close.bind(running.service);
+    let releaseLateClose!: () => void;
+    const lateCloseGate = new Promise<void>((resolve) => { releaseLateClose = resolve; });
+    let attempts = 0;
+    const serviceClose = vi.spyOn(running.service, 'close').mockImplementation(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        await lateCloseGate;
+        throw new Error('injected late service close rejection');
+      }
+      await originalClose();
+    });
+
+    const firstClose = running.close();
+    await expect(firstClose).rejects.toMatchObject({
+      code: 'SERVER_SHUTDOWN_TIMEOUT',
+      phase: 'service-close',
+    });
+    try {
+      releaseLateClose();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const retryClose = running.close();
+      expect(retryClose).not.toBe(firstClose);
+      await expect(retryClose).resolves.toBeUndefined();
+      expect(attempts).toBe(2);
+    } finally {
+      releaseLateClose();
+      await firstClose.catch(() => undefined);
+      await running.close().catch(() => undefined);
+      serviceClose.mockRestore();
+    }
+  });
+
   it('serves the production editor and never falls back over unknown API routes', async () => {
     const { service } = await createHarness();
     const staticDirectory = await temporaryDirectory();

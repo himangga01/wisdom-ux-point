@@ -1,6 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 
 import { AsyncRequestRegistry, createApp, SseClientRegistry } from './app.js';
@@ -17,8 +18,11 @@ export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
 export class ServerShutdownTimeoutError extends Error {
   readonly code = 'SERVER_SHUTDOWN_TIMEOUT';
 
-  constructor(readonly timeoutMs: number) {
-    super(`LocalFrame HTTP shutdown exceeded ${timeoutMs} ms and forced active connections closed.`);
+  constructor(
+    readonly timeoutMs: number,
+    readonly phase = 'http-connections',
+  ) {
+    super(`LocalFrame shutdown phase ${phase} exceeded the ${timeoutMs} ms attempt budget.`);
     this.name = 'ServerShutdownTimeoutError';
   }
 }
@@ -52,22 +56,58 @@ function closeServer(server: Server, timeoutMs: number): Promise<void> {
       if (error === undefined) resolveClose();
       else reject(error);
     };
+    const cleanupReserveMs = Math.max(10, Math.min(1_000, Math.floor(timeoutMs / 2)));
+    const forceAfterMs = Math.max(1, timeoutMs - cleanupReserveMs);
     const forceTimer = setTimeout(() => {
       forced = true;
       server.closeAllConnections();
-    }, timeoutMs);
+    }, forceAfterMs);
     const hardTimer = setTimeout(() => {
-      finish(new ServerShutdownTimeoutError(timeoutMs));
-    }, timeoutMs + Math.max(50, Math.min(timeoutMs, 1_000)));
+      finish(new ServerShutdownTimeoutError(timeoutMs, 'http-connections'));
+    }, timeoutMs);
     try {
       server.close((error) => {
         if (error !== undefined) finish(error);
-        else if (forced) finish(new ServerShutdownTimeoutError(timeoutMs));
+        else if (forced) finish(new ServerShutdownTimeoutError(timeoutMs, 'http-connections'));
         else finish();
       });
     } catch (error) {
       finish(error instanceof Error ? error : new Error(String(error)));
     }
+  });
+}
+
+function waitForShutdownPhase<T>(
+  beginOperation: () => Promise<T>,
+  deadline: number,
+  timeoutMs: number,
+  phase: string,
+): Promise<T> {
+  const remainingMs = deadline - performance.now();
+  if (remainingMs <= 0) {
+    return Promise.reject(new ServerShutdownTimeoutError(timeoutMs, phase));
+  }
+  let operation: Promise<T>;
+  try {
+    operation = beginOperation();
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  return new Promise<T>((resolveOperation, rejectOperation) => {
+    let settled = false;
+    const finish = (settle: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      settle();
+    };
+    const timer = setTimeout(() => {
+      finish(() => rejectOperation(new ServerShutdownTimeoutError(timeoutMs, phase)));
+    }, Math.ceil(remainingMs));
+    void operation.then(
+      (value) => finish(() => resolveOperation(value)),
+      (error: unknown) => finish(() => rejectOperation(error)),
+    );
   });
 }
 
@@ -137,10 +177,12 @@ export async function startLocalFrameServer(
   let sseClosed = false;
 
   const performCloseAttempt = async (): Promise<void> => {
+    const deadline = performance.now() + shutdownTimeoutMs;
     const errors: unknown[] = [];
     if (!httpShutdownStarted) {
       httpShutdownStarted = true;
       httpShutdown = closeServer(server, shutdownTimeoutMs);
+      void httpShutdown.catch(() => undefined);
     }
     if (!sseClosed) {
       try {
@@ -157,29 +199,49 @@ export async function startLocalFrameServer(
     }
     if (!httpShutdownResultConsumed) {
       try {
-        await httpShutdown;
+        await waitForShutdownPhase(
+          () => httpShutdown,
+          deadline,
+          shutdownTimeoutMs,
+          'http-connections',
+        );
       } catch (error) {
         errors.push(error);
       } finally {
         httpShutdownResultConsumed = true;
       }
     }
-    const requestDrainGraceMs = Math.max(50, Math.min(shutdownTimeoutMs, 1_000));
-    if (!await requestRegistry.waitForIdle(requestDrainGraceMs)) {
-      if (!errors.some((error) => error instanceof ServerShutdownTimeoutError)) {
-        errors.push(new ServerShutdownTimeoutError(shutdownTimeoutMs));
-      }
-      if (errors.length === 1) throw errors[0];
-      throw new AggregateError(errors, 'LocalFrame shutdown timed out');
-    }
     try {
-      await assetStore.waitForLeaseCleanup();
+      await waitForShutdownPhase(
+        () => requestRegistry.waitForIdle(),
+        deadline,
+        shutdownTimeoutMs,
+        'request-drain',
+      );
     } catch (error) {
+      if (error instanceof ServerShutdownTimeoutError) throw error;
       errors.push(error);
     }
     try {
-      await service.close();
+      await waitForShutdownPhase(
+        () => assetStore.waitForLeaseCleanup(),
+        deadline,
+        shutdownTimeoutMs,
+        'asset-cleanup',
+      );
     } catch (error) {
+      if (error instanceof ServerShutdownTimeoutError) throw error;
+      errors.push(error);
+    }
+    try {
+      await waitForShutdownPhase(
+        () => service.close(),
+        deadline,
+        shutdownTimeoutMs,
+        'service-close',
+      );
+    } catch (error) {
+      if (error instanceof ServerShutdownTimeoutError) throw error;
       errors.push(error);
     }
     if (errors.length === 1) throw errors[0];

@@ -74,7 +74,7 @@ asset은 SHA-256 ID로 중복 제거하고 읽기·동일 해시 재사용 때 �
 
 서비스 시작 시 5분보다 오래된 원자 저장 임시 파일을 정리합니다. LocalFrame의 정확한 hash·확장자·UUID 패턴과 일치하는 일반 파일만 대상으로 하며, 최근 파일·심볼릭 링크·임의 사용자 파일은 건드리지 않습니다.
 
-서버는 요청 수락 전에 current 및 유효한 backup 문서가 참조하지 않는 자산을 정리하며, 이 시작 정리에 실패하면 quota가 오염된 상태로 listen하지 않고 시작 자체를 실패시킵니다. 종료 시에는 신규 HTTP 수락을 먼저 중지하고 SSE를 닫은 다음 진행 중 요청과 asset lease 정리를 기다린 뒤 문서 서비스를 닫습니다. 기본 5초를 넘기면 연결을 강제 종료하고 명시적인 shutdown 오류를 반환합니다. 이때 durable 작업이 아직 끝나지 않았다면 문서 서비스를 무기한 기다리지 않으며, 작업이 끝난 뒤 `close()`를 다시 호출하면 남은 cleanup과 service close를 이어서 완료합니다. 다음 시작의 strict 정리는 비정상 종료에 남은 orphan도 다시 회수합니다.
+서버는 요청 수락 전에 current 및 유효한 backup 문서가 참조하지 않는 자산을 정리하며, 이 시작 정리에 실패하면 quota가 오염된 상태로 listen하지 않고 시작 자체를 실패시킵니다. 종료 시에는 신규 HTTP 수락을 먼저 중지하고 SSE를 닫은 다음 진행 중 요청과 asset lease 정리를 기다린 뒤 문서 서비스를 닫습니다. HTTP drain, handler drain, asset cleanup, service close는 기본 5초의 단일 monotonic attempt budget을 공유하며, 초과하면 실패 phase가 포함된 shutdown 오류를 반환합니다. 이때 durable 작업이 아직 끝나지 않았다면 문서 서비스를 무기한 기다리지 않으며, 작업이 끝난 뒤 `close()`를 다시 호출하면 새 budget으로 남은 cleanup과 service close를 이어서 완료합니다. 다음 시작의 strict 정리는 비정상 종료에 남은 orphan도 다시 회수합니다.
 
 격리 파일 사용량은 `/api/status`의 `recovery.quarantineCount`와 `recovery.quarantineBytes`로 관찰할 수 있습니다. 이름이 정확히 `document.corrupt-<timestamp>-<id>.json`인 일반 파일만 오래된 순서대로 정리하며 최신 복구 사건의 파일은 primary 우선 최대 2개까지 보호합니다. 기본 보존 한도는 20개 또는 총 128 MiB이고, 다른 사용자 파일·디렉터리·심볼릭 링크는 삭제하지 않습니다.
 

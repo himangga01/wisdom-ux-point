@@ -136,20 +136,10 @@ export class AsyncRequestRegistry {
     });
   }
 
-  async waitForIdle(timeoutMs: number): Promise<boolean> {
-    if (this.active === 0) return true;
-    return new Promise<boolean>((resolve) => {
-      let settled = false;
-      const finish = (idle: boolean): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.idleWaiters.delete(onIdle);
-        resolve(idle);
-      };
-      const onIdle = (): void => finish(true);
-      const timer = setTimeout(() => finish(false), timeoutMs);
-      this.idleWaiters.add(onIdle);
+  async waitForIdle(): Promise<void> {
+    if (this.active === 0) return;
+    await new Promise<void>((resolve) => {
+      this.idleWaiters.add(resolve);
     });
   }
 }
