@@ -813,6 +813,50 @@ describe('HTTP Local Document Service client', () => {
 });
 
 describe('MCP protocol registration', () => {
+  it('bounds resource discovery without failing a valid document above 500 total nodes', async () => {
+    const directory = await temporaryDirectory();
+    const document = createDefaultDocument('Bounded discovery');
+    for (let index = 0; index < 499; index += 1) {
+      const id = `resource-${index}`;
+      document.nodes[id] = rect(id);
+      document.pages['page-product']!.rootIds.push(id);
+    }
+    const service = new DocumentService(new JsonRepository(directory), document);
+    activeServices.push(service);
+    const baseUrl = await listen(createApp({ service }));
+    const server = createLocalFrameMcpServer(new HttpLocalServiceClient(baseUrl));
+    const client = new Client({ name: 'localframe-bounded-resource-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const listed = await client.listResources();
+      const nodeResources = listed.resources.filter((resource) =>
+        resource.uri.startsWith('localframe://nodes/'));
+      expect(nodeResources).toHaveLength(500);
+      expect(nodeResources.map((resource) => resource.uri)).not.toContain(
+        'localframe://nodes/frame-complete',
+      );
+
+      const direct = await client.readResource({ uri: 'localframe://nodes/frame-complete' });
+      expect(JSON.parse(textResource(direct.contents[0]!))).toMatchObject({
+        node: { id: 'frame-complete' },
+      });
+
+      const toolResult = await client.callTool({ name: 'list_nodes', arguments: {} });
+      expect(toolResult.isError).toBe(true);
+      expect(toolResult.content).toEqual([
+        expect.objectContaining({
+          type: 'text',
+          text: expect.stringContaining('MCP_RESPONSE_TOO_LARGE'),
+        }),
+      ]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it('normalizes malformed legacy page roots over real loopback without aborting resources', async () => {
     const directory = await temporaryDirectory();
     const service = new DocumentService(

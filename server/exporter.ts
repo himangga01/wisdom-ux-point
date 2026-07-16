@@ -423,25 +423,30 @@ export class Exporter {
   async export(document: ProjectDocument, request: ExportRequest): Promise<ExportResult> {
     const assetDataUrls: Record<string, string> = {};
     const assetReferences = collectAssetReferences(document, request);
-    const estimatedEmbeddedBytes = [...assetReferences].reduce((sum, [assetId, references]) => {
-      const metadata = document.assets[assetId];
-      if (metadata === undefined) {
-        throw new ExportError('INVALID_EXPORT', '내보낼 자산을 찾을 수 없습니다. 자산을 다시 가져오세요.');
+    const releaseAssets = this.assetStore.leaseAssets(assetReferences.keys());
+    try {
+      const estimatedEmbeddedBytes = [...assetReferences].reduce((sum, [assetId, references]) => {
+        const metadata = document.assets[assetId];
+        if (metadata === undefined) {
+          throw new ExportError('INVALID_EXPORT', '내보낼 자산을 찾을 수 없습니다. 자산을 다시 가져오세요.');
+        }
+        return sum + Math.ceil(metadata.size / 3) * 4 * references;
+      }, 0);
+      if (estimatedEmbeddedBytes > MAX_EMBEDDED_ASSET_BYTES) {
+        throw new ExportError('EXPORT_LIMIT_EXCEEDED', '포함할 asset data가 40MB 제한을 초과했습니다.', 413);
       }
-      return sum + Math.ceil(metadata.size / 3) * 4 * references;
-    }, 0);
-    if (estimatedEmbeddedBytes > MAX_EMBEDDED_ASSET_BYTES) {
-      throw new ExportError('EXPORT_LIMIT_EXCEEDED', '포함할 asset data가 40MB 제한을 초과했습니다.', 413);
-    }
-    let embeddedBytes = 0;
-    for (const [assetId, references] of assetReferences) {
-      const stored = await this.assetStore.read(assetId);
-      const encoded = stored.bytes.toString('base64');
-      embeddedBytes += Buffer.byteLength(encoded) * references;
-      if (embeddedBytes > MAX_EMBEDDED_ASSET_BYTES) {
-        throw new ExportError('EXPORT_LIMIT_EXCEEDED', '포함된 asset data가 40MB 제한을 초과했습니다.', 413);
+      let embeddedBytes = 0;
+      for (const [assetId, references] of assetReferences) {
+        const stored = await this.assetStore.read(assetId);
+        const encoded = stored.bytes.toString('base64');
+        embeddedBytes += Buffer.byteLength(encoded) * references;
+        if (embeddedBytes > MAX_EMBEDDED_ASSET_BYTES) {
+          throw new ExportError('EXPORT_LIMIT_EXCEEDED', '포함된 asset data가 40MB 제한을 초과했습니다.', 413);
+        }
+        assetDataUrls[assetId] = `data:${stored.metadata.mimeType};base64,${encoded}`;
       }
-      assetDataUrls[assetId] = `data:${stored.metadata.mimeType};base64,${encoded}`;
+    } finally {
+      await releaseAssets();
     }
     const svg = serializeSvg(document, { ...request, assetDataUrls });
     const svgBytes = Buffer.from(svg, 'utf8');

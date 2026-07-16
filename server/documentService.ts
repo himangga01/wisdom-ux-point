@@ -106,7 +106,17 @@ export interface DocumentServiceOptions {
 interface HistoryEntry {
   document: ProjectDocument;
   changedNodeIds: string[];
+  byteSize: number;
 }
+
+interface BoundedHistory {
+  past: HistoryEntry[];
+  future: HistoryEntry[];
+  pastBytes: number;
+  futureBytes: number;
+}
+
+export type AssetGarbageCollector = (retainedAssetIds: ReadonlySet<string>) => Promise<void>;
 
 export class RevisionConflictError extends Error {
   readonly code = 'REVISION_CONFLICT';
@@ -180,6 +190,26 @@ export class IdempotencyConflictError extends Error {
 
 function cloneDocument(document: ProjectDocument): ProjectDocument {
   return structuredClone(document);
+}
+
+function referencedAssetIds(document: ProjectDocument): Set<string> {
+  const references = new Set<string>();
+  for (const node of Object.values(document.nodes)) {
+    if (node.type === 'image' || node.type === 'svg') references.add(node.assetId);
+    if (node.type === 'instance') {
+      for (const override of Object.values(node.overrides)) {
+        if (override.assetId !== undefined) references.add(override.assetId);
+      }
+    }
+  }
+  return references;
+}
+
+function pruneUnusedAssetMetadata(document: ProjectDocument): void {
+  const references = referencedAssetIds(document);
+  for (const assetId of Object.keys(document.assets)) {
+    if (!references.has(assetId)) delete document.assets[assetId];
+  }
 }
 
 function responseFor(document: ProjectDocument, changedNodeIds: string[]): CommandResponse {
@@ -327,6 +357,10 @@ export class DocumentService {
   private readonly mcpIdempotencyLimit: number;
   private readonly historyByteBudget: number;
   private readonly historyEntryLimit: number;
+  private pastBytes = 0;
+  private futureBytes = 0;
+  private backupDocument: ProjectDocument | null = null;
+  private assetGarbageCollector: AssetGarbageCollector | undefined;
   private closing = false;
   private closePromise: Promise<void> | undefined;
 
@@ -356,6 +390,7 @@ export class DocumentService {
     const service = new DocumentService(repository, loaded ?? fallbackDocument, options);
     if (loaded === null) {
       await service.persistCandidate(service.document);
+      service.backupDocument = cloneDocument(service.document);
     }
     return service;
   }
@@ -508,7 +543,12 @@ export class DocumentService {
       this.document,
       ...this.past.map((entry) => entry.document),
       ...this.future.map((entry) => entry.document),
+      ...(this.backupDocument === null ? [] : [this.backupDocument]),
     ].some((document) => document.assets[assetId] !== undefined);
+  }
+
+  setAssetGarbageCollector(collector: AssetGarbageCollector): void {
+    this.assetGarbageCollector = collector;
   }
 
   subscribe(listener: (event: RevisionEvent) => void): () => void {
@@ -529,13 +569,12 @@ export class DocumentService {
       this.assertRevision(expectedRevision);
       const projection = this.project(command);
       await this.waitForCommitBarrier(signal);
-      const nextPast = [...this.past, {
-        document: cloneDocument(this.document),
-        changedNodeIds: [...projection.changedNodeIds],
-      }];
-      const bounded = this.boundHistory(nextPast, []);
+      const entry = this.historyEntry(this.document, projection.changedNodeIds);
+      const nextPast = [...this.past, entry];
+      const bounded = this.boundHistory(nextPast, [], this.pastBytes + entry.byteSize, 0);
       await this.persistCandidate(projection.document);
-      this.publishCommit(projection.document, projection.changedNodeIds, bounded.past, bounded.future);
+      this.publishCommit(projection.document, projection.changedNodeIds, bounded);
+      await this.collectAssetsBestEffort();
       return responseFor(projection.document, projection.changedNodeIds);
     });
   }
@@ -554,13 +593,12 @@ export class DocumentService {
       const changedNodeIds = [
         ...new Set([...Object.keys(this.document.nodes), ...Object.keys(candidate.nodes)]),
       ];
-      const nextPast = [...this.past, {
-        document: cloneDocument(this.document),
-        changedNodeIds: [...changedNodeIds],
-      }];
-      const bounded = this.boundHistory(nextPast, []);
+      const entry = this.historyEntry(this.document, changedNodeIds);
+      const nextPast = [...this.past, entry];
+      const bounded = this.boundHistory(nextPast, [], this.pastBytes + entry.byteSize, 0);
       await this.persistCandidate(candidate);
-      this.publishCommit(candidate, changedNodeIds, bounded.past, bounded.future);
+      this.publishCommit(candidate, changedNodeIds, bounded);
+      await this.collectAssetsBestEffort();
       return {
         ...responseFor(candidate, changedNodeIds),
         lossWarnings: localFrameImportWarnings(candidate),
@@ -599,13 +637,12 @@ export class DocumentService {
       }
       this.assertRevision(expectedRevision);
       const projection = this.project(command);
-      const nextPast = [...this.past, {
-        document: cloneDocument(this.document),
-        changedNodeIds: [...projection.changedNodeIds],
-      }];
-      const bounded = this.boundHistory(nextPast, []);
+      const entry = this.historyEntry(this.document, projection.changedNodeIds);
+      const nextPast = [...this.past, entry];
+      const bounded = this.boundHistory(nextPast, [], this.pastBytes + entry.byteSize, 0);
       await this.persistCandidate(projection.document);
-      this.publishCommit(projection.document, projection.changedNodeIds, bounded.past, bounded.future);
+      this.publishCommit(projection.document, projection.changedNodeIds, bounded);
+      await this.collectAssetsBestEffort();
       const response = compactResponseFor(projection.document, projection.changedNodeIds);
       if (idempotencyKey !== undefined) {
         if (this.mcpIdempotency.size >= this.mcpIdempotencyLimit) {
@@ -668,13 +705,17 @@ export class DocumentService {
       candidate.revision = previous.revision + 1;
       const validated = this.validateAndLayout(candidate);
       const nextPast = this.past.slice(0, -1);
-      const nextFuture = [...this.future, {
-        document: previous,
-        changedNodeIds: [...entry.changedNodeIds],
-      }];
-      const bounded = this.boundHistory(nextPast, nextFuture);
+      const futureEntry = this.historyEntry(previous, entry.changedNodeIds);
+      const nextFuture = [...this.future, futureEntry];
+      const bounded = this.boundHistory(
+        nextPast,
+        nextFuture,
+        this.pastBytes - entry.byteSize,
+        this.futureBytes + futureEntry.byteSize,
+      );
       await this.persistCandidate(validated);
-      this.publishCommit(validated, entry.changedNodeIds, bounded.past, bounded.future);
+      this.publishCommit(validated, entry.changedNodeIds, bounded);
+      await this.collectAssetsBestEffort();
       return responseFor(validated, entry.changedNodeIds);
     });
   }
@@ -691,14 +732,18 @@ export class DocumentService {
       const candidate = cloneDocument(entry.document);
       candidate.revision = previous.revision + 1;
       const validated = this.validateAndLayout(candidate);
-      const nextPast = [...this.past, {
-        document: previous,
-        changedNodeIds: [...entry.changedNodeIds],
-      }];
+      const pastEntry = this.historyEntry(previous, entry.changedNodeIds);
+      const nextPast = [...this.past, pastEntry];
       const nextFuture = this.future.slice(0, -1);
-      const bounded = this.boundHistory(nextPast, nextFuture);
+      const bounded = this.boundHistory(
+        nextPast,
+        nextFuture,
+        this.pastBytes + pastEntry.byteSize,
+        this.futureBytes - entry.byteSize,
+      );
       await this.persistCandidate(validated);
-      this.publishCommit(validated, entry.changedNodeIds, bounded.past, bounded.future);
+      this.publishCommit(validated, entry.changedNodeIds, bounded);
+      await this.collectAssetsBestEffort();
       return responseFor(validated, entry.changedNodeIds);
     });
   }
@@ -726,6 +771,7 @@ export class DocumentService {
     if (issues.length > 0) {
       throw new Error(`Document invariant violation: ${issues[0]?.message ?? 'unknown error'}`);
     }
+    pruneUnusedAssetMetadata(validated);
     return cloneDocument(validated);
   }
 
@@ -765,12 +811,14 @@ export class DocumentService {
   private publishCommit(
     document: ProjectDocument,
     changedNodeIds: string[],
-    nextPast: HistoryEntry[],
-    nextFuture: HistoryEntry[],
+    history: BoundedHistory,
   ): void {
+    this.backupDocument = cloneDocument(this.document);
     this.document = cloneDocument(document);
-    this.past.splice(0, this.past.length, ...nextPast);
-    this.future.splice(0, this.future.length, ...nextFuture);
+    this.past.splice(0, this.past.length, ...history.past);
+    this.future.splice(0, this.future.length, ...history.future);
+    this.pastBytes = history.pastBytes;
+    this.futureBytes = history.futureBytes;
     const event: RevisionEvent = {
       revision: document.revision,
       changedNodeIds: [...changedNodeIds],
@@ -796,20 +844,54 @@ export class DocumentService {
   private boundHistory(
     inputPast: HistoryEntry[],
     inputFuture: HistoryEntry[],
-  ): { past: HistoryEntry[]; future: HistoryEntry[] } {
+    inputPastBytes: number,
+    inputFutureBytes: number,
+  ): BoundedHistory {
     const past = [...inputPast];
     const future = [...inputFuture];
-    const entryBytes = (entry: HistoryEntry): number => serializedDocumentBytes(entry.document);
-    let bytes = [...past, ...future].reduce((sum, entry) => sum + entryBytes(entry), 0);
+    let pastBytes = inputPastBytes;
+    let futureBytes = inputFutureBytes;
     while (
       past.length + future.length > this.historyEntryLimit ||
-      bytes > this.historyByteBudget
+      pastBytes + futureBytes > this.historyByteBudget
     ) {
-      const removed = past.shift() ?? future.shift();
-      if (removed === undefined) break;
-      bytes -= entryBytes(removed);
+      const removedPast = past.shift();
+      if (removedPast !== undefined) {
+        pastBytes -= removedPast.byteSize;
+        continue;
+      }
+      const removedFuture = future.shift();
+      if (removedFuture === undefined) break;
+      futureBytes -= removedFuture.byteSize;
     }
-    return { past, future };
+    return { past, future, pastBytes, futureBytes };
+  }
+
+  private historyEntry(document: ProjectDocument, changedNodeIds: string[]): HistoryEntry {
+    const snapshot = cloneDocument(document);
+    return {
+      document: snapshot,
+      changedNodeIds: [...changedNodeIds],
+      byteSize: serializedDocumentBytes(snapshot),
+    };
+  }
+
+  private async collectAssetsBestEffort(): Promise<void> {
+    if (this.assetGarbageCollector === undefined) return;
+    const retained = new Set<string>();
+    for (const document of [
+      this.document,
+      ...this.past.map((entry) => entry.document),
+      ...this.future.map((entry) => entry.document),
+      ...(this.backupDocument === null ? [] : [this.backupDocument]),
+    ]) {
+      for (const assetId of referencedAssetIds(document)) retained.add(assetId);
+    }
+    try {
+      await this.assetGarbageCollector(retained);
+    } catch {
+      // Asset cleanup is best-effort and must not turn a durable commit into a failed request.
+    }
   }
 
   private serializeMutation<T>(operation: () => Promise<T>): Promise<T> {

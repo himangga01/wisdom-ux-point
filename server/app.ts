@@ -29,7 +29,7 @@ import {
   ProprietaryFigmaFileError,
 } from './figma.js';
 import { ExportError, type Exporter } from './exporter.js';
-import { DocumentLimitError } from './limits.js';
+import { DocumentLimitError, MAX_DOCUMENT_IMPORT_REQUEST_BYTES } from './limits.js';
 import { WorkspaceQuotaError } from './storageQuota.js';
 import {
   MAX_PUBLIC_COMMAND_REQUEST_BYTES,
@@ -216,6 +216,11 @@ function importMimeType(file: Express.Multer.File): string {
 
 export function createApp(options: CreateAppOptions): express.Express {
   const app = express();
+  if (options.assetStore !== undefined) {
+    options.service.setAssetGarbageCollector(async (retainedAssetIds) => {
+      await options.assetStore!.collectGarbage(retainedAssetIds);
+    });
+  }
   const sseClients = options.sseClients ?? new SseClientRegistry();
   const allowedHosts = new Set(
     (options.allowedHosts ?? ['127.0.0.1', 'localhost', '::1'])
@@ -258,7 +263,14 @@ export function createApp(options: CreateAppOptions): express.Express {
     );
   }
 
-  app.use(express.json({ limit: MAX_PUBLIC_COMMAND_REQUEST_BYTES }));
+  const compactJsonParser = express.json({ limit: MAX_PUBLIC_COMMAND_REQUEST_BYTES });
+  const documentImportJsonParser = express.json({ limit: MAX_DOCUMENT_IMPORT_REQUEST_BYTES });
+  app.use((request, response, next) => {
+    const parser = request.path === '/api/document/import'
+      ? documentImportJsonParser
+      : compactJsonParser;
+    parser(request, response, next);
+  });
 
   app.get('/api/document', (_request, response) => {
     response.json(options.service.getDocument());
@@ -643,7 +655,7 @@ export function createApp(options: CreateAppOptions): express.Express {
     });
   }
 
-  const errorHandler: ErrorRequestHandler = (error, _request, response, _next) => {
+  const errorHandler: ErrorRequestHandler = (error, request, response, _next) => {
     if (response.destroyed) return;
     if (response.headersSent) {
       _next(error);
@@ -763,10 +775,13 @@ export function createApp(options: CreateAppOptions): express.Express {
       'type' in error &&
       error.type === 'entity.too.large'
     ) {
+      const maxBytes = request.path === '/api/document/import'
+        ? MAX_DOCUMENT_IMPORT_REQUEST_BYTES
+        : MAX_PUBLIC_COMMAND_REQUEST_BYTES;
       response.status(413).json({
         error: 'PAYLOAD_TOO_LARGE',
-        message: `Request body exceeds the ${MAX_PUBLIC_COMMAND_REQUEST_BYTES} byte limit`,
-        maxBytes: MAX_PUBLIC_COMMAND_REQUEST_BYTES,
+        message: `Request body exceeds the ${maxBytes} byte limit`,
+        maxBytes,
       });
       return;
     }

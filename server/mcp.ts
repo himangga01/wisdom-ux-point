@@ -241,9 +241,30 @@ export function createLocalFrameMcpServer(serviceClient: LocalServiceClient): Mc
     'nodes',
     new ResourceTemplate('localframe://nodes/{nodeId}', {
       list: async () => {
-        const result = await tools.listNodes({});
+        let nodes: Awaited<ReturnType<typeof tools.listNodes>>['nodes'];
+        try {
+          nodes = (await tools.listNodes({})).nodes;
+        } catch (error) {
+          if (!(error instanceof McpToolError) || error.code !== 'MCP_RESPONSE_TOO_LARGE') {
+            throw error;
+          }
+          nodes = [];
+          const seen = new Set<string>();
+          const summary = await tools.getDocumentSummary({});
+          for (const page of summary.pages) {
+            const pageNodes = (await tools.listNodes({ pageId: page.id })).nodes;
+            for (const node of pageNodes) {
+              const nodeId = String(node.id);
+              if (seen.has(nodeId)) continue;
+              seen.add(nodeId);
+              nodes.push(node);
+              if (nodes.length === 500) break;
+            }
+            if (nodes.length === 500) break;
+          }
+        }
         return {
-          resources: result.nodes.flatMap((node) => {
+          resources: nodes.flatMap((node) => {
             const nodeId = String(node.id);
             const encodedId = encodeTemplateIdentifier(nodeId);
             return encodedId === undefined ? [] : [{

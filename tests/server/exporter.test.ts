@@ -329,6 +329,56 @@ describe('Exporter', () => {
     expect(svg).not.toContain('/api/assets/');
   });
 
+  it('leases source assets across concurrent history eviction and garbage collection', async () => {
+    const workspace = await temporaryDirectory();
+    const assetStore = new AssetStore(workspace);
+    const bytes = await sharp({
+      create: { width: 2, height: 2, channels: 4, background: '#00ff00' },
+    }).png().toBuffer();
+    const asset = await assetStore.put(bytes, 'image/png');
+    const document = exportFixture();
+    document.assets[asset.id] = asset;
+    document.nodes['image-race'] = {
+      ...baseNode('image-race', 'frame-1'),
+      type: 'image',
+      assetId: asset.id,
+      fit: 'fit',
+    };
+    document.nodes['frame-1']!.children.push('image-race');
+    const service = new DocumentService(new JsonRepository(workspace), document, {
+      historyEntries: 0,
+    });
+    createApp({ service, assetStore });
+    const exporter = new Exporter(workspace, assetStore);
+    const originalRead = assetStore.read.bind(assetStore);
+    let startRead!: () => void;
+    let continueRead!: () => void;
+    const readStarted = new Promise<void>((resolve) => { startRead = resolve; });
+    const readGate = new Promise<void>((resolve) => { continueRead = resolve; });
+    vi.spyOn(assetStore, 'read').mockImplementation(async (assetId) => {
+      startRead();
+      await readGate;
+      return originalRead(assetId);
+    });
+
+    const exporting = exporter.export(service.getDocumentAtRevision(0), {
+      pageId: 'page-product',
+      format: 'svg',
+    });
+    await readStarted;
+    await service.execute({ type: 'deleteNode', nodeId: 'image-race' }, 0);
+    await service.execute({
+      type: 'updateNode',
+      nodeId: 'frame-1',
+      patch: { x: 1 },
+    }, 1);
+    continueRead();
+
+    await expect(exporting).resolves.toMatchObject({ format: 'svg' });
+    await expect(originalRead(asset.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+    await service.close();
+  });
+
   it('rejects traversal-like export IDs before reading the filesystem', async () => {
     const workspace = await temporaryDirectory();
     const exporter = new Exporter(workspace, new AssetStore(workspace));

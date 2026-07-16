@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { JsonRepository } from '../../server/repository.js';
+import { MAX_SERIALIZED_DOCUMENT_BYTES } from '../../server/limits.js';
+import { DocumentService } from '../../server/documentService.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
 import { parseDocument } from '../../src/model/schema.js';
 import type { RectNode } from '../../src/model/types.js';
@@ -47,6 +49,12 @@ function fillRect(id: string): RectNode {
     horizontalSizing: 'fill',
     verticalSizing: 'fixed',
   };
+}
+
+function oversizedDocument(name: string) {
+  const document = createDefaultDocument(name);
+  document.name = 'x'.repeat(MAX_SERIALIZED_DOCUMENT_BYTES + 1024);
+  return document;
 }
 
 describe('JsonRepository', () => {
@@ -136,8 +144,134 @@ describe('JsonRepository', () => {
     await expect(repository.load()).resolves.toBeNull();
     expect(repository.getRecoveryStatus()).toMatchObject({
       state: 'started-fresh-after-corruption',
-      quarantinedFile: expect.stringMatching(/^document\.corrupt-/),
+      quarantinedFiles: [
+        expect.stringMatching(/^document\.corrupt-/),
+        expect.stringMatching(/^document\.corrupt-/),
+      ],
     });
+    const status = repository.getRecoveryStatus();
+    expect(status.quarantinedFiles).toHaveLength(2);
+    await expect(stat(repository.documentPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(repository.backupPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('does not publish a candidate when initial backup preparation fails', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    await mkdir(repository.backupPath, { recursive: true });
+
+    await expect(repository.save(createDefaultDocument('Candidate'))).rejects.toMatchObject({
+      code: expect.stringMatching(/EISDIR|EACCES|EPERM/),
+    });
+
+    await expect(stat(repository.documentPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(repository.temporaryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps the old durable revision when a service save cannot rotate its backup', async () => {
+    const directory = await temporaryDirectory();
+    const repository = new JsonRepository(directory);
+    const original = createDefaultDocument('Old revision');
+    await repository.save(original);
+    await rm(repository.backupPath);
+    await mkdir(repository.backupPath);
+    const service = new DocumentService(repository, original);
+
+    await expect(service.execute({
+      type: 'updateNode',
+      nodeId: 'frame-product',
+      patch: { x: 99 },
+    }, 0)).rejects.toMatchObject({ code: 'PERSISTENCE_FAILED' });
+    expect(service.getDocument()).toMatchObject({ revision: 0 });
+    await service.close();
+
+    const restarted = new JsonRepository(directory);
+    await expect(restarted.load()).resolves.toMatchObject({
+      revision: 0,
+      nodes: { 'frame-product': expect.objectContaining({ x: 0 }) },
+    });
+  });
+
+  it('quarantines an over-limit current document and restores a valid backup', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    const backup = createDefaultDocument('Valid backup');
+    await writeFile(repository.documentPath, JSON.stringify(oversizedDocument('Legacy')), 'utf8');
+    await writeFile(repository.backupPath, JSON.stringify(backup), 'utf8');
+
+    await expect(repository.load()).resolves.toEqual(backup);
+    expect(repository.getRecoveryStatus()).toMatchObject({
+      state: 'recovered-from-backup',
+      quarantinedFiles: [expect.stringMatching(/^document\.corrupt-/)],
+    });
+  });
+
+  it('quarantines both over-limit persisted copies before starting fresh', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    await writeFile(repository.documentPath, JSON.stringify(oversizedDocument('Current')), 'utf8');
+    await writeFile(repository.backupPath, JSON.stringify(oversizedDocument('Backup')), 'utf8');
+
+    await expect(repository.load()).resolves.toBeNull();
+    expect(repository.getRecoveryStatus()).toMatchObject({
+      state: 'started-fresh-after-corruption',
+      quarantinedFiles: [
+        expect.stringMatching(/^document\.corrupt-/),
+        expect.stringMatching(/^document\.corrupt-/),
+      ],
+    });
+    await expect(stat(repository.documentPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(repository.backupPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('rejects an oversized persisted file before invoking the document validator', async () => {
+    const directory = await temporaryDirectory();
+    const validator = vi.fn(parseDocument);
+    const repository = new JsonRepository(directory, validator);
+    const backup = createDefaultDocument('Bounded backup');
+    const huge = createDefaultDocument('Huge legacy document');
+    huge.name = 'x'.repeat(12 * 1024 * 1024);
+    await writeFile(repository.documentPath, JSON.stringify(huge), 'utf8');
+    await writeFile(repository.backupPath, JSON.stringify(backup), 'utf8');
+
+    await expect(repository.load()).resolves.toEqual(backup);
+    expect(validator).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens through a valid backup when a legacy 9 MiB current document is over limit', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    const legacy = createDefaultDocument('Legacy 9 MiB');
+    legacy.name = 'x'.repeat(9 * 1024 * 1024);
+    const backup = createDefaultDocument('Startup backup');
+    await writeFile(repository.documentPath, JSON.stringify(legacy), 'utf8');
+    await writeFile(repository.backupPath, JSON.stringify(backup), 'utf8');
+
+    const service = await DocumentService.open(repository);
+    try {
+      expect(service.getDocument()).toEqual(backup);
+      expect(service.getRecoveryStatus()).toMatchObject({ state: 'recovered-from-backup' });
+    } finally {
+      await service.close();
+    }
+  });
+
+  it('preserves both corrupt byte sequences when fallback startup saves a new document', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    const corruptCurrent = Buffer.from('{current-corrupt');
+    const corruptBackup = Buffer.from('{backup-corrupt');
+    await writeFile(repository.documentPath, corruptCurrent);
+    await writeFile(repository.backupPath, corruptBackup);
+
+    const service = await DocumentService.open(repository, createDefaultDocument('Fresh fallback'));
+    try {
+      const quarantinedFiles = service.getRecoveryStatus().quarantinedFiles ?? [];
+      expect(quarantinedFiles).toHaveLength(2);
+      const quarantinedBytes = await Promise.all(
+        quarantinedFiles.map((file) => readFile(join(repository.workspaceDirectory, file))),
+      );
+      expect(quarantinedBytes).toEqual(expect.arrayContaining([corruptCurrent, corruptBackup]));
+      expect(service.getDocument()).toMatchObject({ name: 'Fresh fallback', revision: 0 });
+      await expect(repository.load()).resolves.toMatchObject({ name: 'Fresh fallback' });
+    } finally {
+      await service.close();
+    }
   });
 
   it('uses an injected validator for current and backup recovery', async () => {

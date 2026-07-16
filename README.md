@@ -57,9 +57,9 @@ workspace-data/
 └── exports/
 ```
 
-문서 mutation은 candidate를 검증한 뒤 atomic save가 성공해야만 메모리 revision, undo/redo, idempotency, SSE에 공개됩니다. 저장 실패는 `PERSISTENCE_FAILED` 503으로 반환되어 성공으로 오인되지 않습니다. 손상 문서는 원본 바이트를 quarantine에 보존하고 backup 복구 또는 새 문서 시작 상태를 `/api/status`와 editor의 한국어 경고에 표시합니다. API에는 절대 경로를 노출하지 않습니다.
+문서 mutation은 candidate를 검증한 뒤 atomic save가 성공해야만 메모리 revision, undo/redo, idempotency, SSE에 공개됩니다. 저장 실패는 `PERSISTENCE_FAILED` 503으로 반환되어 성공으로 오인되지 않습니다. 손상되거나 제한을 초과한 current/backup은 각각 원본 바이트를 quarantine에 보존하고, backup 복구 또는 새 문서 시작 상태와 격리 파일 목록을 `/api/status`에 표시합니다. API에는 절대 경로를 노출하지 않습니다.
 
-canonical 문서는 직렬화 8 MiB, 노드 10,000개, asset metadata 10,000개로 제한됩니다. history는 최대 100개이면서 합계 64 MiB를 넘지 않습니다. workspace blob 기본 한도는 전체 1 GiB, asset 512 MiB, export 256 MiB/200개입니다. quota 압박 때 검증된 export만 LRU 제거하며 문서/history가 참조하는 asset은 자동 삭제하지 않습니다. quota 초과는 `WORKSPACE_QUOTA_EXCEEDED` 507입니다.
+canonical 문서는 직렬화 8 MiB, 노드 10,000개, asset metadata 10,000개로 제한됩니다. `.localframe.json` import는 별도 8 MiB+envelope body 경계를 사용하고 command/MCP body는 1,000,000 bytes로 제한합니다. history는 entry 크기를 한 번만 계산하며 최대 100개이면서 합계 64 MiB를 넘지 않습니다. workspace blob 기본 한도는 전체 1 GiB, asset 512 MiB, export 256 MiB/200개입니다. quota 압박 때 검증된 export만 LRU 제거합니다. asset은 current, undo/redo, durable backup, 진행 중 stage/export 어디에서도 참조하지 않을 때만 best-effort GC로 제거됩니다. quota 초과는 `WORKSPACE_QUOTA_EXCEEDED` 507입니다.
 
 asset은 SHA-256 ID로 중복 제거하고 읽기·동일 해시 재사용 때 내용을 다시 검증합니다. export도 format+bytes 해시를 읽기와 쓰기 양쪽에서 확인하며, 임의 경로가 아닌 `workspace-data/exports`에만 저장합니다. raw `POST /api/assets`는 지원하지 않고 revisioned `/api/import/assets`만 사용합니다. 이 폴더는 로컬 작업 데이터이므로 필요한 경우 별도로 백업하세요.
 
@@ -120,7 +120,7 @@ Windows MCP client 설정 예시입니다. `cwd`는 이 로컬 workspace의 절�
 
 MCP는 임의 파일 경로·URL fetch·script·raw token 입력을 받지 않으며, 직접 파일을 수정하지 않습니다. 모든 mutation은 service의 revision/validation/history 경계를 통과합니다. 서비스가 실행되지 않았으면 `SERVICE_UNAVAILABLE`과 시작 명령을 구조화해 반환합니다. Figma PAT import는 MCP에 노출하지 않습니다.
 
-서비스는 Host/Origin allowlist를 JSON body와 multipart parsing보다 먼저 검사합니다. 브라우저 Origin은 configured editor origin과 정확히 일치해야 하며, originless MCP 요청은 loopback socket, 허용 Host, 내부 고정 `X-LocalFrame-Client: mcp` 헤더를 모두 만족해야 합니다. MCP node list는 최대 500개, projection은 최대 8 MiB이며 초과 시 구조화된 413을 반환합니다.
+서비스는 Host/Origin allowlist를 JSON body와 multipart parsing보다 먼저 검사합니다. 브라우저 Origin은 configured editor origin과 정확히 일치해야 하며, originless MCP 요청은 loopback socket, 허용 Host, 내부 고정 `X-LocalFrame-Client: mcp` 헤더를 모두 만족해야 합니다. public MCP `list_nodes`는 최대 500개, projection은 최대 8 MiB이며 초과 시 구조화된 413을 반환합니다. resource discovery는 page 순서로 최대 500개 node URI만 노출하지만 목록 밖 node도 `localframe://nodes/{nodeId}` template URI로 직접 조회할 수 있습니다.
 
 ## 프로젝트 문서
 

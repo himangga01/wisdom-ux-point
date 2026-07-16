@@ -1,6 +1,7 @@
 import type { ProjectDocument } from '../src/model/types.js';
 
 export const MAX_SERIALIZED_DOCUMENT_BYTES = 8 * 1024 * 1024;
+export const MAX_DOCUMENT_IMPORT_REQUEST_BYTES = MAX_SERIALIZED_DOCUMENT_BYTES + 64 * 1024;
 export const MAX_DOCUMENT_NODES = 10_000;
 export const MAX_DOCUMENT_ASSETS = 10_000;
 export const DEFAULT_HISTORY_BYTE_BUDGET = 64 * 1024 * 1024;

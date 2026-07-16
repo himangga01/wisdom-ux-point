@@ -1,11 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { validateInvariants } from '../src/model/invariants.js';
 import { layoutDocument } from '../src/model/layout.js';
 import { parseDocument } from '../src/model/schema.js';
 import type { ProjectDocument } from '../src/model/types.js';
+import { assertDocumentLimits, MAX_SERIALIZED_DOCUMENT_BYTES } from './limits.js';
+
+export const MAX_PERSISTED_DOCUMENT_BYTES = MAX_SERIALIZED_DOCUMENT_BYTES + 4 * 1024 * 1024;
 
 export class RepositoryError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -30,6 +33,7 @@ export interface RepositoryRecoveryStatus {
   state: RecoveryState;
   message: string;
   quarantinedFile?: string;
+  quarantinedFiles?: string[];
   recoveredAt?: string;
 }
 
@@ -63,7 +67,33 @@ async function readValidDocument(
   path: string,
   validator: DocumentValidator,
 ): Promise<ProjectDocument> {
-  const source = await readFile(path, 'utf8');
+  const handle = await open(path, 'r');
+  let source: string;
+  try {
+    const metadata = await handle.stat();
+    if (!metadata.isFile()) {
+      const error = new Error(`Document path ${path} is not a regular file`) as NodeJS.ErrnoException;
+      error.code = 'EISDIR';
+      throw error;
+    }
+    if (metadata.size > MAX_PERSISTED_DOCUMENT_BYTES) {
+      throw new DocumentCorruptionError(`Document at ${path} exceeds the persisted size limit`);
+    }
+    const capacity = Math.min(metadata.size + 1, MAX_PERSISTED_DOCUMENT_BYTES + 1);
+    const bytes = Buffer.allocUnsafe(capacity);
+    let offset = 0;
+    while (offset < capacity) {
+      const result = await handle.read(bytes, offset, capacity - offset, null);
+      if (result.bytesRead === 0) break;
+      offset += result.bytesRead;
+    }
+    if (offset > MAX_PERSISTED_DOCUMENT_BYTES) {
+      throw new DocumentCorruptionError(`Document at ${path} exceeds the persisted size limit`);
+    }
+    source = bytes.subarray(0, offset).toString('utf8');
+  } finally {
+    await handle.close();
+  }
   let input: unknown;
   try {
     input = JSON.parse(source);
@@ -72,7 +102,9 @@ async function readValidDocument(
   }
 
   try {
-    return validator(input);
+    const document = validator(input);
+    assertDocumentLimits(document);
+    return document;
   } catch (error) {
     throw new DocumentCorruptionError(`Document at ${path} failed validation`, {
       cause: error,
@@ -80,18 +112,10 @@ async function readValidDocument(
   }
 }
 
-async function syncFile(path: string): Promise<void> {
-  const handle = await open(path, 'r+');
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-}
-
 export class JsonRepository {
   readonly documentPath: string;
   readonly backupPath: string;
+  readonly backupTemporaryPath: string;
   readonly temporaryPath: string;
   readonly recoveryPath: string;
   readonly recoveryTemporaryPath: string;
@@ -103,6 +127,7 @@ export class JsonRepository {
   ) {
     this.documentPath = join(workspaceDirectory, 'document.json');
     this.backupPath = join(workspaceDirectory, 'document.backup.json');
+    this.backupTemporaryPath = join(workspaceDirectory, 'document.backup.json.tmp');
     this.temporaryPath = join(workspaceDirectory, 'document.json.tmp');
     this.recoveryPath = join(workspaceDirectory, 'document.recovery.json');
     this.recoveryTemporaryPath = join(workspaceDirectory, 'document.recovery.json.tmp');
@@ -123,14 +148,16 @@ export class JsonRepository {
       }
       try {
         const backup = await readValidDocument(this.backupPath, this.validator);
-        const quarantinedFile = currentError instanceof DocumentCorruptionError
-          ? await this.quarantine(this.documentPath)
-          : undefined;
+        const quarantinedFiles = currentError instanceof DocumentCorruptionError
+          ? [await this.quarantine(this.documentPath)]
+          : [];
         await this.restoreCurrentFromBackup(backup);
         await this.setRecoveryStatus({
           state: 'recovered-from-backup',
           message: '손상되거나 누락된 문서를 백업에서 복구했습니다.',
-          ...(quarantinedFile === undefined ? {} : { quarantinedFile }),
+          ...(quarantinedFiles.length === 0
+            ? {}
+            : { quarantinedFile: quarantinedFiles[0], quarantinedFiles }),
           recoveredAt: new Date().toISOString(),
         });
         return backup;
@@ -147,14 +174,18 @@ export class JsonRepository {
           currentError instanceof DocumentCorruptionError ||
           backupError instanceof DocumentCorruptionError
         ) {
-          const source = currentError instanceof DocumentCorruptionError
-            ? this.documentPath
-            : this.backupPath;
-          const quarantinedFile = await this.quarantine(source);
+          const quarantinedFiles: string[] = [];
+          if (currentError instanceof DocumentCorruptionError) {
+            quarantinedFiles.push(await this.quarantine(this.documentPath));
+          }
+          if (backupError instanceof DocumentCorruptionError) {
+            quarantinedFiles.push(await this.quarantine(this.backupPath));
+          }
           await this.setRecoveryStatus({
             state: 'started-fresh-after-corruption',
             message: '복구 가능한 문서가 없어 손상 파일을 격리하고 새 문서로 시작했습니다.',
-            quarantinedFile,
+            quarantinedFile: quarantinedFiles[0],
+            quarantinedFiles,
             recoveredAt: new Date().toISOString(),
           });
           return null;
@@ -169,6 +200,7 @@ export class JsonRepository {
 
   async save(inputDocument: ProjectDocument): Promise<void> {
     const document = this.validator(inputDocument);
+    assertDocumentLimits(document);
     const contents = `${JSON.stringify(document, null, 2)}\n`;
     await mkdir(this.workspaceDirectory, { recursive: true });
 
@@ -181,29 +213,30 @@ export class JsonRepository {
         throw error;
       }
     }
-    await this.writeTemporary(contents);
+    await this.writeTemporary(this.temporaryPath, contents);
 
     try {
       if (currentIsValid) {
         await rm(this.backupPath, { force: true });
         await rename(this.documentPath, this.backupPath);
-      } else {
-        await rm(this.documentPath, { force: true });
+        await rename(this.temporaryPath, this.documentPath);
+        return;
       }
 
+      await this.writeTemporary(this.backupTemporaryPath, contents);
+      await this.assertReplaceableBackupPath();
+      await rm(this.documentPath, { force: true });
       await rename(this.temporaryPath, this.documentPath);
-      if (!currentIsValid) {
-        await copyFile(this.documentPath, this.backupPath);
-        await syncFile(this.backupPath);
-      }
+      await this.publishPreparedBackupBestEffort();
     } catch (error) {
       await rm(this.temporaryPath, { force: true }).catch(() => undefined);
+      await rm(this.backupTemporaryPath, { force: true }).catch(() => undefined);
       throw error;
     }
   }
 
-  private async writeTemporary(contents: string): Promise<void> {
-    const handle = await open(this.temporaryPath, 'w');
+  private async writeTemporary(path: string, contents: string): Promise<void> {
+    const handle = await open(path, 'w');
     try {
       await handle.writeFile(contents, 'utf8');
       await handle.sync();
@@ -215,7 +248,7 @@ export class JsonRepository {
   private async restoreCurrentFromBackup(document: ProjectDocument): Promise<void> {
     const contents = `${JSON.stringify(document, null, 2)}\n`;
     await mkdir(this.workspaceDirectory, { recursive: true });
-    await this.writeTemporary(contents);
+    await this.writeTemporary(this.temporaryPath, contents);
     await rm(this.documentPath, { force: true });
     await rename(this.temporaryPath, this.documentPath);
   }
@@ -224,6 +257,29 @@ export class JsonRepository {
     const fileName = `document.corrupt-${Date.now()}-${randomUUID()}.json`;
     await rename(sourcePath, join(this.workspaceDirectory, fileName));
     return fileName;
+  }
+
+  private async assertReplaceableBackupPath(): Promise<void> {
+    try {
+      const metadata = await lstat(this.backupPath);
+      if (!metadata.isFile() || metadata.isSymbolicLink()) {
+        const error = new Error('Backup path is not a replaceable regular file') as NodeJS.ErrnoException;
+        error.code = 'EISDIR';
+        throw error;
+      }
+    } catch (error) {
+      if (isMissing(error)) return;
+      throw error;
+    }
+  }
+
+  private async publishPreparedBackupBestEffort(): Promise<void> {
+    try {
+      await rm(this.backupPath, { force: true });
+      await rename(this.backupTemporaryPath, this.backupPath);
+    } catch {
+      await rm(this.backupTemporaryPath, { force: true }).catch(() => undefined);
+    }
   }
 
   private async setRecoveryStatus(status: RepositoryRecoveryStatus): Promise<void> {
@@ -256,6 +312,15 @@ export class JsonRepository {
         ...(typeof record.quarantinedFile === 'string' &&
           /^document\.corrupt-\d+-[a-f0-9-]+\.json$/.test(record.quarantinedFile)
           ? { quarantinedFile: record.quarantinedFile }
+          : {}),
+        ...(Array.isArray(record.quarantinedFiles)
+          ? {
+              quarantinedFiles: record.quarantinedFiles.filter(
+                (file): file is string =>
+                  typeof file === 'string' &&
+                  /^document\.corrupt-\d+-[a-f0-9-]+\.json$/.test(file),
+              ),
+            }
           : {}),
         ...(typeof record.recoveredAt === 'string' ? { recoveredAt: record.recoveredAt } : {}),
       };

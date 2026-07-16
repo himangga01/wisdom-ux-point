@@ -72,6 +72,94 @@ describe('AssetStore', () => {
     });
   });
 
+  it('reclaims an unreferenced asset after history eviction and unblocks quota', async () => {
+    const workspace = await temporaryDirectory();
+    const secondBytes = Buffer.concat([pngBytes, Buffer.from([1])]);
+    const storage = new WorkspaceStorageCoordinator(workspace, {
+      workspaceBytes: secondBytes.length,
+      assetBytes: secondBytes.length,
+      exportBytes: 1024,
+      exportFiles: 10,
+    });
+    const store = new AssetStore(workspace, storage);
+    const first = await store.put(pngBytes, 'image/png');
+    const document = createDefaultDocument('Asset GC');
+    document.assets[first.id] = first;
+    document.nodes['image-gc'] = {
+      id: 'image-gc',
+      type: 'image',
+      name: 'Image GC',
+      parentId: 'frame-product',
+      children: [],
+      x: 0,
+      y: 0,
+      width: 10,
+      height: 10,
+      rotation: 0,
+      visible: true,
+      locked: false,
+      opacity: 1,
+      fill: 'transparent',
+      stroke: 'transparent',
+      strokeWidth: 0,
+      cornerRadius: 0,
+      horizontalSizing: 'fixed',
+      verticalSizing: 'fixed',
+      assetId: first.id,
+      fit: 'fit',
+    };
+    document.nodes['frame-product']!.children.push('image-gc');
+    const service = new DocumentService(new JsonRepository(workspace), document, {
+      historyEntries: 0,
+    });
+    const app = createApp({ service, assetStore: store });
+    expect(app).toBeDefined();
+
+    await service.execute({ type: 'deleteNode', nodeId: 'image-gc' }, 0);
+    await expect(store.read(first.id)).resolves.toMatchObject({ metadata: { id: first.id } });
+    await service.execute({
+      type: 'updateNode',
+      nodeId: 'frame-product',
+      patch: { x: 1 },
+    }, 1);
+
+    await expect(store.put(secondBytes, 'image/png')).resolves.toMatchObject({
+      id: expect.not.stringMatching(first.id),
+    });
+    expect(service.getDocument().assets[first.id]).toBeUndefined();
+    await expect(store.read(first.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+  });
+
+  it('protects an active staged asset from unrelated garbage collection', async () => {
+    const workspace = await temporaryDirectory();
+    const store = new AssetStore(workspace);
+    const stage = await store.stage(pngBytes, 'image/png');
+    const service = new DocumentService(
+      new JsonRepository(workspace),
+      createDefaultDocument('Stage lease'),
+      { historyEntries: 0 },
+    );
+    createApp({ service, assetStore: store });
+
+    await service.execute({
+      type: 'updateNode',
+      nodeId: 'frame-product',
+      patch: { x: 1 },
+    }, 0);
+    await service.execute({
+      type: 'updateNode',
+      nodeId: 'frame-product',
+      patch: { x: 2 },
+    }, 1);
+
+    await expect(store.read(stage.metadata.id)).resolves.toMatchObject({
+      metadata: { id: stage.metadata.id },
+    });
+    await expect(store.rollbackStage(stage, () => false)).resolves.toBe(true);
+    await expect(store.read(stage.metadata.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+    await service.close();
+  });
+
   it('does not trust a pre-existing same-hash asset without verifying its bytes', async () => {
     const workspace = await temporaryDirectory();
     const store = new AssetStore(workspace);

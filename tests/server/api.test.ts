@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import request from 'supertest';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../../server/app.js';
 import { DocumentService } from '../../server/documentService.js';
@@ -388,7 +388,22 @@ describe('Local Document Service API', () => {
     };
 
     expect(service.retainsAsset(asset.id)).toBe(false);
-    await service.execute({ type: 'registerAsset', asset }, 0);
+    await service.execute({
+      type: 'batch',
+      operations: [
+        { type: 'registerAsset', asset },
+        {
+          type: 'createNode',
+          pageId: 'page-product',
+          node: {
+            ...rect('asset-node'),
+            type: 'image',
+            assetId: asset.id,
+            fit: 'fit',
+          },
+        },
+      ],
+    }, 0);
     expect(service.retainsAsset(asset.id)).toBe(true);
     await service.undo(1);
     expect(service.getDocument().assets[asset.id]).toBeUndefined();
@@ -546,6 +561,38 @@ describe('Local Document Service API', () => {
 
     expect(service.getDocument().nodes['frame-product']).toMatchObject({ x: 10 });
     expect(service.canUndo()).toBe(false);
+  });
+
+  it('caches large history entry sizes instead of re-stringifying all prior snapshots', async () => {
+    const directory = await temporaryDirectory();
+    const initial = createDefaultDocument('Large history');
+    initial.name = 'x'.repeat(7 * 1024 * 1024);
+    const repository = new JsonRepository(directory);
+    vi.spyOn(repository, 'save').mockResolvedValue();
+    const service = new DocumentService(repository, initial);
+    activeServices.push(service);
+    const originalStringify = JSON.stringify;
+    let largeSerializations = 0;
+    const stringify = vi.spyOn(JSON, 'stringify').mockImplementation(((value: unknown) => {
+      const result = originalStringify(value);
+      if (result.length > 6 * 1024 * 1024) largeSerializations += 1;
+      return result;
+    }) as typeof JSON.stringify);
+
+    try {
+      for (let revision = 0; revision < 4; revision += 1) {
+        await service.execute({
+          type: 'updateNode',
+          nodeId: 'frame-product',
+          patch: { x: revision + 1 },
+        }, revision);
+      }
+    } finally {
+      stringify.mockRestore();
+    }
+
+    expect(largeSerializations).toBe(8);
+    expect(service.canUndo()).toBe(true);
   });
 
   it('allows only the configured editor origin during development', async () => {

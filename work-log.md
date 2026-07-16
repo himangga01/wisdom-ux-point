@@ -8,6 +8,7 @@
 
 ## 2026-07-16
 
+- 1차 resilience 재검토 후속으로 repository commit point를 명확히 하고 current/backup 양쪽 quarantine, persisted stat·bounded read·canonical limit, route별 JSON body limit을 추가했다. 실제 참조 기반 asset metadata/blob GC는 durable backup·active stage·active export lease를 보호하며 quota를 회수한다. history byte accounting은 entry cache와 past/future counter로 바꿨고, 500개 초과 MCP 문서도 bounded resource discovery가 실패하지 않도록 보강했다. 과거 모순 검증 숫자를 정리했으며 전체 355개 테스트, typecheck, clean build, 실제 production/MCP smoke를 통과했다.
 - 1차 architecture/resilience 비판을 반영해 durable save-before-publish mutation, 고정 Host/Origin·MCP 헤더 경계, 손상 파일 quarantine과 `/api/status`/한국어 복구 경고, SSE initial snapshot·revision ID·단일-flight reload를 구현했다. 8 MiB/10,000-node/10,000-asset canonical limit, 64 MiB history, 조상 lock guard, asset+export 공유 quota와 export LRU·양방향 hash 검증, raw asset upload 제거, production static editor/start와 server build test 제외를 테스트 우선으로 보강했다. 전체 341개 테스트, typecheck, clean production build, 실제 production/MCP smoke를 통과했다.
 - 작성 기능 재검토 후속으로 affine ancestor transform을 도입해 reparent world anchor와 회전 부모 내부 생성을 보존하고, leaf parent를 reducer/schema/invariant/REST/MCP에서 차단했다. 회전 선택 삭제, 정확히 하나인 Prototype 시작 페이지, 외부 revision rename draft 동기화, toolbar 밖 export portal을 보강했다.
 - mock reducer 기반 authoring 골든을 실제 Express loopback `HttpApiClient`와 `JsonRepository` 영속화 경로로 교체해 page/shape/text CRUD와 revision 7 reload를 검증했다. 후속 전체 317개 테스트를 통과했다.
@@ -32,4 +33,4 @@
 - Task 7 외부 stdio MCP를 테스트 우선으로 구현했다. 다섯 core tool과 document/page/node/export resource, loopback-only bounded HTTP client, strict command allowlist, dry-run, process-lifetime idempotency, 구조화된 서비스 오류와 stdout 무오염을 추가했다.
 - MCP dry-run은 Local Document Service mutation queue에서 동일 reducer·layout 검증을 실행하되 revision/history/SSE/persistence를 바꾸지 않으며, commit과의 queue ordering race도 회귀 테스트로 고정했다.
 - 골든 통합 테스트에서 두 페이지, create/move/undo/redo, Auto Layout, Component resolve/detach, 악성 SVG 정제, SVG/PNG export, HTTP MCP mutation, persisted reload를 revision 10까지 검증했다.
-- Task 7 최종 검증에서 29개 파일의 전체 371개 테스트, app/server typecheck, Vite/server production build를 통과했다. 실제 `npm.cmd run mcp` client에서 summary·dry-run·commit·resource read가 성공했고 stdout parse 오류는 0건이었다. RED/GREEN 근거는 `.superpowers/sdd/task-7-report.md`에 기록했다.
+- Task 7 최종 검증에서 당시 전체 회귀 테스트, app/server typecheck, Vite/server production build를 통과했다. 실제 `npm.cmd run mcp` client에서 summary·dry-run·commit·resource read가 성공했고 stdout parse 오류는 0건이었다. RED/GREEN 근거는 `.superpowers/sdd/task-7-report.md`에 기록했다.

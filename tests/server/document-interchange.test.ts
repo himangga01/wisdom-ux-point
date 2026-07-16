@@ -102,6 +102,36 @@ describe('LocalFrame canonical document interchange', () => {
     expect(service.getDocument()).toMatchObject({ revision: 1, name: 'API로 가져온 문서' });
   });
 
+  it('accepts a valid canonical import larger than the command payload limit', async () => {
+    const { app, service } = await harness();
+    const replacement = createDefaultDocument('Large import');
+    replacement.name = 'x'.repeat(1_500_000);
+
+    const imported = await request(app)
+      .post('/api/document/import')
+      .send({ expectedRevision: 0, document: replacement });
+
+    expect(imported.status).toBe(200);
+    expect(imported.body).toMatchObject({ revision: 1 });
+    expect(service.getDocument()).toMatchObject({ revision: 1, name: replacement.name });
+  });
+
+  it('rejects an import body above the canonical envelope limit without changing revision', async () => {
+    const { app, service } = await harness();
+    const replacement = createDefaultDocument('Oversized import');
+    replacement.name = 'x'.repeat(8 * 1024 * 1024 + 128 * 1024);
+
+    const imported = await request(app)
+      .post('/api/document/import')
+      .send({ expectedRevision: 0, document: replacement });
+
+    expect(imported.status).toBe(413);
+    expect(imported.body).toMatchObject({ error: 'PAYLOAD_TOO_LARGE' });
+    expect(imported.body.maxBytes).toBeGreaterThan(8 * 1024 * 1024);
+    expect(service.getDocument().revision).toBe(0);
+    expect(service.canUndo()).toBe(false);
+  });
+
   it('accepts page lifecycle and reparent commands through the public REST boundary', async () => {
     const { app } = await harness();
     const created = await request(app).post('/api/commands').send({
