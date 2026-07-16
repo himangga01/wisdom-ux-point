@@ -16,3 +16,4 @@
 - Task 4 review 후속으로 GET 역순 revision race, 연속 mutation revision queue, pointer capture/cancel, gesture 시작 revision, ancestor hide/lock, Instance clip 상속을 실패 테스트로 재현하고 보강했다. 제외 범위인 회전 좌표 gesture는 잘못된 command 대신 overlay와 transform을 명시적으로 비활성화했다.
 - Task 4 최종 검증에서 editor 16개와 전체 149개 테스트, 앱/서버 typecheck, Vite/서버 build가 통과했다.
 - Task 4 두 번째 review에서 rapid duplicate mutation, page switching, canvas keyboard 접근성, multiline text, pointer-loss cleanup, resize 경계의 회귀 테스트를 추가했다. editor 28개와 전체 161개 테스트, typecheck, build를 통과했다.
+- Task 4 마지막 후속으로 pointer gesture 중 keyboard 이동이 single-flight를 선점하는 경쟁을 실패 테스트로 재현하고, gesture 동안 Arrow 이동을 차단해 pointer-up의 단일 command를 보장했다. editor 29개와 전체 162개 테스트를 통과했다.

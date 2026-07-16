@@ -379,7 +379,8 @@ export function Canvas({
       offset === undefined ||
       selectedNode === undefined ||
       hasUnsupportedRotation ||
-      mutationDisabled
+      mutationDisabled ||
+      gesture.current !== null
     ) return;
     event.preventDefault();
     const multiplier = event.shiftKey ? 10 : 1;

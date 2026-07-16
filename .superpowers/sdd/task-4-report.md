@@ -157,3 +157,33 @@ npm.cmd run typecheck
 npm.cmd run build
 # tsc, Vite 108-module client build, server build exited 0
 ```
+
+## Keyboard/pointer transaction race 후속
+
+RED:
+
+```text
+npm.cmd test -- tests/editor/canvas.test.tsx -t "ignores keyboard movement"
+# 1 failed: pointerDown → Arrow → pointerUp이 keyboard와 drag command 2개를 전송
+```
+
+GREEN:
+
+- `gesture.current`가 존재하는 동안 Arrow/Shift+Arrow 이동을 무시한다.
+- pointer-up만 단일 drag command를 authoritative 시작 revision으로 전송한다.
+
+최종 검증:
+
+```text
+npm.cmd test -- tests/editor
+# 3 files, 29 tests passed
+
+npm.cmd test
+# 15 files, 162 tests passed
+
+npm.cmd run typecheck
+# app/server TypeScript checks exited 0
+
+npm.cmd run build
+# tsc, Vite 108-module client build, server build exited 0
+```

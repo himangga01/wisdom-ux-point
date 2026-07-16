@@ -261,6 +261,26 @@ describe('SVG canvas', () => {
     );
   });
 
+  it('ignores keyboard movement until the active pointer gesture commits', () => {
+    const api = renderCanvas();
+    const canvas = screen.getByLabelText('디자인 캔버스');
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), {
+      clientX: 10,
+      clientY: 10,
+      pointerId: 31,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 40, clientY: 30, pointerId: 31 });
+
+    fireEvent.keyDown(canvas, { key: 'ArrowRight', shiftKey: true });
+    fireEvent.pointerUp(canvas, { clientX: 40, clientY: 30, pointerId: 31 });
+
+    expect(api.execute).toHaveBeenCalledTimes(1);
+    expect(api.execute).toHaveBeenCalledWith(
+      { type: 'updateNode', nodeId: 'rect-1', patch: { x: 30, y: 20 } },
+      0,
+    );
+  });
+
   it('renders newline text as line-height-spaced tspans', () => {
     const document = rendererDocument();
     (document.nodes['component-label'] as TextNode).lineHeight = 28;
