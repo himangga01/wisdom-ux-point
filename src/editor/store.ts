@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 
+import type { ProjectDocument, SceneNode } from '../model/types.js';
+
 export type ActiveTool = 'select' | 'hand';
 
 export interface Viewport {
@@ -48,4 +50,35 @@ export const useEditorStore = create<EditorState>((set) => ({
 
 export function resetEditorStore(): void {
   useEditorStore.setState(initialEditorState);
+}
+
+export function isNodeEffectivelyInteractive(
+  document: ProjectDocument,
+  nodeId: string,
+): boolean {
+  let currentId: string | null = nodeId;
+  const visited = new Set<string>();
+  while (currentId !== null && !visited.has(currentId)) {
+    visited.add(currentId);
+    const node: SceneNode | undefined = document.nodes[currentId];
+    if (node === undefined || !node.visible || node.locked) return false;
+    currentId = node.parentId;
+  }
+  return currentId === null;
+}
+
+export function hasRotatedCoordinateSystem(
+  document: ProjectDocument,
+  nodeId: string,
+): boolean {
+  let currentId: string | null = nodeId;
+  const visited = new Set<string>();
+  while (currentId !== null && !visited.has(currentId)) {
+    visited.add(currentId);
+    const node: SceneNode | undefined = document.nodes[currentId];
+    if (node === undefined) return false;
+    if (node.rotation % 360 !== 0) return true;
+    currentId = node.parentId;
+  }
+  return false;
 }

@@ -104,8 +104,12 @@ export function NodeView({
   const canInteract = interactive && !node.locked;
   const ownerId = instanceOwnerId ?? (node.type === 'instance' ? node.id : undefined);
   const selectionId = ownerId ?? node.id;
+  const instanceMaster = node.type === 'instance' ? document.nodes[node.componentId] : undefined;
   const hasClip =
-    (node.type === 'frame' || node.type === 'component') && node.clipContent === true;
+    ((node.type === 'frame' || node.type === 'component') && node.clipContent === true) ||
+    (node.type === 'instance' &&
+      instanceMaster?.type === 'component' &&
+      instanceMaster.clipContent === true);
   const clipId = `clip-${safeDomId(renderPath)}-${safeDomId(node.id)}`;
   const transform = node.rotation === 0
     ? `translate(${geometry.x} ${geometry.y})`

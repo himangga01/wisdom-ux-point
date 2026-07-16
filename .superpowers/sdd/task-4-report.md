@@ -60,17 +60,52 @@ npm.cmd test -- tests/editor/canvas.test.tsx
 - 선택 시 8개 resize handle, resize pointer-up에서 command 1회
 - pointer 기준 wheel zoom과 중간 버튼 pan
 
+## Review 후속 RED/GREEN
+
+독립 review에서 확인된 동시성·gesture lifecycle 경계를 각각 회귀 테스트로 먼저 고정했다.
+
+RED 명령:
+
+```text
+npm.cmd test -- tests/editor
+# 3 files, 8 failed / 8 passed
+```
+
+예상 실패를 확인한 항목:
+
+- initial GET과 SSE GET이 역순 완료될 때 낮은 revision이 높은 revision을 덮어씀
+- 빠른 layer command 두 개가 모두 revision 0을 사용함
+- pointer capture/release와 unrelated pointer 필터 부재
+- drag 중 SSE reload 후 gesture 시작 revision 대신 최신 revision을 사용함
+- locked/hidden ancestor 아래 descendant의 Layers/overlay selection이 남음
+- clipping Component의 Instance root에 clip path가 없음
+- 회전 node/ancestor에 axis-aligned overlay와 잘못된 transform command를 제공함
+
+GREEN 구현:
+
+- revision 단조 적용과 authoritative GET 기반 mutation queue를 추가했다.
+- pointer capture/release/cancel, active `pointerId` 추적, unrelated pointer 무시를 추가했다.
+- gesture 시작 revision을 transaction에 저장해 pointer-up command가 그 revision으로 충돌 검증되게 했다.
+- ancestor 전체의 effective visible/locked를 Layers, Canvas selection, overlay, command 시작에 공통 적용했다.
+- Instance가 Component master의 `clipContent`를 상속해 resolved children을 clip한다.
+- 승인된 rotation interaction 제외 범위를 명시해 회전 node/ancestor는 선택만 허용하고 overlay·drag·resize는 경고와 함께 비활성화했다.
+
+추가 unrelated pointer-down 회귀는 먼저 1 test 실패를 확인한 뒤 active pointer guard로 GREEN 전환했다.
+
 ## 최종 검증
 
 ```text
 npm.cmd test -- tests/editor
-# 3 files, 10 tests passed
+# 3 files, 16 tests passed
 
 npm.cmd run typecheck
 # app/server TypeScript checks exited 0
 
 npm.cmd run build
 # tsc build, Vite client build (108 modules), server build exited 0
+
+npm.cmd test
+# 전체 15 files, 149 tests passed
 ```
 
 PowerShell execution policy가 `npm.ps1` 실행을 막아 동일한 공식 Windows shim인 `npm.cmd`로 모든 검증을 수행했다.

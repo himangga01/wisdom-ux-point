@@ -1,21 +1,16 @@
-import type { ApiClient } from './api.js';
 import { useEditorStore } from './store.js';
 
 interface ToolbarProps {
-  api: ApiClient;
   revision: number;
-  onMutationError(error: unknown): void;
+  onUndo(): void;
+  onRedo(): void;
 }
 
-export function Toolbar({ api, revision, onMutationError }: ToolbarProps) {
+export function Toolbar({ revision, onUndo, onRedo }: ToolbarProps) {
   const activeTool = useEditorStore((state) => state.activeTool);
   const setActiveTool = useEditorStore((state) => state.setActiveTool);
   const viewport = useEditorStore((state) => state.viewport);
   const setViewport = useEditorStore((state) => state.setViewport);
-
-  const runHistory = (direction: 'undo' | 'redo'): void => {
-    void api[direction](revision).catch(onMutationError);
-  };
 
   const setZoom = (zoom: number): void => {
     setViewport({ ...viewport, zoom: Math.min(8, Math.max(0.1, zoom)) });
@@ -48,8 +43,8 @@ export function Toolbar({ api, revision, onMutationError }: ToolbarProps) {
       </div>
       <div className="toolbar-spacer" />
       <div className="toolbar-group history-controls" aria-label="편집 기록">
-        <button type="button" aria-label="실행 취소" onClick={() => runHistory('undo')}>↶</button>
-        <button type="button" aria-label="다시 실행" onClick={() => runHistory('redo')}>↷</button>
+        <button type="button" aria-label="실행 취소" onClick={onUndo}>↶</button>
+        <button type="button" aria-label="다시 실행" onClick={onRedo}>↷</button>
       </div>
       <div className="toolbar-group zoom-controls" aria-label="확대 및 축소">
         <button type="button" aria-label="축소" onClick={() => setZoom(viewport.zoom / 1.2)}>−</button>

@@ -1,5 +1,5 @@
 import type { DocumentCommand, ProjectDocument, SceneNode } from '../model/types.js';
-import { useEditorStore } from './store.js';
+import { isNodeEffectivelyInteractive, useEditorStore } from './store.js';
 
 interface LayersPanelProps {
   document: ProjectDocument;
@@ -31,9 +31,12 @@ function LayerRow({ document, pageId, execute, node, depth }: LayerRowProps) {
     : document.nodes[node.parentId]?.children ?? [];
   const index = siblings.indexOf(node.id);
   const isSelected = selectedIds.includes(node.id);
+  const isInteractive = isNodeEffectivelyInteractive(document, node.id);
+  const isAncestorInteractive = node.parentId === null ||
+    isNodeEffectivelyInteractive(document, node.parentId);
 
   const select = (shiftKey: boolean): void => {
-    if (!node.visible || node.locked) return;
+    if (!isInteractive) return;
     if (!shiftKey) {
       setSelectedIds([node.id]);
       return;
@@ -64,7 +67,7 @@ function LayerRow({ document, pageId, execute, node, depth }: LayerRowProps) {
           className="layer-main"
           aria-label={`${node.name} 레이어 선택`}
           aria-pressed={isSelected}
-          disabled={!node.visible || node.locked}
+          disabled={!isInteractive}
           onClick={(event) => select(event.shiftKey)}
         >
           <span className="layer-glyph" aria-hidden="true">{nodeGlyph[node.type]}</span>
@@ -75,6 +78,7 @@ function LayerRow({ document, pageId, execute, node, depth }: LayerRowProps) {
             type="button"
             aria-label={`${node.name} ${node.visible ? '숨기기' : '보이기'}`}
             title={node.visible ? '숨기기' : '보이기'}
+            disabled={!isAncestorInteractive || node.locked}
             onClick={() => execute({
               type: 'updateNode', nodeId: node.id, patch: { visible: !node.visible },
             })}
@@ -85,6 +89,7 @@ function LayerRow({ document, pageId, execute, node, depth }: LayerRowProps) {
             type="button"
             aria-label={`${node.name} ${node.locked ? '잠금 해제' : '잠그기'}`}
             title={node.locked ? '잠금 해제' : '잠그기'}
+            disabled={!isAncestorInteractive}
             onClick={() => execute({
               type: 'updateNode', nodeId: node.id, patch: { locked: !node.locked },
             })}
@@ -95,12 +100,14 @@ function LayerRow({ document, pageId, execute, node, depth }: LayerRowProps) {
             type="button"
             aria-label={`${node.name} 위로 이동`}
             title="위로 이동"
+            disabled={!isInteractive}
             onClick={() => reorder(index + 1)}
           >↑</button>
           <button
             type="button"
             aria-label={`${node.name} 아래로 이동`}
             title="아래로 이동"
+            disabled={!isInteractive}
             onClick={() => reorder(Math.max(0, index - 1))}
           >↓</button>
         </div>

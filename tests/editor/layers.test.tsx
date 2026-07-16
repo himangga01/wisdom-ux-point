@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { App } from '../../src/editor/App.js';
 import { resetEditorStore } from '../../src/editor/store.js';
-import { fixtureApi } from './fixtures.js';
+import { fixtureApi, rectDocument } from './fixtures.js';
 
 afterEach(() => {
   cleanup();
@@ -53,7 +53,24 @@ describe('layers panel', () => {
     expect(api.execute).toHaveBeenNthCalledWith(
       2,
       { type: 'updateNode', nodeId: 'rect-1', patch: { locked: true } },
-      0,
+      1,
     );
+    expect(api.getDocument).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not select a descendant of a locked ancestor', async () => {
+    const user = userEvent.setup();
+    const document = rectDocument();
+    document.nodes['frame-1']!.locked = true;
+    render(<App api={fixtureApi(document)} />);
+
+    const child = await screen.findByLabelText('Rectangle 레이어 선택');
+    expect(child).toBeDisabled();
+    expect(screen.getByLabelText('Rectangle 숨기기')).toBeDisabled();
+    expect(screen.getByLabelText('Rectangle 잠그기')).toBeDisabled();
+    expect(screen.getByLabelText('Rectangle 위로 이동')).toBeDisabled();
+    expect(screen.getByLabelText('Rectangle 아래로 이동')).toBeDisabled();
+    await user.click(child);
+    expect(child).toHaveAttribute('aria-pressed', 'false');
   });
 });

@@ -116,6 +116,7 @@ button:focus-visible {
 .layer-row:hover .layer-actions, .layer-row:focus-within .layer-actions { display: flex; }
 .layer-actions button { width: 23px; height: 23px; padding: 0; border: 0; border-radius: 5px; color: #9698a7; background: transparent; font-size: 10px; cursor: pointer; }
 .layer-actions button:hover { color: white; background: var(--surface-3); }
+.layer-actions button:disabled { color: #535560; background: transparent; cursor: not-allowed; }
 
 .canvas-panel { position: relative; min-width: 0; min-height: 0; overflow: hidden; background: #0d0e13; }
 .design-canvas { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; }
@@ -125,6 +126,7 @@ button:focus-visible {
 .resize-handle { fill: #fbfaff; stroke: #694cf1; }
 .canvas-status { position: absolute; left: 16px; bottom: 14px; display: flex; gap: 8px; pointer-events: none; }
 .canvas-status span { padding: 5px 8px; border: 1px solid var(--border); border-radius: 7px; color: #a8a9b4; background: rgba(19,20,26,.82); backdrop-filter: blur(8px); font-size: 10px; font-weight: 650; }
+.canvas-warning { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); padding: 7px 10px; border: 1px solid rgba(255, 190, 92, .26); border-radius: 8px; color: #ffd99c; background: rgba(71, 48, 16, .9); font-size: 11px; box-shadow: 0 8px 24px rgba(0,0,0,.22); }
 
 .properties-heading { border-bottom: 1px solid var(--border); }
 .live-dot { width: 7px; height: 7px; border-radius: 50%; background: #47d18c; box-shadow: 0 0 0 4px rgba(71, 209, 140, .1); }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { DocumentCommand, ProjectDocument } from '../model/types.js';
 import type { ApiClient } from './api.js';
@@ -17,16 +17,39 @@ function errorMessage(error: unknown): string {
 export function App({ api }: AppProps) {
   const [document, setDocument] = useState<ProjectDocument | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const documentRef = useRef<ProjectDocument | null>(null);
+  const mutationTail = useRef<Promise<void>>(Promise.resolve());
 
-  const reload = useCallback(async (): Promise<void> => {
+  const acceptDocument = useCallback((nextDocument: ProjectDocument): void => {
+    if (
+      documentRef.current !== null &&
+      documentRef.current.revision > nextDocument.revision
+    ) {
+      return;
+    }
+    documentRef.current = nextDocument;
+    setDocument((currentDocument) => {
+      if (
+        currentDocument !== null &&
+        currentDocument.revision > nextDocument.revision
+      ) {
+        return currentDocument;
+      }
+      return nextDocument;
+    });
+  }, []);
+
+  const reload = useCallback(async (): Promise<ProjectDocument | null> => {
     try {
       const nextDocument = await api.getDocument();
-      setDocument(nextDocument);
+      acceptDocument(nextDocument);
       setError(null);
+      return nextDocument;
     } catch (nextError) {
       setError(errorMessage(nextError));
+      return null;
     }
-  }, [api]);
+  }, [acceptDocument, api]);
 
   useEffect(() => {
     let active = true;
@@ -34,7 +57,7 @@ export function App({ api }: AppProps) {
       try {
         const nextDocument = await api.getDocument();
         if (active) {
-          setDocument(nextDocument);
+          acceptDocument(nextDocument);
           setError(null);
         }
       } catch (nextError) {
@@ -49,17 +72,39 @@ export function App({ api }: AppProps) {
       active = false;
       unsubscribe();
     };
-  }, [api]);
+  }, [acceptDocument, api]);
 
   const pageId = useMemo(() => document?.pageOrder[0] ?? '', [document]);
-  const handleMutationError = useCallback((nextError: unknown): void => {
-    setError(errorMessage(nextError));
-    void reload();
+  const enqueueMutation = useCallback((
+    mutate: (expectedRevision: number) => Promise<unknown>,
+    capturedRevision?: number,
+  ): Promise<void> => {
+    const operation = mutationTail.current.then(async () => {
+      let currentDocument = documentRef.current;
+      if (currentDocument === null) currentDocument = await reload();
+      if (currentDocument === null) return;
+      await mutate(capturedRevision ?? currentDocument.revision);
+      await reload();
+    });
+    const handled = operation.catch(async (nextError: unknown) => {
+      setError(errorMessage(nextError));
+      await reload();
+    });
+    mutationTail.current = handled;
+    return handled;
   }, [reload]);
-  const execute = useCallback((command: DocumentCommand): void => {
-    if (document === null) return;
-    void api.execute(command, document.revision).catch(handleMutationError);
-  }, [api, document, handleMutationError]);
+  const execute = useCallback((command: DocumentCommand, capturedRevision?: number): void => {
+    void enqueueMutation(
+      (expectedRevision) => api.execute(command, expectedRevision),
+      capturedRevision,
+    );
+  }, [api, enqueueMutation]);
+  const undo = useCallback((): void => {
+    void enqueueMutation((expectedRevision) => api.undo(expectedRevision));
+  }, [api, enqueueMutation]);
+  const redo = useCallback((): void => {
+    void enqueueMutation((expectedRevision) => api.redo(expectedRevision));
+  }, [api, enqueueMutation]);
 
   if (document === null) {
     return (
@@ -72,7 +117,7 @@ export function App({ api }: AppProps) {
 
   return (
     <div className="app-shell">
-      <Toolbar api={api} revision={document.revision} onMutationError={handleMutationError} />
+      <Toolbar revision={document.revision} onUndo={undo} onRedo={redo} />
       {error !== null && <div className="error-banner" role="alert">{error}</div>}
       <div className="workspace">
         <LayersPanel document={document} pageId={pageId} execute={execute} />
@@ -80,7 +125,8 @@ export function App({ api }: AppProps) {
           api={api}
           document={document}
           pageId={pageId}
-          onMutationError={handleMutationError}
+          executeCommand={execute}
+          onMutationError={(nextError) => setError(errorMessage(nextError))}
         />
         <aside className="properties-panel" aria-label="속성 패널">
           <div className="panel-heading properties-heading">

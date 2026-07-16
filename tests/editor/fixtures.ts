@@ -179,11 +179,14 @@ export function fixtureApi(initial = rectDocument()): FixtureApi {
   const listeners = new Set<(event: RevisionEvent) => void>();
   const api: FixtureApi = {
     getDocument: vi.fn(async () => structuredClone(document)),
-    execute: vi.fn(async (_command: DocumentCommand) => ({
-      revision: document.revision + 1,
-      changedNodeIds: [],
-      document: { ...structuredClone(document), revision: document.revision + 1 },
-    })),
+    execute: vi.fn(async (_command: DocumentCommand, expectedRevision: number) => {
+      document = { ...document, revision: expectedRevision + 1 };
+      return {
+        revision: document.revision,
+        changedNodeIds: [],
+        document: structuredClone(document),
+      };
+    }),
     undo: vi.fn(async () => ({
       revision: document.revision + 1,
       changedNodeIds: [],

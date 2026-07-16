@@ -13,3 +13,5 @@
 - Task 3 persistence follow-up에서 pending save 실패와 concurrent close의 false-success 경쟁을 재현하고, dirty 검사를 persistence tail 내부로 직렬화해 close가 retry 또는 reject하도록 수정했다.
 - Task 4 React SVG 편집기를 테스트 우선으로 구현했다. 서비스 문서 재조회형 REST/SSE client, UI 전용 store, 한국어 3패널 shell, 레이어 reorder/hide/lock, primitive·asset·resolved Instance renderer, 중첩 clip path, 선택·Shift 선택, wheel zoom, Space/중간 버튼 pan, 단일 drag/8방향 resize transaction을 추가했다.
 - Task 4 검증에서 editor 테스트 10개, 앱/서버 TypeScript 검사, Vite/서버 build를 통과했다. RED/GREEN 근거는 `.superpowers/sdd/task-4-report.md`에 기록했다.
+- Task 4 review 후속으로 GET 역순 revision race, 연속 mutation revision queue, pointer capture/cancel, gesture 시작 revision, ancestor hide/lock, Instance clip 상속을 실패 테스트로 재현하고 보강했다. 제외 범위인 회전 좌표 gesture는 잘못된 command 대신 overlay와 transform을 명시적으로 비활성화했다.
+- Task 4 최종 검증에서 editor 16개와 전체 149개 테스트, 앱/서버 typecheck, Vite/서버 build가 통과했다.

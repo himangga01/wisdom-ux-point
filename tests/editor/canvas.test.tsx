@@ -94,8 +94,11 @@ describe('SVG canvas', () => {
   it('renders nested clipping, asset images, and resolved component overrides', () => {
     renderCanvas(rendererDocument());
 
-    expect(document.querySelectorAll('clipPath')).toHaveLength(2);
+    expect(document.querySelectorAll('clipPath')).toHaveLength(3);
     expect(screen.getByText('인스턴스 제목')).toBeInTheDocument();
+    expect(
+      screen.getByTestId('node-instance-1').querySelector('g[clip-path]'),
+    ).toBeInTheDocument();
     expect(screen.getByTestId('node-image-1').querySelector('image')).toHaveAttribute(
       'href',
       '/api/assets/asset-1',
@@ -153,5 +156,116 @@ describe('SVG canvas', () => {
       y: zoomed.y + 40,
       zoom: zoomed.zoom,
     });
+  });
+
+  it('captures the active pointer for the full gesture lifecycle', () => {
+    const api = renderCanvas();
+    const canvas = screen.getByLabelText('디자인 캔버스') as SVGSVGElement;
+    const setPointerCapture = vi.fn();
+    const releasePointerCapture = vi.fn();
+    Object.assign(canvas, {
+      setPointerCapture,
+      releasePointerCapture,
+      hasPointerCapture: () => true,
+    });
+
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), {
+      clientX: 10,
+      clientY: 10,
+      pointerId: 7,
+    });
+    expect(setPointerCapture).toHaveBeenCalledWith(7);
+
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), {
+      clientX: 30,
+      clientY: 30,
+      pointerId: 99,
+    });
+    expect(setPointerCapture).not.toHaveBeenCalledWith(99);
+    fireEvent.pointerMove(canvas, { clientX: 80, clientY: 50, pointerId: 99 });
+    fireEvent.pointerCancel(canvas, { pointerId: 99 });
+    expect(useEditorStore.getState().transformPreview).toMatchObject({ x: 0, y: 0 });
+
+    fireEvent.pointerUp(canvas, { clientX: 10, clientY: 10, pointerId: 7 });
+    expect(releasePointerCapture).toHaveBeenCalledWith(7);
+
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), {
+      clientX: 10,
+      clientY: 10,
+      pointerId: 8,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 40, clientY: 30, pointerId: 8 });
+    fireEvent.pointerCancel(canvas, { pointerId: 8 });
+    expect(releasePointerCapture).toHaveBeenCalledWith(8);
+    expect(useEditorStore.getState().transformPreview).toBeNull();
+    expect(api.execute).not.toHaveBeenCalled();
+  });
+
+  it('commits against the revision captured when the gesture started', () => {
+    const initial = rectDocument();
+    const api = fixtureApi(initial);
+    const view = render(
+      <Canvas
+        api={api}
+        document={initial}
+        pageId="page-1"
+        onMutationError={vi.fn()}
+      />,
+    );
+    const canvas = screen.getByLabelText('디자인 캔버스');
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), {
+      clientX: 10,
+      clientY: 10,
+      pointerId: 8,
+    });
+
+    const reloaded = structuredClone(initial);
+    reloaded.revision = 1;
+    view.rerender(
+      <Canvas
+        api={api}
+        document={reloaded}
+        pageId="page-1"
+        onMutationError={vi.fn()}
+      />,
+    );
+    fireEvent.pointerMove(canvas, { clientX: 40, clientY: 30, pointerId: 8 });
+    fireEvent.pointerUp(canvas, { clientX: 40, clientY: 30, pointerId: 8 });
+
+    expect(api.execute).toHaveBeenCalledWith(
+      { type: 'updateNode', nodeId: 'rect-1', patch: { x: 30, y: 20 } },
+      0,
+    );
+  });
+
+  it('clears selection when an ancestor becomes hidden or locked', () => {
+    const document = rectDocument();
+    document.nodes['frame-1']!.locked = true;
+    useEditorStore.setState({ selectedIds: ['rect-1'] });
+
+    renderCanvas(document);
+
+    expect(useEditorStore.getState().selectedIds).toEqual([]);
+    expect(screen.queryByTestId('selection-overlay')).not.toBeInTheDocument();
+  });
+
+  it('does not offer transform gestures inside a rotated coordinate system', () => {
+    const document = rectDocument();
+    document.nodes['frame-1']!.rotation = 15;
+    const api = renderCanvas(document);
+    const canvas = screen.getByLabelText('디자인 캔버스');
+
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), {
+      clientX: 10,
+      clientY: 10,
+      pointerId: 9,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 60, clientY: 40, pointerId: 9 });
+    fireEvent.pointerUp(canvas, { clientX: 60, clientY: 40, pointerId: 9 });
+
+    expect(useEditorStore.getState().selectedIds).toEqual(['rect-1']);
+    expect(screen.queryByTestId('selection-overlay')).not.toBeInTheDocument();
+    expect(screen.getByText('회전된 레이어의 이동과 크기 조절은 지원하지 않습니다.')).toBeInTheDocument();
+    expect(api.execute).not.toHaveBeenCalled();
   });
 });

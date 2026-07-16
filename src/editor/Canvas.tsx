@@ -8,6 +8,7 @@ import {
 
 import { resolveNode } from '../model/components.js';
 import type { ProjectDocument, SceneNode } from '../model/types.js';
+import type { DocumentCommand } from '../model/types.js';
 import type { ApiClient } from './api.js';
 import { NodeView } from './NodeView.js';
 import {
@@ -15,12 +16,19 @@ import {
   type ResizeHandle,
   type SelectionGeometry,
 } from './SelectionOverlay.js';
-import { useEditorStore, type TransformPreview, type Viewport } from './store.js';
+import {
+  hasRotatedCoordinateSystem,
+  isNodeEffectivelyInteractive,
+  useEditorStore,
+  type TransformPreview,
+  type Viewport,
+} from './store.js';
 
 export interface CanvasProps {
   api: ApiClient;
   document: ProjectDocument;
   pageId: string;
+  executeCommand?(command: DocumentCommand, capturedRevision: number): void;
   onMutationError(error: unknown): void;
 }
 
@@ -36,6 +44,9 @@ type Gesture =
       start: Point;
       origin: TransformPreview;
       zoom: number;
+      pointerId: number;
+      capturedRevision: number;
+      captureTarget: SVGSVGElement | null;
     }
   | {
       kind: 'resize';
@@ -44,11 +55,16 @@ type Gesture =
       start: Point;
       origin: TransformPreview;
       zoom: number;
+      pointerId: number;
+      capturedRevision: number;
+      captureTarget: SVGSVGElement | null;
     }
   | {
       kind: 'pan';
       start: Point;
       origin: Viewport;
+      pointerId: number;
+      captureTarget: SVGSVGElement | null;
     };
 
 function previewFor(node: SceneNode): TransformPreview {
@@ -120,7 +136,42 @@ function isCanvasBackground(target: EventTarget | null, canvas: SVGSVGElement): 
   );
 }
 
-export function Canvas({ api, document, pageId, onMutationError }: CanvasProps) {
+function svgCanvasFor(element: SVGElement): SVGSVGElement | null {
+  return element instanceof SVGSVGElement ? element : element.ownerSVGElement;
+}
+
+function capturePointer(element: SVGElement, pointerId: number): SVGSVGElement | null {
+  const canvas = svgCanvasFor(element);
+  try {
+    canvas?.setPointerCapture(pointerId);
+  } catch {
+    return null;
+  }
+  return canvas;
+}
+
+function releasePointer(current: Gesture): void {
+  const canvas = current.captureTarget;
+  if (canvas === null) return;
+  try {
+    if (!canvas.hasPointerCapture(pointerIdFor(current))) return;
+    canvas.releasePointerCapture(pointerIdFor(current));
+  } catch {
+    // Pointer capture may already have been released by the browser.
+  }
+}
+
+function pointerIdFor(current: Gesture): number {
+  return current.pointerId;
+}
+
+export function Canvas({
+  api,
+  document,
+  pageId,
+  executeCommand,
+  onMutationError,
+}: CanvasProps) {
   const selectedIds = useEditorStore((state) => state.selectedIds);
   const activeTool = useEditorStore((state) => state.activeTool);
   const viewport = useEditorStore((state) => state.viewport);
@@ -136,8 +187,13 @@ export function Canvas({ api, document, pageId, onMutationError }: CanvasProps) 
     () => (page?.rootIds ?? []).map((id) => resolveNode(document, id)),
     [document, page?.rootIds],
   );
-  const selectedNode = selectedIds.length === 1 ? document.nodes[selectedIds[0] ?? ''] : undefined;
-  const selectionGeometry = selectedNode === undefined
+  const selectedId = selectedIds.length === 1 ? selectedIds[0] : undefined;
+  const selectedNode = selectedId !== undefined && isNodeEffectivelyInteractive(document, selectedId)
+    ? document.nodes[selectedId]
+    : undefined;
+  const hasUnsupportedRotation = selectedNode !== undefined &&
+    hasRotatedCoordinateSystem(document, selectedNode.id);
+  const selectionGeometry = selectedNode === undefined || hasUnsupportedRotation
     ? null
     : worldGeometry(document, selectedNode.id, transformPreview);
 
@@ -161,8 +217,7 @@ export function Canvas({ api, document, pageId, onMutationError }: CanvasProps) 
 
   useEffect(() => {
     const validSelection = selectedIds.filter((id) => {
-      const node = document.nodes[id];
-      return node !== undefined && node.visible && !node.locked;
+      return isNodeEffectivelyInteractive(document, id);
     });
     if (validSelection.length !== selectedIds.length) setSelectedIds(validSelection);
   }, [document, selectedIds, setSelectedIds]);
@@ -171,10 +226,11 @@ export function Canvas({ api, document, pageId, onMutationError }: CanvasProps) 
     nodeId: string,
     event: ReactPointerEvent<SVGGElement>,
   ): void => {
+    if (gesture.current !== null) return;
     if (event.button !== 0 || activeTool === 'hand' || spacePressed.current) return;
     event.stopPropagation();
     const node = document.nodes[nodeId];
-    if (node === undefined || !node.visible || node.locked) return;
+    if (node === undefined || !isNodeEffectivelyInteractive(document, nodeId)) return;
 
     const isSelected = selectedIds.includes(nodeId);
     if (event.shiftKey) {
@@ -185,14 +241,19 @@ export function Canvas({ api, document, pageId, onMutationError }: CanvasProps) 
     }
 
     setSelectedIds([nodeId]);
+    if (hasRotatedCoordinateSystem(document, nodeId)) return;
     const origin = previewFor(node);
     setTransformPreview(origin);
+    const captureTarget = capturePointer(event.currentTarget, event.pointerId);
     gesture.current = {
       kind: 'drag',
       nodeId,
       start: { x: event.clientX, y: event.clientY },
       origin,
       zoom: viewport.zoom,
+      pointerId: event.pointerId,
+      capturedRevision: document.revision,
+      captureTarget,
     };
   };
 
@@ -200,11 +261,13 @@ export function Canvas({ api, document, pageId, onMutationError }: CanvasProps) 
     handle: ResizeHandle,
     event: ReactPointerEvent<SVGRectElement>,
   ): void => {
+    if (gesture.current !== null) return;
     event.preventDefault();
     event.stopPropagation();
     if (selectedNode === undefined) return;
     const origin = previewFor(selectedNode);
     setTransformPreview(origin);
+    const captureTarget = capturePointer(event.currentTarget, event.pointerId);
     gesture.current = {
       kind: 'resize',
       nodeId: selectedNode.id,
@@ -212,19 +275,26 @@ export function Canvas({ api, document, pageId, onMutationError }: CanvasProps) 
       start: { x: event.clientX, y: event.clientY },
       origin,
       zoom: viewport.zoom,
+      pointerId: event.pointerId,
+      capturedRevision: document.revision,
+      captureTarget,
     };
   };
 
   const handlePointerDown = (event: ReactPointerEvent<SVGSVGElement>): void => {
+    if (gesture.current !== null) return;
     const shouldPan = event.button === 1 || (
       event.button === 0 && (activeTool === 'hand' || spacePressed.current)
     );
     if (shouldPan) {
       event.preventDefault();
+      const captureTarget = capturePointer(event.currentTarget, event.pointerId);
       gesture.current = {
         kind: 'pan',
         start: { x: event.clientX, y: event.clientY },
         origin: viewport,
+        pointerId: event.pointerId,
+        captureTarget,
       };
       return;
     }
@@ -235,7 +305,7 @@ export function Canvas({ api, document, pageId, onMutationError }: CanvasProps) 
 
   const handlePointerMove = (event: ReactPointerEvent<SVGSVGElement>): void => {
     const current = gesture.current;
-    if (current === null) return;
+    if (current === null || event.pointerId !== current.pointerId) return;
     const dx = event.clientX - current.start.x;
     const dy = event.clientY - current.start.y;
     if (current.kind === 'pan') {
@@ -259,23 +329,32 @@ export function Canvas({ api, document, pageId, onMutationError }: CanvasProps) 
     setTransformPreview(resizedPreview(current.origin, current.handle, worldDx, worldDy));
   };
 
-  const finishGesture = (): void => {
+  const finishGesture = (event: ReactPointerEvent<SVGSVGElement>): void => {
     const current = gesture.current;
+    if (current === null || event.pointerId !== current.pointerId) return;
+    releasePointer(current);
     gesture.current = null;
-    if (current === null || current.kind === 'pan') return;
+    if (current.kind === 'pan') return;
     const preview = useEditorStore.getState().transformPreview;
     setTransformPreview(null);
     if (preview === null || !hasTransformChanged(current.origin, preview)) return;
     const patch = current.kind === 'drag'
       ? { x: preview.x, y: preview.y }
       : { x: preview.x, y: preview.y, width: preview.width, height: preview.height };
-    void api.execute(
-      { type: 'updateNode', nodeId: current.nodeId, patch },
-      document.revision,
-    ).catch(onMutationError);
+    const command: DocumentCommand = {
+      type: 'updateNode', nodeId: current.nodeId, patch,
+    };
+    if (executeCommand !== undefined) {
+      executeCommand(command, current.capturedRevision);
+    } else {
+      void api.execute(command, current.capturedRevision).catch(onMutationError);
+    }
   };
 
-  const cancelGesture = (): void => {
+  const cancelGesture = (event: ReactPointerEvent<SVGSVGElement>): void => {
+    const current = gesture.current;
+    if (current === null || event.pointerId !== current.pointerId) return;
+    releasePointer(current);
     gesture.current = null;
     setTransformPreview(null);
   };
@@ -345,6 +424,11 @@ export function Canvas({ api, document, pageId, onMutationError }: CanvasProps) 
         <span>{page?.name ?? '빈 페이지'}</span>
         <span>{Math.round(viewport.zoom * 100)}%</span>
       </div>
+      {hasUnsupportedRotation && (
+        <div className="canvas-warning" role="status">
+          회전된 레이어의 이동과 크기 조절은 지원하지 않습니다.
+        </div>
+      )}
     </main>
   );
 }
