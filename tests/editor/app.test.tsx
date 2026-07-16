@@ -31,7 +31,8 @@ describe('editor shell', () => {
     expect(screen.getByText('Rectangle')).toBeInTheDocument();
     expect(screen.getByLabelText('디자인 캔버스')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '속성' })).toBeInTheDocument();
-    expect(screen.getByText('속성 편집은 다음 단계에서 연결됩니다.')).toBeInTheDocument();
+    expect(screen.getByText('레이어 하나를 선택하면 편집할 수 있습니다.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '프로토타입 미리보기' })).toBeInTheDocument();
   });
 
   it('reloads the authoritative document after a revision event', async () => {
@@ -83,5 +84,19 @@ describe('editor shell', () => {
     expect(screen.queryByTestId('node-rect-1')).not.toBeInTheDocument();
     expect(screen.getByTestId('node-rect-2')).toBeInTheDocument();
     expect(screen.getByText('Second Rectangle')).toBeInTheDocument();
+  });
+
+  it('connects selection to properties and opens Preview from the toolbar', async () => {
+    const user = userEvent.setup();
+    render(<App api={fixtureApi()} />);
+
+    await user.click(await screen.findByLabelText('Rectangle 레이어 선택'));
+    expect(screen.getByRole('heading', { name: '기하' })).toBeInTheDocument();
+    expect(screen.getByLabelText('너비')).toHaveValue('120');
+
+    await user.click(screen.getByRole('button', { name: '프로토타입 미리보기' }));
+    expect(screen.getByRole('dialog', { name: '프로토타입 미리보기' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '미리보기 닫기' }));
+    expect(screen.queryByRole('dialog', { name: '프로토타입 미리보기' })).not.toBeInTheDocument();
   });
 });

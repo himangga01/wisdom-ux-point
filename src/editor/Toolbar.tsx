@@ -5,9 +5,10 @@ interface ToolbarProps {
   mutationDisabled: boolean;
   onUndo(): void;
   onRedo(): void;
+  onOpenPreview(): void;
 }
 
-export function Toolbar({ revision, mutationDisabled, onUndo, onRedo }: ToolbarProps) {
+export function Toolbar({ revision, mutationDisabled, onUndo, onRedo, onOpenPreview }: ToolbarProps) {
   const activeTool = useEditorStore((state) => state.activeTool);
   const setActiveTool = useEditorStore((state) => state.setActiveTool);
   const viewport = useEditorStore((state) => state.viewport);
@@ -43,6 +44,11 @@ export function Toolbar({ revision, mutationDisabled, onUndo, onRedo }: ToolbarP
         </button>
       </div>
       <div className="toolbar-spacer" />
+      <div className="toolbar-group preview-control">
+        <button type="button" aria-label="프로토타입 미리보기" onClick={onOpenPreview}>
+          <span aria-hidden="true">▶</span> 미리보기
+        </button>
+      </div>
       <div className="toolbar-group history-controls" aria-label="편집 기록">
         <button type="button" aria-label="실행 취소" disabled={mutationDisabled} onClick={onUndo}>↶</button>
         <button type="button" aria-label="다시 실행" disabled={mutationDisabled} onClick={onRedo}>↷</button>

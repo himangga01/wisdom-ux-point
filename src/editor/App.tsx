@@ -4,6 +4,8 @@ import type { DocumentCommand, ProjectDocument } from '../model/types.js';
 import type { ApiClient } from './api.js';
 import { Canvas } from './Canvas.js';
 import { LayersPanel } from './LayersPanel.js';
+import { Preview } from './Preview.js';
+import { PropertiesPanel } from './PropertiesPanel.js';
 import { Toolbar } from './Toolbar.js';
 import { useEditorStore } from './store.js';
 
@@ -20,8 +22,11 @@ export function App({ api }: AppProps) {
   const [error, setError] = useState<string | null>(null);
   const [isMutationPending, setMutationPending] = useState(false);
   const activePageId = useEditorStore((state) => state.activePageId);
+  const selectedIds = useEditorStore((state) => state.selectedIds);
+  const isPreviewOpen = useEditorStore((state) => state.isPreviewOpen);
   const setActivePageId = useEditorStore((state) => state.setActivePageId);
   const setSelectedIds = useEditorStore((state) => state.setSelectedIds);
+  const setPreviewOpen = useEditorStore((state) => state.setPreviewOpen);
   const documentRef = useRef<ProjectDocument | null>(null);
   const mutationTail = useRef<Promise<void>>(Promise.resolve());
   const mutationPendingRef = useRef(false);
@@ -103,14 +108,22 @@ export function App({ api }: AppProps) {
   const enqueueMutation = useCallback((
     mutate: (expectedRevision: number) => Promise<unknown>,
     capturedRevision?: number,
+    propagateError = false,
   ): Promise<void> => {
-    if (mutationPendingRef.current) return Promise.resolve();
+    if (mutationPendingRef.current) {
+      return propagateError
+        ? Promise.reject(new Error('다른 변경을 저장하는 중입니다. 잠시 후 다시 시도하세요.'))
+        : Promise.resolve();
+    }
     mutationPendingRef.current = true;
     setMutationPending(true);
     const operation = mutationTail.current.then(async () => {
       let currentDocument = documentRef.current;
       if (currentDocument === null) currentDocument = await reload();
-      if (currentDocument === null) return;
+      if (currentDocument === null) {
+        if (propagateError) throw new Error('최신 문서를 불러오지 못했습니다.');
+        return;
+      }
       await mutate(capturedRevision ?? currentDocument.revision);
       await reload();
     });
@@ -118,12 +131,13 @@ export function App({ api }: AppProps) {
       .catch(async (nextError: unknown) => {
         setError(errorMessage(nextError));
         await reload();
+        if (propagateError) throw nextError;
       })
       .finally(() => {
         mutationPendingRef.current = false;
         setMutationPending(false);
       });
-    mutationTail.current = handled;
+    mutationTail.current = handled.catch(() => undefined);
     return handled;
   }, [reload]);
   const execute = useCallback((command: DocumentCommand, capturedRevision?: number): void => {
@@ -132,6 +146,14 @@ export function App({ api }: AppProps) {
       capturedRevision,
     );
   }, [api, enqueueMutation]);
+  const executeProperties = useCallback((
+    command: DocumentCommand,
+    capturedRevision: number,
+  ): Promise<void> => enqueueMutation(
+    (expectedRevision) => api.execute(command, expectedRevision),
+    capturedRevision,
+    true,
+  ), [api, enqueueMutation]);
   const undo = useCallback((): void => {
     void enqueueMutation((expectedRevision) => api.undo(expectedRevision));
   }, [api, enqueueMutation]);
@@ -155,6 +177,7 @@ export function App({ api }: AppProps) {
         mutationDisabled={isMutationPending}
         onUndo={undo}
         onRedo={redo}
+        onOpenPreview={() => setPreviewOpen(true)}
       />
       {error !== null && <div className="error-banner" role="alert">{error}</div>}
       <div className="workspace">
@@ -173,18 +196,22 @@ export function App({ api }: AppProps) {
           executeCommand={execute}
           onMutationError={(nextError) => setError(errorMessage(nextError))}
         />
-        <aside className="properties-panel" aria-label="속성 패널">
-          <div className="panel-heading properties-heading">
-            <h2>속성</h2>
-            <span className="live-dot" title="서비스 문서와 동기화됨" />
-          </div>
-          <div className="properties-empty">
-            <span className="properties-icon" aria-hidden="true">◇</span>
-            <strong>레이어를 선택하세요</strong>
-            <p>속성 편집은 다음 단계에서 연결됩니다.</p>
-          </div>
-        </aside>
+        <PropertiesPanel
+          document={document}
+          selectedId={selectedIds.length === 1 ? selectedIds[0] : undefined}
+          mutationDisabled={isMutationPending}
+          execute={executeProperties}
+        />
       </div>
+      {isPreviewOpen && (
+        <Preview
+          document={document}
+          startPageId={
+            document.pageOrder.find((candidateId) => document.pages[candidateId]?.flowStart === true) ?? pageId
+          }
+          onClose={() => setPreviewOpen(false)}
+        />
+      )}
     </div>
   );
 }
