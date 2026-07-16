@@ -52,6 +52,8 @@ vi.mock('node:fs/promises', async () => {
 });
 
 import { AssetStore } from '../../server/assets.js';
+import { createApp } from '../../server/app.js';
+import { DocumentService } from '../../server/documentService.js';
 import { JsonRepository } from '../../server/repository.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
 
@@ -97,14 +99,31 @@ describe('AssetStore garbage collection lease race', () => {
     await expect(store.read(asset.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
   });
 
-  it('never lets an old lease release delete an asset durably re-retained before a new GC', async () => {
+  it('uses the latest durable retained set when release schedules garbage collection', async () => {
     const workspace = await mkdtemp(join(tmpdir(), 'localframe-gc-reretain-'));
     directories.push(workspace);
     const store = new AssetStore(workspace);
     const asset = await store.put(pngBytes, 'image/png');
+    const initial = createDefaultDocument('Initially retained');
+    initial.assets[asset.id] = asset;
+    initial.nodes['old-image'] = {
+      id: 'old-image', type: 'image', name: 'Old image', parentId: 'frame-product',
+      children: [], x: 0, y: 0, width: 10, height: 10, rotation: 0,
+      visible: true, locked: false, opacity: 1, fill: 'transparent', stroke: 'transparent',
+      strokeWidth: 0, cornerRadius: 0, horizontalSizing: 'fixed', verticalSizing: 'fixed',
+      assetId: asset.id, fit: 'fit',
+    };
+    initial.nodes['frame-product']!.children.push('old-image');
+    const service = new DocumentService(new JsonRepository(workspace), initial, {
+      historyEntries: 0,
+    });
+    createApp({ service, assetStore: store });
     const release = await store.leaseAssets([asset.id]);
 
-    expect(await store.collectGarbage(new Set())).toBe(0);
+    await service.execute({ type: 'deleteNode', nodeId: 'old-image' }, 0);
+    await service.execute({
+      type: 'updateNode', nodeId: 'frame-product', patch: { x: 1 },
+    }, 1);
     const imported = createDefaultDocument('Durably re-retained');
     imported.assets[asset.id] = asset;
     imported.nodes['reimported-image'] = {
@@ -115,7 +134,7 @@ describe('AssetStore garbage collection lease race', () => {
       assetId: asset.id, fit: 'fit',
     };
     imported.nodes['frame-product']!.children.push('reimported-image');
-    await new JsonRepository(workspace).save(imported);
+    await service.replaceDocument(imported, 2);
 
     deleteControl.scanTarget = store.assetDirectory;
     let reachedScan!: () => void;
@@ -126,12 +145,14 @@ describe('AssetStore garbage collection lease race', () => {
       reachedScan();
       await scanGate;
     };
-    const collecting = store.collectGarbage(new Set([asset.id]));
+    const releasing = release();
     await atScan;
-    await release();
     resumeScan();
-    expect(await collecting).toBe(0);
+    await releasing;
+    await store.waitForLeaseCleanup();
 
     await expect(store.read(asset.id)).resolves.toMatchObject({ metadata: { id: asset.id } });
+    expect(service.retainsAsset(asset.id)).toBe(true);
+    await service.close();
   });
 });

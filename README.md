@@ -74,7 +74,7 @@ asset은 SHA-256 ID로 중복 제거하고 읽기·동일 해시 재사용 때 �
 
 서비스 시작 시 5분보다 오래된 원자 저장 임시 파일을 정리합니다. LocalFrame의 정확한 hash·확장자·UUID 패턴과 일치하는 일반 파일만 대상으로 하며, 최근 파일·심볼릭 링크·임의 사용자 파일은 건드리지 않습니다.
 
-격리 파일 사용량은 `/api/status`의 `recovery.quarantineCount`와 `recovery.quarantineBytes`로 관찰할 수 있습니다. 이름이 정확히 `document.corrupt-<timestamp>-<id>.json`인 일반 파일만 오래된 순서대로 정리하며 최신 복구 사건의 파일은 보호합니다. 기본 보존 한도는 20개 또는 총 128 MiB이고, 다른 사용자 파일·디렉터리·심볼릭 링크는 삭제하지 않습니다.
+격리 파일 사용량은 `/api/status`의 `recovery.quarantineCount`와 `recovery.quarantineBytes`로 관찰할 수 있습니다. 이름이 정확히 `document.corrupt-<timestamp>-<id>.json`인 일반 파일만 오래된 순서대로 정리하며 최신 복구 사건의 파일은 primary 우선 최대 2개까지 보호합니다. 기본 보존 한도는 20개 또는 총 128 MiB이고, 다른 사용자 파일·디렉터리·심볼릭 링크는 삭제하지 않습니다.
 
 ## Figma와 파일 교환
 

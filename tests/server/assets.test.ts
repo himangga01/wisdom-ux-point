@@ -151,6 +151,87 @@ describe('AssetStore', () => {
     await expect(store.read(first.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
   });
 
+  it('reclaims a leased unreferenced asset after release without another mutation and unblocks exact quota', async () => {
+    const workspace = await temporaryDirectory();
+    const secondBytes = Buffer.concat([pngBytes, Buffer.from([1])]);
+    const storage = new WorkspaceStorageCoordinator(workspace, {
+      workspaceBytes: secondBytes.length,
+      assetBytes: secondBytes.length,
+      exportBytes: 1024,
+      exportFiles: 10,
+    });
+    const store = new AssetStore(workspace, storage);
+    const first = await store.put(pngBytes, 'image/png');
+    const document = createDefaultDocument('Lease release GC');
+    document.assets[first.id] = first;
+    document.nodes['leased-image'] = {
+      id: 'leased-image',
+      type: 'image',
+      name: 'Leased image',
+      parentId: 'frame-product',
+      children: [],
+      x: 0,
+      y: 0,
+      width: 10,
+      height: 10,
+      rotation: 0,
+      visible: true,
+      locked: false,
+      opacity: 1,
+      fill: 'transparent',
+      stroke: 'transparent',
+      strokeWidth: 0,
+      cornerRadius: 0,
+      horizontalSizing: 'fixed',
+      verticalSizing: 'fixed',
+      assetId: first.id,
+      fit: 'fit',
+    };
+    document.nodes['frame-product']!.children.push('leased-image');
+    const service = new DocumentService(new JsonRepository(workspace), document, {
+      historyEntries: 0,
+    });
+    createApp({ service, assetStore: store });
+    const release = await store.leaseAssets([first.id]);
+
+    await service.execute({ type: 'deleteNode', nodeId: 'leased-image' }, 0);
+    await service.execute({
+      type: 'updateNode',
+      nodeId: 'frame-product',
+      patch: { x: 1 },
+    }, 1);
+    await expect(store.put(secondBytes, 'image/png')).rejects.toMatchObject({
+      code: 'WORKSPACE_QUOTA_EXCEEDED',
+    });
+
+    await release();
+    await store.waitForLeaseCleanup();
+
+    await expect(store.put(secondBytes, 'image/png')).resolves.toMatchObject({
+      id: expect.not.stringMatching(first.id),
+    });
+    await expect(store.read(first.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+    await service.close();
+  });
+
+  it('settles scheduled lease cleanup without an unhandled rejection after service shutdown', async () => {
+    const workspace = await temporaryDirectory();
+    const store = new AssetStore(workspace);
+    const asset = await store.put(pngBytes, 'image/png');
+    const service = new DocumentService(
+      new JsonRepository(workspace),
+      createDefaultDocument('Closing lease cleanup'),
+      { historyEntries: 0 },
+    );
+    createApp({ service, assetStore: store });
+    const release = await store.leaseAssets([asset.id]);
+
+    await service.close();
+    await expect(release()).resolves.toBeUndefined();
+    await expect(store.waitForLeaseCleanup()).resolves.toBeUndefined();
+    await expect(store.read(asset.id)).resolves.toMatchObject({ metadata: { id: asset.id } });
+  });
+
   it('protects an active staged asset from unrelated garbage collection', async () => {
     const workspace = await temporaryDirectory();
     const store = new AssetStore(workspace);

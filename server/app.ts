@@ -220,6 +220,9 @@ export function createApp(options: CreateAppOptions): express.Express {
     options.service.setAssetGarbageCollector(async (retainedAssetIds) => {
       await options.assetStore!.collectGarbage(retainedAssetIds);
     });
+    options.assetStore.setLeaseCleanupWakeup(async () => {
+      await options.service.requestAssetGarbageCollection();
+    });
   }
   const sseClients = options.sseClients ?? new SseClientRegistry();
   const allowedHosts = new Set(

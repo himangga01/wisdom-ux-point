@@ -261,6 +261,41 @@ describe('JsonRepository', () => {
     });
   });
 
+  it('caps adversarial persisted quarantine protection to two canonical incident files', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    const document = createDefaultDocument('Healthy adversarial quarantine startup');
+    await repository.save(document);
+    const names = await seedQuarantines(repository.workspaceDirectory, MAX_QUARANTINE_FILES + 3);
+    const primary = names.at(-1)!;
+    await writeFile(repository.recoveryPath, JSON.stringify({
+      state: 'recovered-from-backup',
+      message: 'Prior recovery with hostile protection list',
+      quarantinedFile: primary,
+      quarantinedFiles: names,
+      quarantineCount: names.length,
+      quarantineBytes: names.reduce((sum, _name, index) => sum + `old-${index}`.length, 0),
+      recoveredAt: '2026-07-16T00:00:00.000Z',
+    }), 'utf8');
+
+    await expect(repository.load()).resolves.toEqual(document);
+
+    const remaining = (await readdir(repository.workspaceDirectory))
+      .filter((name) => /^document\.corrupt-/.test(name));
+    expect(remaining).toHaveLength(MAX_QUARANTINE_FILES);
+    expect(remaining).toContain(primary);
+    expect(repository.getRecoveryStatus()).toMatchObject({
+      quarantinedFile: primary,
+      quarantinedFiles: [primary, names[0]],
+      quarantineCount: MAX_QUARANTINE_FILES,
+    });
+    const persisted = JSON.parse(await readFile(repository.recoveryPath, 'utf8')) as {
+      quarantinedFile?: string;
+      quarantinedFiles?: string[];
+    };
+    expect(persisted.quarantinedFile).toBe(primary);
+    expect(persisted.quarantinedFiles).toEqual([primary, names[0]]);
+  });
+
   it('enforces quarantine retention when both current and backup are absent', async () => {
     const repository = new JsonRepository(await temporaryDirectory());
     await seedQuarantines(repository.workspaceDirectory, MAX_QUARANTINE_FILES + 3);

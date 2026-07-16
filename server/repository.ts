@@ -150,6 +150,7 @@ export class JsonRepository {
   readonly recoveryPath: string;
   readonly recoveryTemporaryPath: string;
   private recoveryStatus: RepositoryRecoveryStatus = cleanRecoveryStatus;
+  private recoveryMetadataNeedsRefresh = false;
 
   constructor(
     readonly workspaceDirectory: string,
@@ -334,16 +335,18 @@ export class JsonRepository {
   private async refreshQuarantinePolicy(): Promise<void> {
     const protectedNames = new Set<string>();
     const candidates = [
-      ...(this.recoveryStatus.quarantinedFiles ?? []),
       ...(this.recoveryStatus.quarantinedFile === undefined
         ? []
         : [this.recoveryStatus.quarantinedFile]),
+      ...(this.recoveryStatus.quarantinedFiles ?? []),
     ];
     for (const name of candidates) {
       if (/^document\.corrupt-\d+-[a-f0-9-]+\.json$/.test(name)) protectedNames.add(name);
+      if (protectedNames.size >= 2) break;
     }
     const usage = await this.enforceQuarantinePolicy(protectedNames);
     if (
+      !this.recoveryMetadataNeedsRefresh &&
       this.recoveryStatus.quarantineCount === usage.quarantineCount &&
       this.recoveryStatus.quarantineBytes === usage.quarantineBytes
     ) return;
@@ -391,9 +394,11 @@ export class JsonRepository {
     }
     await rename(this.recoveryTemporaryPath, this.recoveryPath);
     this.recoveryStatus = structuredClone(status);
+    this.recoveryMetadataNeedsRefresh = false;
   }
 
   private async loadPersistedRecoveryStatus(): Promise<void> {
+    this.recoveryMetadataNeedsRefresh = false;
     try {
       const source = await readBoundedTextFile(
         this.recoveryPath,
@@ -409,24 +414,41 @@ export class JsonRepository {
       ].includes(String(record.state))) {
         throw new Error('Recovery metadata has an invalid state');
       }
+      const canonicalName = (value: unknown): value is string =>
+        typeof value === 'string' &&
+        /^document\.corrupt-\d+-[a-f0-9-]+\.json$/.test(value);
+      const primary = canonicalName(record.quarantinedFile)
+        ? record.quarantinedFile
+        : undefined;
+      const rawQuarantinedFiles = Array.isArray(record.quarantinedFiles)
+        ? record.quarantinedFiles
+        : undefined;
+      const persistedFiles = rawQuarantinedFiles !== undefined
+        ? rawQuarantinedFiles.filter(canonicalName)
+        : [];
+      const incidentFiles: string[] = [];
+      for (const name of [
+        ...(primary === undefined ? [] : [primary]),
+        ...persistedFiles,
+      ]) {
+        if (!incidentFiles.includes(name)) incidentFiles.push(name);
+        if (incidentFiles.length >= 2) break;
+      }
+      const primaryMatches = primary === incidentFiles[0];
+      const filesMatch = rawQuarantinedFiles !== undefined
+        ? rawQuarantinedFiles.length === incidentFiles.length &&
+          rawQuarantinedFiles.every((name, index) => name === incidentFiles[index])
+        : incidentFiles.length === 0 ||
+          (incidentFiles.length === 1 && incidentFiles[0] === primary);
+      this.recoveryMetadataNeedsRefresh = !primaryMatches || !filesMatch;
       this.recoveryStatus = {
         state: record.state as RecoveryState,
         message: typeof record.message === 'string'
           ? record.message
           : cleanRecoveryStatus.message,
-        ...(typeof record.quarantinedFile === 'string' &&
-          /^document\.corrupt-\d+-[a-f0-9-]+\.json$/.test(record.quarantinedFile)
-          ? { quarantinedFile: record.quarantinedFile }
-          : {}),
-        ...(Array.isArray(record.quarantinedFiles)
-          ? {
-              quarantinedFiles: record.quarantinedFiles.filter(
-                (file): file is string =>
-                  typeof file === 'string' &&
-                  /^document\.corrupt-\d+-[a-f0-9-]+\.json$/.test(file),
-              ),
-            }
-          : {}),
+        ...(incidentFiles.length === 0
+          ? {}
+          : { quarantinedFile: incidentFiles[0], quarantinedFiles: incidentFiles }),
         ...(typeof record.quarantineCount === 'number' &&
           Number.isInteger(record.quarantineCount) && record.quarantineCount >= 0
           ? { quarantineCount: record.quarantineCount }

@@ -551,6 +551,12 @@ export class DocumentService {
     this.assetGarbageCollector = collector;
   }
 
+  requestAssetGarbageCollection(): Promise<void> {
+    return this.serializeMutation(async () => {
+      await this.collectAssetsBestEffort();
+    });
+  }
+
   subscribe(listener: (event: RevisionEvent) => void): () => void {
     this.listeners.add(listener);
     listener({ revision: this.document.revision, changedNodeIds: [], kind: 'snapshot' });

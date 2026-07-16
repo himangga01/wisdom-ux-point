@@ -380,6 +380,10 @@ export class AssetStore {
   private readonly stageLeases = new Map<string, StageLeaseState>();
   private readonly useLeases = new Map<string, number>();
   private readonly hashLocks = new Map<string, Promise<void>>();
+  private leaseCleanupWakeup: (() => Promise<void>) | undefined;
+  private leaseCleanupTail: Promise<void> = Promise.resolve();
+  private leaseCleanupRequested = false;
+  private leaseCleanupRunning = false;
   private nextLeaseId = 0;
 
   constructor(
@@ -555,6 +559,22 @@ export class AssetStore {
     return removed;
   }
 
+  setLeaseCleanupWakeup(wakeup: () => Promise<void>): void {
+    this.leaseCleanupWakeup = wakeup;
+  }
+
+  async waitForLeaseCleanup(): Promise<void> {
+    while (true) {
+      const pending = this.leaseCleanupTail;
+      await pending;
+      if (
+        pending === this.leaseCleanupTail &&
+        !this.leaseCleanupRunning &&
+        !this.leaseCleanupRequested
+      ) return;
+    }
+  }
+
   async leaseAssets(assetIds: Iterable<string>): Promise<() => Promise<void>> {
     const leased = [...new Set(assetIds)];
     const acquired: string[] = [];
@@ -596,13 +616,41 @@ export class AssetStore {
   }
 
   private async releaseAssetLeases(leased: Iterable<string>): Promise<void> {
+    let releasedLastLease = false;
     for (const assetId of leased) {
       await this.withHashLock(assetId, async () => {
         const remaining = (this.useLeases.get(assetId) ?? 1) - 1;
         if (remaining > 0) this.useLeases.set(assetId, remaining);
-        else this.useLeases.delete(assetId);
+        else {
+          this.useLeases.delete(assetId);
+          releasedLastLease = true;
+        }
       });
     }
+    if (releasedLastLease) this.scheduleLeaseCleanup();
+  }
+
+  private scheduleLeaseCleanup(): void {
+    if (this.leaseCleanupWakeup === undefined) return;
+    this.leaseCleanupRequested = true;
+    if (this.leaseCleanupRunning) return;
+    this.leaseCleanupRunning = true;
+    const run = (async () => {
+      try {
+        while (this.leaseCleanupRequested) {
+          this.leaseCleanupRequested = false;
+          try {
+            await this.leaseCleanupWakeup?.();
+          } catch {
+            // Cleanup is best-effort, including when its document service is closing.
+          }
+        }
+      } finally {
+        this.leaseCleanupRunning = false;
+        if (this.leaseCleanupRequested) this.scheduleLeaseCleanup();
+      }
+    })();
+    this.leaseCleanupTail = run.catch(() => undefined);
   }
 
   private assertCanonicalStage(stage: StagedAsset): string {

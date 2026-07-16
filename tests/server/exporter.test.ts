@@ -401,7 +401,7 @@ describe('Exporter', () => {
     continueRead();
 
     await expect(exporting).resolves.toMatchObject({ format: 'svg' });
-    await assetStore.collectGarbage(new Set());
+    await assetStore.waitForLeaseCleanup();
     await expect(originalRead(asset.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
     await service.close();
   });
