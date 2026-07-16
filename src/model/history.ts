@@ -3,31 +3,20 @@ import type { ApplyCommandResult, DocumentCommand, ProjectDocument } from './typ
 
 const MAX_HISTORY_ENTRIES = 100;
 
+interface HistoryEntry {
+  document: ProjectDocument;
+  changedNodeIds: string[];
+}
+
 function cloneDocument(document: ProjectDocument): ProjectDocument {
   return structuredClone(document);
 }
 
-function changedNodeIdsBetween(
-  previous: ProjectDocument,
-  next: ProjectDocument,
-): string[] {
-  const nodeIds = new Set([...Object.keys(previous.nodes), ...Object.keys(next.nodes)]);
-  const changedNodeIds: string[] = [];
-
-  for (const nodeId of nodeIds) {
-    if (JSON.stringify(previous.nodes[nodeId]) !== JSON.stringify(next.nodes[nodeId])) {
-      changedNodeIds.push(nodeId);
-    }
-  }
-
-  return changedNodeIds;
-}
-
 export class HistoryStore {
   private readonly maxEntries: number;
-  private past: ProjectDocument[] = [];
+  private past: HistoryEntry[] = [];
   private present: ProjectDocument;
-  private future: ProjectDocument[] = [];
+  private future: HistoryEntry[] = [];
 
   constructor(initialDocument: ProjectDocument, maxEntries = MAX_HISTORY_ENTRIES) {
     this.present = cloneDocument(initialDocument);
@@ -51,7 +40,10 @@ export class HistoryStore {
 
   execute(command: DocumentCommand): ApplyCommandResult {
     const result = applyCommand(this.present, command);
-    this.past.push(this.present);
+    this.past.push({
+      document: this.present,
+      changedNodeIds: [...result.changedNodeIds],
+    });
     if (this.past.length > this.maxEntries) {
       this.past.shift();
     }
@@ -65,39 +57,45 @@ export class HistoryStore {
   }
 
   undo(): ApplyCommandResult | null {
-    const snapshot = this.past.pop();
-    if (snapshot === undefined) {
+    const entry = this.past.pop();
+    if (entry === undefined) {
       return null;
     }
 
     const previous = this.present;
-    this.future.push(previous);
-    this.present = cloneDocument(snapshot);
+    this.future.push({
+      document: previous,
+      changedNodeIds: [...entry.changedNodeIds],
+    });
+    this.present = cloneDocument(entry.document);
     this.present.revision = previous.revision + 1;
 
     return {
       document: cloneDocument(this.present),
-      changedNodeIds: changedNodeIdsBetween(previous, this.present),
+      changedNodeIds: [...entry.changedNodeIds],
     };
   }
 
   redo(): ApplyCommandResult | null {
-    const snapshot = this.future.pop();
-    if (snapshot === undefined) {
+    const entry = this.future.pop();
+    if (entry === undefined) {
       return null;
     }
 
     const previous = this.present;
-    this.past.push(previous);
+    this.past.push({
+      document: previous,
+      changedNodeIds: [...entry.changedNodeIds],
+    });
     if (this.past.length > this.maxEntries) {
       this.past.shift();
     }
-    this.present = cloneDocument(snapshot);
+    this.present = cloneDocument(entry.document);
     this.present.revision = previous.revision + 1;
 
     return {
       document: cloneDocument(this.present),
-      changedNodeIds: changedNodeIdsBetween(previous, this.present),
+      changedNodeIds: [...entry.changedNodeIds],
     };
   }
 }

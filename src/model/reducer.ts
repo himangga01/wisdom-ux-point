@@ -1,4 +1,5 @@
 import { validateInvariants } from './invariants.js';
+import { projectDocumentSchema } from './schema.js';
 import type {
   ApplyCommandResult,
   AtomicDocumentCommand,
@@ -307,6 +308,16 @@ export function applyCommand(
   }
 
   document.revision = inputDocument.revision + 1;
+
+  const schemaResult = projectDocumentSchema.safeParse(document);
+  if (!schemaResult.success) {
+    const issue = schemaResult.error.issues[0];
+    const location = issue?.path.join('.') ?? 'document';
+    throw new CommandError(
+      'INVALID_DOCUMENT',
+      `Command produced a document rejected by the canonical schema at ${location}: ${issue?.message ?? 'unknown error'}`,
+    );
+  }
 
   const invariantIssues = validateInvariants(document);
   if (invariantIssues.length > 0) {

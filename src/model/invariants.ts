@@ -12,13 +12,16 @@ export type InvariantCode =
   | 'ORPHAN_NODE'
   | 'INVALID_GEOMETRY'
   | 'INVALID_COMPONENT_REFERENCE'
-  | 'INVALID_PROTOTYPE_DESTINATION';
+  | 'INVALID_PROTOTYPE_DESTINATION'
+  | 'RECORD_ID_MISMATCH'
+  | 'DUPLICATE_ROOT';
 
 export interface InvariantIssue {
   code: InvariantCode;
   message: string;
   nodeId?: string;
   pageId?: string;
+  assetId?: string;
 }
 
 function geometryIsValid(node: SceneNode): boolean {
@@ -43,6 +46,49 @@ function geometryIsValid(node: SceneNode): boolean {
 export function validateInvariants(document: ProjectDocument): InvariantIssue[] {
   const issues: InvariantIssue[] = [];
   const orderedPages = new Set<string>();
+
+  for (const [pageKey, page] of Object.entries(document.pages)) {
+    if (page.id !== pageKey) {
+      issues.push({
+        code: 'RECORD_ID_MISMATCH',
+        message: `Page record key ${pageKey} does not match embedded id ${page.id}`,
+        pageId: pageKey,
+      });
+    }
+
+    const rootIds = new Set<string>();
+    for (const rootId of page.rootIds) {
+      if (rootIds.has(rootId)) {
+        issues.push({
+          code: 'DUPLICATE_ROOT',
+          message: `Page ${pageKey} lists root ${rootId} more than once`,
+          pageId: pageKey,
+          nodeId: rootId,
+        });
+      }
+      rootIds.add(rootId);
+    }
+  }
+
+  for (const [nodeKey, node] of Object.entries(document.nodes)) {
+    if (node.id !== nodeKey) {
+      issues.push({
+        code: 'RECORD_ID_MISMATCH',
+        message: `Node record key ${nodeKey} does not match embedded id ${node.id}`,
+        nodeId: nodeKey,
+      });
+    }
+  }
+
+  for (const [assetKey, asset] of Object.entries(document.assets)) {
+    if (asset.id !== assetKey) {
+      issues.push({
+        code: 'RECORD_ID_MISMATCH',
+        message: `Asset record key ${assetKey} does not match embedded id ${asset.id}`,
+        assetId: assetKey,
+      });
+    }
+  }
 
   for (const pageId of document.pageOrder) {
     if (orderedPages.has(pageId)) {

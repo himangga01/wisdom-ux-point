@@ -163,7 +163,23 @@ export const projectDocumentSchema = z
     assets: z.record(z.string(), assetMetadataSchema),
   })
   .superRefine((document, context) => {
-    for (const page of Object.values(document.pages)) {
+    for (const [pageKey, page] of Object.entries(document.pages)) {
+      if (page.id !== pageKey) {
+        context.addIssue({
+          code: 'custom',
+          message: `Page record key ${pageKey} must match embedded id ${page.id}`,
+          path: ['pages', pageKey, 'id'],
+        });
+      }
+
+      if (new Set(page.rootIds).size !== page.rootIds.length) {
+        context.addIssue({
+          code: 'custom',
+          message: `Page ${pageKey} contains duplicate root ids`,
+          path: ['pages', pageKey, 'rootIds'],
+        });
+      }
+
       const visited = new Set<string>();
       const pending = [...page.rootIds];
 
@@ -185,6 +201,26 @@ export const projectDocumentSchema = z
           code: 'custom',
           message: 'A page cannot contain more than 500 nodes',
           path: ['pages', page.id, 'rootIds'],
+        });
+      }
+    }
+
+    for (const [nodeKey, node] of Object.entries(document.nodes)) {
+      if (node.id !== nodeKey) {
+        context.addIssue({
+          code: 'custom',
+          message: `Node record key ${nodeKey} must match embedded id ${node.id}`,
+          path: ['nodes', nodeKey, 'id'],
+        });
+      }
+    }
+
+    for (const [assetKey, asset] of Object.entries(document.assets)) {
+      if (asset.id !== assetKey) {
+        context.addIssue({
+          code: 'custom',
+          message: `Asset record key ${assetKey} must match embedded id ${asset.id}`,
+          path: ['assets', assetKey, 'id'],
         });
       }
     }

@@ -109,6 +109,34 @@ describe('document schema', () => {
 
     expect(() => parseDocument(document)).toThrow(/asset/i);
   });
+
+  it('rejects a node record key that differs from the embedded id', () => {
+    const document = createDefaultDocument('상품 화면');
+    document.nodes['frame-alias'] = document.nodes['frame-product']!;
+    delete document.nodes['frame-product'];
+    document.pages['page-product']!.rootIds = ['frame-alias'];
+
+    expect(() => parseDocument(document)).toThrow(/record key.*embedded id/i);
+  });
+
+  it('rejects a page record key that differs from the embedded id', () => {
+    const document = createDefaultDocument('상품 화면');
+    document.pages['page-product']!.id = 'page-alias';
+
+    expect(() => parseDocument(document)).toThrow(/record key.*embedded id/i);
+  });
+
+  it('rejects an asset record key that differs from the embedded id', () => {
+    const document = createDefaultDocument('상품 화면');
+    document.assets['asset-key'] = {
+      id: 'asset-embedded',
+      mimeType: 'image/png',
+      size: 8,
+      relativePath: 'assets/asset-embedded.png',
+    };
+
+    expect(() => parseDocument(document)).toThrow(/record key.*embedded id/i);
+  });
 });
 
 describe('document invariants', () => {
@@ -127,6 +155,35 @@ describe('document invariants', () => {
 
     expect(validateInvariants(document)).toContainEqual(
       expect.objectContaining({ code: 'PARENT_CHILD_MISMATCH', nodeId: 'child' }),
+    );
+  });
+
+  it('reports record keys that differ from embedded ids', () => {
+    const document = createDefaultDocument('상품 화면');
+    document.pages['page-product']!.id = 'page-embedded';
+    document.nodes['frame-product']!.id = 'frame-embedded';
+    document.assets['asset-key'] = {
+      id: 'asset-embedded',
+      mimeType: 'image/png',
+      size: 8,
+      relativePath: 'assets/asset-embedded.png',
+    };
+
+    expect(validateInvariants(document)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'RECORD_ID_MISMATCH', pageId: 'page-product' }),
+        expect.objectContaining({ code: 'RECORD_ID_MISMATCH', nodeId: 'frame-product' }),
+        expect.objectContaining({ code: 'RECORD_ID_MISMATCH', assetId: 'asset-key' }),
+      ]),
+    );
+  });
+
+  it('rejects duplicate page roots', () => {
+    const document = createDefaultDocument('상품 화면');
+    document.pages['page-product']!.rootIds.push('frame-product');
+
+    expect(validateInvariants(document)).toContainEqual(
+      expect.objectContaining({ code: 'DUPLICATE_ROOT', nodeId: 'frame-product' }),
     );
   });
 });

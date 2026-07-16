@@ -7,6 +7,7 @@ import type {
   FrameNode,
   ProjectDocument,
   RectNode,
+  TextNode,
   UpdateNodeCommand,
 } from '../../src/model/types.js';
 
@@ -39,6 +40,19 @@ function frame(id: string, parentId: string | null = 'frame-product'): FrameNode
     ...rect(id, parentId),
     type: 'frame',
     autoLayout: null,
+  };
+}
+
+function text(id: string, parentId: string | null = 'frame-product'): TextNode {
+  return {
+    ...rect(id, parentId),
+    type: 'text',
+    text: 'Label',
+    fontFamily: 'Inter',
+    fontSize: 16,
+    fontWeight: 400,
+    lineHeight: 24,
+    textAlign: 'left',
   };
 }
 
@@ -144,5 +158,32 @@ describe('applyCommand', () => {
     expect(document.nodes['rect-1']).toBeUndefined();
     expect(document.nodes['frame-product']?.children).toEqual([]);
     expect(document.revision).toBe(0);
+  });
+
+  it('atomically rejects a command that violates the canonical node schema', () => {
+    const withText = applyCommand(createDefaultDocument('Reducer fixture'), {
+      type: 'createNode',
+      pageId: 'page-product',
+      node: text('text-1'),
+    }).document;
+
+    expect(() => applyCommand(withText, updateNode('text-1', { fontSize: -1 }))).toThrow(
+      /fontSize|greater than 0/i,
+    );
+    expect(withText.nodes['text-1']).toMatchObject({ fontSize: 16 });
+    expect(withText.revision).toBe(1);
+  });
+
+  it('atomically rejects a command that grows a page beyond 500 nodes', () => {
+    const document = createDefaultDocument('Reducer fixture');
+    const atLimit = applyCommand(document, {
+      type: 'batch',
+      operations: Array.from({ length: 499 }, (_, index) => createRect(`rect-${index}`)),
+    }).document;
+
+    expect(() => applyCommand(atLimit, createRect('rect-over-limit'))).toThrow(/500 nodes/i);
+    expect(atLimit.nodes['rect-over-limit']).toBeUndefined();
+    expect(atLimit.nodes['frame-product']?.children).toHaveLength(499);
+    expect(atLimit.revision).toBe(1);
   });
 });

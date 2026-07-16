@@ -92,4 +92,46 @@ describe('HistoryStore', () => {
     expect(undoCount).toBe(100);
     expect(history.getDocument().nodes['frame-product']?.x).toBe(5);
   });
+
+  it('preserves the moved root id through undo and redo', () => {
+    const withRoot = applyCommand(createDefaultDocument('History fixture'), {
+      ...createRect('rect-root'),
+      node: { ...rect('rect-root'), parentId: null },
+    }).document;
+    const history = new HistoryStore(withRoot);
+
+    history.execute({
+      type: 'reorderNode',
+      nodeId: 'rect-root',
+      pageId: 'page-product',
+      parentId: 'frame-product',
+      index: 0,
+    });
+    const undoResult = history.undo();
+    const redoResult = history.redo();
+
+    expect(undoResult?.changedNodeIds).toEqual(['rect-root']);
+    expect(redoResult?.changedNodeIds).toEqual(['rect-root']);
+  });
+
+  it('preserves the moved child id through undo and redo', () => {
+    const withChildren = applyCommand(createDefaultDocument('History fixture'), {
+      type: 'batch',
+      operations: [createRect('rect-a'), createRect('rect-b')],
+    }).document;
+    const history = new HistoryStore(withChildren);
+
+    history.execute({
+      type: 'reorderNode',
+      nodeId: 'rect-b',
+      pageId: 'page-product',
+      parentId: 'frame-product',
+      index: 0,
+    });
+    const undoResult = history.undo();
+    const redoResult = history.redo();
+
+    expect(undoResult?.changedNodeIds).toEqual(['rect-b']);
+    expect(redoResult?.changedNodeIds).toEqual(['rect-b']);
+  });
 });
