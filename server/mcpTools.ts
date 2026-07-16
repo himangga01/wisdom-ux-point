@@ -105,6 +105,20 @@ const listNodesResponseSchema = z.object({
   nextCursor: z.string().min(1).max(1_024).optional(),
 }).strict();
 
+const resourceDescriptorSchema = z.object({
+  uri: z.string().min(1).max(4_096),
+  name: z.string().min(1).max(1_024),
+  title: z.string().min(1).max(1_024),
+  mimeType: z.literal('application/json'),
+  description: z.string().max(256).optional(),
+}).strict();
+
+const listResourcesResponseSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  resources: z.array(resourceDescriptorSchema).max(500),
+  nextCursor: z.string().min(1).max(1_024).optional(),
+}).strict();
+
 const getNodeResponseSchema = z.object({
   revision: z.number().int().nonnegative(),
   node: sceneNodeSchema,
@@ -216,6 +230,7 @@ function allowedRequestPath(method: 'GET' | 'POST', path: string): boolean {
     '/api/mcp/commands/validate',
     '/api/mcp/commands',
     '/api/mcp/nodes/list',
+    '/api/mcp/resources/list',
     '/api/mcp/nodes/get',
     '/api/mcp/pages/get',
     '/api/mcp/export',
@@ -486,6 +501,11 @@ export interface McpTools {
     nodes: Record<string, unknown>[];
     nextCursor?: string;
   }>;
+  listResources(input: { cursor?: string }): Promise<{
+    revision: number;
+    resources: Array<z.infer<typeof resourceDescriptorSchema>>;
+    nextCursor?: string;
+  }>;
   getNode(input: unknown): Promise<{ revision: number; node: SceneNode }>;
   applyCommands(input: unknown): Promise<ApplyCommandsResult>;
   exportDocument(input: unknown): Promise<McpExportResult>;
@@ -545,6 +565,17 @@ export function createMcpTools(client: LocalServiceClient): McpTools {
           }];
         }),
       };
+    },
+
+    async listResources(input) {
+      const parsed = z.object({
+        cursor: z.string().min(1).max(1_024).optional(),
+      }).strict().parse(input);
+      return parseServiceResponse(
+        listResourcesResponseSchema,
+        await client.post('/api/mcp/resources/list', parsed),
+        'resource list',
+      );
     },
 
     async getNode(input) {

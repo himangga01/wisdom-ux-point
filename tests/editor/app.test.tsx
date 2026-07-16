@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { App } from '../../src/editor/App.js';
 import { resetEditorStore, useEditorStore } from '../../src/editor/store.js';
@@ -18,9 +18,38 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+const originalMatchMedia = window.matchMedia;
+const originalInnerWidth = window.innerWidth;
+
+function useViewportWidth(width: number): void {
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: vi.fn((query: string) => ({
+      matches: query === '(max-width: 640px)' ? width <= 640 : width <= 900,
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(() => true),
+    })),
+  });
+  window.dispatchEvent(new Event('resize'));
+}
+
 afterEach(() => {
   cleanup();
   resetEditorStore();
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: originalMatchMedia,
+  });
+  Object.defineProperty(window, 'innerWidth', {
+    configurable: true,
+    value: originalInnerWidth,
+  });
 });
 
 describe('editor shell', () => {
@@ -86,6 +115,95 @@ describe('editor shell', () => {
     expect(screen.getByLabelText('페이지와 레이어')).not.toHaveClass('is-drawer-open');
   });
 
+  it('makes the 390px drawers mutually exclusive modal focus traps and restores their triggers', async () => {
+    useViewportWidth(390);
+    const user = userEvent.setup();
+    render(<App api={fixtureApi()} />);
+    await screen.findByText('Rectangle');
+
+    const layersTrigger = screen.getByRole('button', { name: '레이어 패널 열기' });
+    const propertiesTrigger = screen.getByRole('button', { name: '속성 패널 열기' });
+    await user.click(propertiesTrigger);
+    expect(screen.getByRole('dialog', { name: '속성 패널' })).toBeInTheDocument();
+
+    fireEvent.click(layersTrigger);
+    expect(screen.queryByRole('dialog', { name: '속성 패널' })).not.toBeInTheDocument();
+    const drawer = screen.getByRole('dialog', { name: '페이지와 레이어' });
+    const close = within(drawer).getByRole('button', { name: '레이어 패널 닫기' });
+    expect(close).toHaveFocus();
+    expect(layersTrigger.closest('header')).toHaveAttribute('inert');
+    expect(screen.getByLabelText('디자인 캔버스').closest('main')).toHaveAttribute('inert');
+    expect(screen.getByLabelText('속성 패널')).toHaveAttribute('inert');
+
+    const focusable = Array.from(drawer.querySelectorAll<HTMLElement>(
+      'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
+    ));
+    const last = focusable.at(-1);
+    if (last === undefined) throw new Error('drawer has no focusable controls');
+    fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
+    expect(last).toHaveFocus();
+    fireEvent.keyDown(last, { key: 'Tab' });
+    expect(close).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: '페이지와 레이어' })).not.toBeInTheDocument();
+    expect(layersTrigger).toHaveFocus();
+  });
+
+  it('treats the properties panel as a modal drawer only at its 900px breakpoint', async () => {
+    useViewportWidth(800);
+    const user = userEvent.setup();
+    render(<App api={fixtureApi()} />);
+    await screen.findByText('Rectangle');
+
+    const trigger = screen.getByRole('button', { name: '속성 패널 열기' });
+    await user.click(trigger);
+    expect(screen.getByRole('dialog', { name: '속성 패널' })).toBeInTheDocument();
+    expect(within(screen.getByRole('dialog', { name: '속성 패널' })).getByRole(
+      'button',
+      { name: '속성 패널 닫기' },
+    )).toHaveFocus();
+    expect(trigger.closest('header')).toHaveAttribute('inert');
+    expect(screen.getByLabelText('디자인 캔버스').closest('main')).toHaveAttribute('inert');
+    expect(screen.getByLabelText('페이지와 레이어')).toHaveAttribute('inert');
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: '속성 패널' })).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it('keeps the export menu keyboard focus contract for every opening and closing path', async () => {
+    const user = userEvent.setup();
+    render(<App api={fixtureApi()} />);
+    const trigger = await screen.findByRole('button', { name: '내보내기' });
+    const preview = screen.getByRole('button', { name: '프로토타입 미리보기' });
+
+    await user.click(trigger);
+    expect(screen.getByRole('menuitem', { name: 'SVG 내보내기' })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('menuitem', { name: 'SVG 내보내기' })).toHaveFocus();
+    trigger.focus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    await user.keyboard(' ');
+    expect(screen.getByRole('menuitem', { name: 'SVG 내보내기' })).toHaveFocus();
+    await user.keyboard('{Tab}');
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    expect(preview).toHaveFocus();
+
+    await user.click(trigger);
+    expect(screen.getByRole('menuitem', { name: 'SVG 내보내기' })).toHaveFocus();
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
   it('disables unavailable history actions and follows SSE capability state', async () => {
     const api = fixtureApi();
     render(<App api={api} />);
@@ -106,6 +224,43 @@ describe('editor shell', () => {
       canRedo: false,
     } as Parameters<typeof api.emitRevision>[0] & { canUndo: boolean; canRedo: boolean });
     await waitFor(() => expect(undo).not.toBeDisabled());
+    expect(redo).toBeDisabled();
+  });
+
+  it('keeps history capabilities ordered by their source revision', async () => {
+    const status = deferred<Awaited<ReturnType<NonNullable<ReturnType<typeof fixtureApi>['getServiceStatus']>>>>();
+    const api = fixtureApi();
+    api.getServiceStatus = () => status.promise;
+    render(<App api={api} />);
+    await screen.findByText('Rectangle');
+    const undo = screen.getByRole('button', { name: '실행 취소' });
+    const redo = screen.getByRole('button', { name: '다시 실행' });
+
+    api.emitRevision({
+      revision: 2,
+      changedNodeIds: [],
+      kind: 'commit',
+      canUndo: true,
+      canRedo: false,
+    });
+    await waitFor(() => expect(undo).not.toBeDisabled());
+
+    api.emitRevision({
+      revision: 1,
+      changedNodeIds: [],
+      kind: 'commit',
+      canUndo: false,
+      canRedo: true,
+    });
+    status.resolve({
+      revision: 0,
+      canUndo: false,
+      canRedo: true,
+      recovery: { state: 'clean', message: 'clean' },
+    });
+
+    await waitFor(() => expect(api.getDocument).toHaveBeenCalledTimes(2));
+    expect(undo).not.toBeDisabled();
     expect(redo).toBeDisabled();
   });
   it('renders pages, layers, canvas, and inspect panel from the service document', async () => {

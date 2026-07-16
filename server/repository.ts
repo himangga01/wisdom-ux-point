@@ -114,6 +114,9 @@ async function readValidDocument(
     assertDocumentLimits(document);
     return document;
   } catch (error) {
+    if (error instanceof RangeError) {
+      throw new RepositoryError('Document validation failed operationally', { cause: error });
+    }
     throw new DocumentCorruptionError(`Document at ${path} failed validation`, {
       cause: error,
     });

@@ -6,7 +6,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Canvas } from '../../src/editor/Canvas.js';
 import { resetEditorStore, useEditorStore } from '../../src/editor/store.js';
-import { fixtureApi, rectDocument, rendererDocument, twoPageDocument } from './fixtures.js';
+import {
+  expansionDocument,
+  fixtureApi,
+  rectDocument,
+  rendererDocument,
+  twoPageDocument,
+} from './fixtures.js';
 import type { InstanceNode, TextNode } from '../../src/model/types.js';
 
 afterEach(() => {
@@ -28,6 +34,13 @@ function renderCanvas(document = rectDocument()) {
 }
 
 describe('SVG canvas', () => {
+  it('shows a bounded fallback when component expansion exceeds the editor budget', () => {
+    expect(() => renderCanvas(expansionDocument())).not.toThrow();
+
+    expect(screen.getByTestId('node-expansion-root')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('컴포넌트 확장이 안전 한도');
+  });
+
   it('commits one transform command after a complete drag gesture', () => {
     const api = renderCanvas();
     const node = screen.getByTestId('node-rect-1');
@@ -525,6 +538,9 @@ describe('SVG canvas', () => {
     expect(canvas).not.toHaveAttribute('role', 'application');
     expect(canvas).toHaveAttribute('tabindex', '0');
     expect(screen.getByText(/화살표 키로 선택한 레이어를 이동/)).toBeInTheDocument();
+    expect(canvas).toHaveAccessibleDescription(/Delete 또는 Backspace/);
+    expect(canvas).toHaveAccessibleDescription(/Shift.*10픽셀/);
+    expect(canvas).toHaveAccessibleDescription(/크기 조절 핸들.*화살표 키/);
     fireEvent.pointerDown(screen.getByTestId('node-rect-1'), { clientX: 0, clientY: 0 });
     fireEvent.pointerUp(canvas, { clientX: 0, clientY: 0 });
 

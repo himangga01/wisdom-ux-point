@@ -143,6 +143,71 @@ function findResolved(root: ResolvedNode, sourceId: string): ResolvedNode {
 }
 
 describe('component instances', () => {
+  function expansionFixture(componentCount: number, branches: number): ProjectDocument {
+    const document = createDefaultDocument('Bounded component expansion');
+    const roots: string[] = [];
+    for (let index = 0; index < componentCount; index += 1) {
+      const componentId = `expansion-component-${index}`;
+      const childIds = index + 1 < componentCount
+        ? Array.from({ length: branches }, (_, branch) => `expansion-instance-${index}-${branch}`)
+        : [];
+      document.nodes[componentId] = {
+        ...commonNode(componentId, null),
+        type: 'component',
+        children: childIds,
+        componentKey: componentId,
+        autoLayout: null,
+      } satisfies ComponentNode;
+      roots.push(componentId);
+      for (const childId of childIds) {
+        document.nodes[childId] = {
+          ...commonNode(childId, componentId),
+          type: 'instance',
+          componentId: `expansion-component-${index + 1}`,
+          overrides: {},
+          rootOverrides: {},
+        } satisfies InstanceNode;
+      }
+    }
+    const root: InstanceNode = {
+      ...commonNode('expansion-root', null),
+      type: 'instance',
+      componentId: 'expansion-component-0',
+      overrides: {},
+      rootOverrides: {},
+    };
+    document.nodes[root.id] = root;
+    document.pages['page-product']!.rootIds = [...roots, root.id];
+    return document;
+  }
+
+  it('rejects the 18-component two-child DAG with a saturated typed occurrence result', () => {
+    const document = expansionFixture(18, 2);
+
+    expect(() => parseDocument(document)).not.toThrow();
+    expect(() => resolveNode(document, 'expansion-root')).toThrowError(
+      expect.objectContaining({
+        code: 'COMPONENT_LIMIT_EXCEEDED',
+        limitKind: 'occurrences',
+        maxOccurrences: 10_000,
+        observedOccurrences: 10_001,
+      }),
+    );
+  });
+
+  it('rejects a deep component chain with a saturated typed depth result', () => {
+    const document = expansionFixture(66, 1);
+
+    expect(() => resolveNode(document, 'expansion-root')).toThrowError(
+      expect.objectContaining({
+        code: 'COMPONENT_LIMIT_EXCEEDED',
+        limitKind: 'depth',
+        maxDepth: 64,
+        observedDepth: 65,
+      }),
+    );
+  });
+
   it('inherits master root size and appearance unless explicitly overridden', () => {
     const document = componentFixture();
     const instance = document.nodes['instance-1'] as InstanceNode;

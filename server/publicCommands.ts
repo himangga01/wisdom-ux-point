@@ -40,6 +40,17 @@ const overridesSchema = z.record(
   }).strict(),
 );
 
+const rootOverridesSchema = z.object({
+  width: nonnegativeSchema.optional(),
+  height: nonnegativeSchema.optional(),
+  visible: z.boolean().optional(),
+  opacity: finiteSchema.min(0).max(1).optional(),
+  fill: z.string().max(1_024).optional(),
+  stroke: z.string().max(1_024).optional(),
+  strokeWidth: nonnegativeSchema.optional(),
+  cornerRadius: nonnegativeSchema.optional(),
+}).strict();
+
 export const publicNodePatchSchema = z.object({
   name: z.string().max(1_024).optional(),
   x: finiteSchema.optional(),
@@ -70,6 +81,7 @@ export const publicNodePatchSchema = z.object({
   componentKey: identifierSchema.optional(),
   componentId: identifierSchema.optional(),
   overrides: overridesSchema.optional(),
+  rootOverrides: rootOverridesSchema.optional(),
 }).strict();
 
 const publicSceneNodeSchema = sceneNodeSchema.superRefine((node, context) => {
@@ -110,6 +122,12 @@ const publicSceneNodeSchema = sceneNodeSchema.superRefine((node, context) => {
       if (override.assetId !== undefined && override.assetId.length > 256) {
         issue(['overrides', targetId, 'assetId'], 'Override asset id exceeds 256 characters');
       }
+    }
+    if (node.rootOverrides?.fill !== undefined && node.rootOverrides.fill.length > 1_024) {
+      issue(['rootOverrides', 'fill'], 'Root override fill exceeds 1,024 characters');
+    }
+    if (node.rootOverrides?.stroke !== undefined && node.rootOverrides.stroke.length > 1_024) {
+      issue(['rootOverrides', 'stroke'], 'Root override stroke exceeds 1,024 characters');
     }
   }
 });
@@ -157,6 +175,7 @@ export const publicAtomicCommandSchema = z.discriminatedUnion('type', [
     patch: z.object({
       name: z.string().max(1_024).optional(),
       flowStart: z.boolean().optional(),
+      flowStartNodeId: identifierSchema.nullable().optional(),
     }).strict().refine((patch) => Object.keys(patch).length > 0, 'Page patch cannot be empty'),
   }).strict(),
   z.object({ type: z.literal('deletePage'), pageId: identifierSchema }).strict(),

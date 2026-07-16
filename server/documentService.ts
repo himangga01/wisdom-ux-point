@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import { createDefaultDocument } from '../src/model/factory.js';
+import { effectiveNodeRoot } from '../src/model/components.js';
 import { validateInvariants } from '../src/model/invariants.js';
 import {
   localFrameImportWarnings,
@@ -28,6 +29,8 @@ const MAX_MCP_IDEMPOTENCY_ENTRIES = 1_000;
 export const MAX_MCP_PROJECTION_BYTES = 8 * 1024 * 1024;
 export const MAX_MCP_PROJECTED_NODES = 500;
 export const MAX_MCP_CHANGED_NODE_IDS = 500;
+export const MAX_MCP_RESOURCE_DESCRIPTORS = 500;
+export const MAX_MCP_RESOURCE_CURSOR_LENGTH = 1_024;
 
 export interface CommandResponse {
   revision: number;
@@ -82,6 +85,20 @@ export interface McpNodeFilters {
   types?: NodeType[];
   limit?: number;
   cursor?: string;
+}
+
+export interface McpResourceDescriptor {
+  uri: string;
+  name: string;
+  title: string;
+  mimeType: 'application/json';
+  description?: string;
+}
+
+export interface McpResourcePage {
+  revision: number;
+  resources: McpResourceDescriptor[];
+  nextCursor?: string;
 }
 
 interface McpIdempotencyEntry {
@@ -174,8 +191,12 @@ export class RequestAbortedError extends Error {
 }
 
 export class McpProjectionError extends Error {
-  readonly code: 'MCP_RESOURCE_NOT_FOUND' | 'MCP_RESPONSE_TOO_LARGE' | 'INVALID_MCP_CURSOR';
-  readonly status: 400 | 404 | 413;
+  readonly code:
+    | 'MCP_RESOURCE_NOT_FOUND'
+    | 'MCP_RESPONSE_TOO_LARGE'
+    | 'INVALID_MCP_CURSOR'
+    | 'STALE_MCP_RESOURCE_CURSOR';
+  readonly status: 400 | 404 | 409 | 413;
 
   constructor(code: McpProjectionError['code'], message: string) {
     super(message);
@@ -183,6 +204,8 @@ export class McpProjectionError extends Error {
     this.code = code;
     this.status = code === 'MCP_RESOURCE_NOT_FOUND'
       ? 404
+      : code === 'STALE_MCP_RESOURCE_CURSOR'
+        ? 409
       : code === 'INVALID_MCP_CURSOR'
         ? 400
         : 413;
@@ -334,6 +357,80 @@ interface McpNodeCursorPayload {
   checksum: string;
 }
 
+interface McpResourceCursorPayload {
+  version: 1;
+  revision: number;
+  offset: number;
+  checksum: string;
+}
+
+function mcpResourceCursorChecksum(revision: number, offset: number): string {
+  return createHash('sha256')
+    .update(`resource:1:${revision}:${offset}`)
+    .digest('hex')
+    .slice(0, 24);
+}
+
+function encodeMcpResourceCursor(revision: number, offset: number): string {
+  const payload: McpResourceCursorPayload = {
+    version: 1,
+    revision,
+    offset,
+    checksum: mcpResourceCursorChecksum(revision, offset),
+  };
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+function invalidMcpResourceCursor(): never {
+  throw new McpProjectionError('INVALID_MCP_CURSOR', 'The MCP resource cursor is invalid');
+}
+
+function decodeMcpResourceCursor(cursor: string, revision: number): number {
+  if (
+    cursor.length === 0 ||
+    cursor.length > MAX_MCP_RESOURCE_CURSOR_LENGTH ||
+    !/^[A-Za-z0-9_-]+$/.test(cursor)
+  ) return invalidMcpResourceCursor();
+  try {
+    const json = Buffer.from(cursor, 'base64url').toString('utf8');
+    if (Buffer.from(json, 'utf8').toString('base64url') !== cursor) {
+      return invalidMcpResourceCursor();
+    }
+    const value = JSON.parse(json) as Partial<McpResourceCursorPayload>;
+    if (
+      value.version !== 1 ||
+      !Number.isInteger(value.revision) ||
+      !Number.isInteger(value.offset) ||
+      (value.offset ?? -1) < 0 ||
+      value.checksum !== mcpResourceCursorChecksum(value.revision!, value.offset!)
+    ) return invalidMcpResourceCursor();
+    if (value.revision !== revision) {
+      throw new McpProjectionError(
+        'STALE_MCP_RESOURCE_CURSOR',
+        'The MCP resource cursor belongs to an older document revision',
+      );
+    }
+    return value.offset!;
+  } catch (error) {
+    if (error instanceof McpProjectionError) throw error;
+    return invalidMcpResourceCursor();
+  }
+}
+
+const OPAQUE_RESOURCE_IDENTIFIER_PREFIX = '~lf1~';
+
+function encodeMcpResourceIdentifier(value: string): string | undefined {
+  if (!isWellFormedUnicode(value)) return undefined;
+  const segments = value.split('/');
+  const opaque = value.startsWith(OPAQUE_RESOURCE_IDENTIFIER_PREFIX) ||
+    /%[0-9A-Fa-f]{2}/.test(value) ||
+    /[\u0000-\u001f\u007f\\]/u.test(value) ||
+    segments.some((segment) => segment === '.' || segment === '..');
+  return opaque
+    ? `${OPAQUE_RESOURCE_IDENTIFIER_PREFIX}${Buffer.from(value, 'utf8').toString('base64url')}`
+    : encodeURIComponent(value);
+}
+
 function mcpFilterFingerprint(filters: McpNodeFilters): string {
   return createHash('sha256').update(JSON.stringify({
     pageId: filters.pageId ?? null,
@@ -401,17 +498,21 @@ function decodeMcpNodeCursor(
 function canonicalNodeIds(document: ProjectDocument, pageId?: string): string[] {
   const ordered: string[] = [];
   const seen = new Set<string>();
-  const visit = (nodeId: string): void => {
-    if (seen.has(nodeId)) return;
-    const node = document.nodes[nodeId];
-    if (node === undefined) return;
-    seen.add(nodeId);
-    ordered.push(nodeId);
-    node.children.forEach(visit);
-  };
   const pageIds = pageId === undefined ? document.pageOrder : [pageId];
   for (const candidatePageId of pageIds) {
-    document.pages[candidatePageId]?.rootIds.forEach(visit);
+    const roots = document.pages[candidatePageId]?.rootIds ?? [];
+    const pending = [...roots].reverse();
+    while (pending.length > 0) {
+      const nodeId = pending.pop()!;
+      if (seen.has(nodeId)) continue;
+      const node = document.nodes[nodeId];
+      if (node === undefined) continue;
+      seen.add(nodeId);
+      ordered.push(nodeId);
+      for (let index = node.children.length - 1; index >= 0; index -= 1) {
+        pending.push(node.children[index]!);
+      }
+    }
   }
   return ordered;
 }
@@ -441,12 +542,14 @@ function layoutChangedNodeIds(
   const changed: string[] = [];
   for (const [nodeId, after] of Object.entries(afterLayout.nodes)) {
     const before = beforeLayout.nodes[nodeId];
+    const beforeRoot = before === undefined ? undefined : effectiveNodeRoot(beforeLayout, before);
+    const afterRoot = effectiveNodeRoot(afterLayout, after);
     if (
       before !== undefined &&
       (before.x !== after.x ||
         before.y !== after.y ||
-        before.width !== after.width ||
-        before.height !== after.height)
+        beforeRoot?.width !== afterRoot.width ||
+        beforeRoot?.height !== afterRoot.height)
     ) {
       changed.push(nodeId);
     }
@@ -549,6 +652,74 @@ export class DocumentService {
         };
       }),
     });
+  }
+
+  listMcpResources(input: { cursor?: string } = {}): McpResourcePage {
+    const document = this.document;
+    const revision = document.revision;
+    const offset = input.cursor === undefined
+      ? 0
+      : decodeMcpResourceCursor(input.cursor, revision);
+    const resources: McpResourceDescriptor[] = [];
+    let ordinal = 0;
+    let hasMore = false;
+    const consider = (descriptor: McpResourceDescriptor): boolean => {
+      if (ordinal < offset) {
+        ordinal += 1;
+        return false;
+      }
+      if (resources.length < MAX_MCP_RESOURCE_DESCRIPTORS) {
+        resources.push(descriptor);
+        ordinal += 1;
+        return false;
+      }
+      hasMore = true;
+      return true;
+    };
+
+    consider({
+      uri: 'localframe://document/current',
+      name: 'current-document',
+      title: '현재 LocalFrame 문서',
+      mimeType: 'application/json',
+    });
+    if (!hasMore) {
+      for (const pageId of document.pageOrder) {
+        const page = document.pages[pageId];
+        if (page === undefined) continue;
+        const encodedId = encodeMcpResourceIdentifier(page.id);
+        if (encodedId === undefined) continue;
+        if (consider({
+          uri: `localframe://pages/${encodedId}`,
+          name: (page.name || page.id).slice(0, 1_024),
+          title: 'LocalFrame 페이지',
+          mimeType: 'application/json',
+        })) break;
+      }
+    }
+    if (!hasMore) {
+      for (const nodeId of canonicalNodeIds(document)) {
+        const node = document.nodes[nodeId];
+        if (node === undefined) continue;
+        const encodedId = encodeMcpResourceIdentifier(node.id);
+        if (encodedId === undefined) continue;
+        if (consider({
+          uri: `localframe://nodes/${encodedId}`,
+          name: (node.name || node.id).slice(0, 1_024),
+          title: 'LocalFrame 노드',
+          description: node.type,
+          mimeType: 'application/json',
+        })) break;
+      }
+    }
+    if (!hasMore && offset > ordinal) return invalidMcpResourceCursor();
+    return {
+      revision,
+      resources,
+      ...(hasMore
+        ? { nextCursor: encodeMcpResourceCursor(revision, offset + resources.length) }
+        : {}),
+    };
   }
 
   listMcpNodes(filters: McpNodeFilters): {

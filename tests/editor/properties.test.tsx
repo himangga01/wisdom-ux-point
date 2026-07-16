@@ -15,7 +15,7 @@ import type {
   ProjectDocument,
   TextNode,
 } from '../../src/model/types.js';
-import { fixtureApi, rectDocument } from './fixtures.js';
+import { expansionDocument, fixtureApi, rectDocument } from './fixtures.js';
 
 function autoLayoutDocument(): ProjectDocument {
   const document = rectDocument();
@@ -96,6 +96,22 @@ afterEach(() => {
 });
 
 describe('properties panel', () => {
+  it('shows only bounded root controls when component expansion exceeds the editor budget', () => {
+    const document = expansionDocument();
+    expect(() => render(
+      <PropertiesPanel
+        document={document}
+        selectedId="expansion-root"
+        mutationDisabled={false}
+        execute={vi.fn()}
+      />,
+    )).not.toThrow();
+
+    expect(screen.getByRole('status')).toHaveTextContent('컴포넌트 확장이 안전 한도');
+    expect(screen.getByLabelText('너비')).toHaveValue('120');
+    expect(screen.getByRole('button', { name: '인스턴스 분리' })).toBeDisabled();
+  });
+
   it('preserves dirty fields across unrelated revisions while pristine fields synchronize', async () => {
     const user = userEvent.setup();
     const document = autoLayoutDocument();

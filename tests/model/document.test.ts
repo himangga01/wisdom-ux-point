@@ -3,7 +3,14 @@ import { describe, expect, it } from 'vitest';
 import { createDefaultDocument } from '../../src/model/factory.js';
 import { validateInvariants } from '../../src/model/invariants.js';
 import { parseDocument } from '../../src/model/schema.js';
-import type { BaseNode, FrameNode, ProjectDocument, RectNode } from '../../src/model/types.js';
+import type {
+  BaseNode,
+  ComponentNode,
+  FrameNode,
+  InstanceNode,
+  ProjectDocument,
+  RectNode,
+} from '../../src/model/types.js';
 
 function baseNode(id: string, parentId: string | null): BaseNode {
   return {
@@ -57,6 +64,57 @@ function fixtureWithNestedFrames(): ProjectDocument {
 }
 
 describe('document factory', () => {
+  it('validates an acyclic 9,999-node component dependency chain without stack recursion', () => {
+    const componentCount = 5_000;
+    const document: ProjectDocument = {
+      schemaVersion: 1,
+      id: 'document-large-component-chain',
+      name: 'Large component chain',
+      revision: 0,
+      pageOrder: [],
+      pages: {},
+      nodes: {},
+      assets: {},
+    };
+    for (let index = 0; index < componentCount; index += 1) {
+      const componentId = `component-${index}`;
+      const instanceId = `dependency-${index}`;
+      const hasDependency = index + 1 < componentCount;
+      const component: ComponentNode = {
+        ...baseNode(componentId, null),
+        type: 'component',
+        children: hasDependency ? [instanceId] : [],
+        componentKey: componentId,
+        autoLayout: null,
+      };
+      document.nodes[componentId] = component;
+      if (hasDependency) {
+        const instance: InstanceNode = {
+          ...baseNode(instanceId, componentId),
+          type: 'instance',
+          componentId: `component-${index + 1}`,
+          overrides: {},
+          rootOverrides: {},
+        };
+        document.nodes[instanceId] = instance;
+      }
+      const pageId = `page-${index}`;
+      document.pageOrder.push(pageId);
+      document.pages[pageId] = {
+        id: pageId,
+        name: pageId,
+        rootIds: [componentId],
+        ...(index === 0 ? { flowStart: true } : {}),
+      };
+    }
+
+    expect(Object.keys(document.nodes)).toHaveLength(9_999);
+    expect(new TextEncoder().encode(JSON.stringify(document)).byteLength)
+      .toBeLessThanOrEqual(8 * 1024 * 1024);
+    expect(() => parseDocument(document)).not.toThrow();
+    expect(validateInvariants(document)).toEqual([]);
+  });
+
   it('creates a valid two-page document with stable root order', () => {
     const document = createDefaultDocument('상품 화면');
 

@@ -1,16 +1,25 @@
-import { useLayoutEffect, useState } from 'react';
+import {
+  useLayoutEffect,
+  useState,
+  type KeyboardEventHandler,
+  type Ref,
+} from 'react';
 
 import type { DocumentCommand, ProjectDocument, SceneNode } from '../model/types.js';
 import { isNodeEffectivelyInteractive, useEditorStore } from './store.js';
 
 interface LayersPanelProps {
+  backgroundInert?: boolean;
   document: ProjectDocument;
   pageId: string;
   mutationDisabled: boolean;
   onSelectPage(pageId: string): void;
   execute(command: DocumentCommand): void;
   drawerOpen?: boolean;
+  drawerModal?: boolean;
+  onDrawerKeyDown?: KeyboardEventHandler<HTMLElement>;
   onCloseDrawer?(): void;
+  panelRef?: Ref<HTMLElement>;
 }
 
 interface LayerRowProps extends LayersPanelProps {
@@ -361,18 +370,31 @@ function PageRow({
 let pageSequence = 0;
 
 export function LayersPanel({
+  backgroundInert = false,
   document,
   pageId,
   mutationDisabled,
   onSelectPage,
   execute,
   drawerOpen = false,
+  drawerModal = false,
+  onDrawerKeyDown,
   onCloseDrawer = () => undefined,
+  panelRef,
 }: LayersPanelProps) {
   const page = document.pages[pageId];
   return (
-    <aside className={`left-panel${drawerOpen ? ' is-drawer-open' : ''}`} aria-label="페이지와 레이어">
+    <aside
+      ref={panelRef}
+      className={`left-panel${drawerOpen ? ' is-drawer-open' : ''}`}
+      aria-label="페이지와 레이어"
+      aria-modal={drawerModal || undefined}
+      inert={backgroundInert}
+      role={drawerModal ? 'dialog' : undefined}
+      onKeyDown={onDrawerKeyDown}
+    >
       <button
+        data-drawer-close="true"
         className="layers-drawer-close"
         type="button"
         aria-label="레이어 패널 닫기"

@@ -18,6 +18,8 @@ import { WorkspaceStorageCoordinator } from '../../server/storageQuota.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
 import type {
   AssetMetadata,
+  ComponentNode,
+  InstanceNode,
   ProjectDocument,
   RectNode,
   UpdateNodeCommand,
@@ -109,6 +111,39 @@ afterEach(async () => {
 });
 
 describe('Local Document Service API', () => {
+  it('reserves bounded SSE capacity before headers and releases every lifecycle path', async () => {
+    class FakeResponse extends EventEmitter {
+      destroyed = false;
+      closed = false;
+      writableEnded = false;
+      write = vi.fn(() => true);
+      end = vi.fn(() => { this.writableEnded = true; });
+    }
+    const registry = new SseClientRegistry({ maxClients: 1 });
+    const firstResponse = new FakeResponse();
+    const first = registry.add(firstResponse as unknown as import('express').Response);
+    expect(first).not.toBeNull();
+    expect(registry.add(new FakeResponse() as unknown as import('express').Response)).toBeNull();
+
+    const { service } = await createHarness();
+    const rejected = await request(createApp({ service, sseClients: registry }))
+      .get('/api/events');
+    expect(rejected.status).toBe(503);
+    expect(rejected.body).toMatchObject({ error: 'SSE_CAPACITY_EXCEEDED' });
+    expect(rejected.headers['content-type']).not.toContain('text/event-stream');
+
+    firstResponse.emit('close');
+    const errorResponse = new FakeResponse();
+    const afterClose = registry.add(errorResponse as unknown as import('express').Response);
+    expect(afterClose).not.toBeNull();
+    errorResponse.emit('error', new Error('socket closed'));
+    const afterError = registry.add(new FakeResponse() as unknown as import('express').Response);
+    expect(afterError).not.toBeNull();
+    registry.closeAll();
+    expect(registry.add(new FakeResponse() as unknown as import('express').Response)).not.toBeNull();
+    registry.closeAll();
+  });
+
   it('coalesces a blocked SSE client to the latest revision and resumes on drain', () => {
     class FakeResponse extends EventEmitter {
       destroyed = false;
@@ -119,7 +154,7 @@ describe('Local Document Service API', () => {
     }
     const response = new FakeResponse();
     const registry = new SseClientRegistry({ blockedTimeoutMs: 1_000, maxPendingBytes: 1_024 });
-    const client = registry.add(response as unknown as import('express').Response);
+    const client = registry.add(response as unknown as import('express').Response)!;
 
     client.send('revision-0');
     client.send('revision-1');
@@ -147,7 +182,7 @@ describe('Local Document Service API', () => {
     }
     const response = new FakeResponse();
     const registry = new SseClientRegistry({ blockedTimeoutMs: 20, maxPendingBytes: 1_024 });
-    const client = registry.add(response as unknown as import('express').Response);
+    const client = registry.add(response as unknown as import('express').Response)!;
 
     client.send('revision-0');
 
@@ -523,6 +558,68 @@ describe('Local Document Service API', () => {
 
     const undone = await request(app).post('/api/history/undo').send({ expectedRevision: 1 }).expect(200);
     expect(undone.body).toMatchObject({ canUndo: false, canRedo: true });
+  });
+
+  it('preserves effective instance fill geometry through layout undo and redo', async () => {
+    const workspace = await temporaryDirectory();
+    const initial = createDefaultDocument('Instance layout history');
+    const frame = initial.nodes['frame-product']!;
+    if (frame.type !== 'frame') throw new Error('Expected fixture frame');
+    frame.autoLayout = {
+      direction: 'horizontal',
+      paddingTop: 0,
+      paddingRight: 0,
+      paddingBottom: 0,
+      paddingLeft: 0,
+      gap: 0,
+      mainAxisAlignment: 'start',
+      crossAxisAlignment: 'start',
+    };
+    const component: ComponentNode = {
+      ...structuredClone(frame),
+      id: 'component-fill',
+      type: 'component',
+      parentId: null,
+      children: [],
+      width: 80,
+      height: 60,
+      componentKey: 'fill',
+      autoLayout: null,
+    };
+    const instance: InstanceNode = {
+      ...rect('instance-fill'),
+      type: 'instance',
+      parentId: frame.id,
+      componentId: component.id,
+      horizontalSizing: 'fill',
+      verticalSizing: 'fill',
+      overrides: {},
+      rootOverrides: {},
+    };
+    frame.children = [instance.id];
+    initial.nodes[component.id] = component;
+    initial.nodes[instance.id] = instance;
+    initial.pages['page-complete']!.rootIds.push(component.id);
+    const service = new DocumentService(new JsonRepository(workspace), initial);
+    activeServices.push(service);
+
+    expect((service.getDocument().nodes[instance.id] as InstanceNode).rootOverrides)
+      .toMatchObject({ width: 390, height: 844 });
+    const changed = await service.execute({
+      type: 'updateNode',
+      nodeId: frame.id,
+      patch: { width: 500 },
+    }, 0);
+    expect(changed.changedNodeIds).toEqual(expect.arrayContaining([frame.id, instance.id]));
+    expect((changed.document.nodes[instance.id] as InstanceNode).rootOverrides)
+      .toMatchObject({ width: 500, height: 844 });
+
+    const undone = await service.undo(1);
+    expect((undone.document.nodes[instance.id] as InstanceNode).rootOverrides)
+      .toMatchObject({ width: 390, height: 844 });
+    const redone = await service.redo(2);
+    expect((redone.document.nodes[instance.id] as InstanceNode).rootOverrides)
+      .toMatchObject({ width: 500, height: 844 });
   });
 
   it('retains asset references across current, undo, and redo snapshots', async () => {

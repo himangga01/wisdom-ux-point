@@ -8,7 +8,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 
-import { resolveNode } from '../model/components.js';
+import { effectiveNodeRoot, resolveNodeResult } from '../model/components.js';
 import { parentWorldTransformMatrix, worldPointToParent } from '../model/transforms.js';
 import type { ProjectDocument, SceneNode } from '../model/types.js';
 import type { DocumentCommand } from '../model/types.js';
@@ -29,6 +29,7 @@ import {
 
 export interface CanvasProps {
   api: ApiClient;
+  backgroundInert?: boolean;
   document: ProjectDocument;
   pageId: string;
   mutationDisabled?: boolean;
@@ -84,7 +85,7 @@ type Gesture =
     };
 
 function previewFor(document: ProjectDocument, node: SceneNode): TransformPreview {
-  const resolved = node.type === 'instance' ? resolveNode(document, node.id) : node;
+  const resolved = effectiveNodeRoot(document, node);
   return {
     nodeId: node.id,
     x: node.x,
@@ -101,10 +102,10 @@ function worldGeometry(
 ): SelectionGeometry | null {
   const node = document.nodes[nodeId];
   if (node === undefined) return null;
-  const resolved = node.type === 'instance' ? resolveNode(document, node.id) : node;
-  const geometry = previews.find((candidate) => candidate.nodeId === nodeId) ?? resolved;
-  let x = geometry.x;
-  let y = geometry.y;
+  const resolved = effectiveNodeRoot(document, node);
+  const preview = previews.find((candidate) => candidate.nodeId === nodeId);
+  let x = preview?.x ?? node.x;
+  let y = preview?.y ?? node.y;
   let parentId = node.parentId;
   const visited = new Set<string>();
   while (parentId !== null && !visited.has(parentId)) {
@@ -116,7 +117,12 @@ function worldGeometry(
     y += parentPreview?.y ?? parent.y;
     parentId = parent.parentId;
   }
-  return { x, y, width: geometry.width, height: geometry.height };
+  return {
+    x,
+    y,
+    width: preview?.width ?? resolved.width,
+    height: preview?.height ?? resolved.height,
+  };
 }
 
 function groupGeometry(
@@ -285,6 +291,7 @@ function pointerIdFor(current: Gesture): number {
 
 export function Canvas({
   api,
+  backgroundInert = false,
   document,
   pageId,
   mutationDisabled = false,
@@ -310,10 +317,12 @@ export function Canvas({
   ) | null>(null);
 
   const page = document.pages[pageId];
-  const roots = useMemo(
-    () => (page?.rootIds ?? []).map((id) => resolveNode(document, id)),
+  const rootResults = useMemo(
+    () => (page?.rootIds ?? []).map((id) => resolveNodeResult(document, id)),
     [document, page?.rootIds],
   );
+  const roots = rootResults.map((result) => result.node);
+  const hasComponentLimit = rootResults.some((result) => !result.ok);
   const pageNodeIds = useMemo(() => reachableNodeIds(document, pageId), [document, pageId]);
   const selectedId = selectedIds.length === 1 ? selectedIds[0] : undefined;
   const selectedNode = selectedId !== undefined && pageNodeIds.has(selectedId) &&
@@ -806,7 +815,7 @@ export function Canvas({
   };
 
   return (
-    <main className="canvas-panel">
+    <main className="canvas-panel" inert={backgroundInert}>
       <svg
         ref={canvasRef}
         className={`design-canvas tool-${activeTool}`}
@@ -873,17 +882,23 @@ export function Canvas({
       </svg>
       <p id="canvas-keyboard-instructions" className="sr-only">
         레이어를 선택한 뒤 화살표 키로 선택한 레이어를 이동합니다. Shift와 함께 누르면 10픽셀 이동합니다.
+        선택한 레이어는 Delete 또는 Backspace 키로 삭제합니다. 크기 조절 핸들에 초점을 둔 뒤 화살표 키로 크기를 조절할 수 있습니다.
       </p>
       <div className="canvas-status" aria-hidden="true">
         <span>{page?.name ?? '빈 페이지'}</span>
         <span>{Math.round(viewport.zoom * 100)}%</span>
       </div>
-      {hasUnsupportedRotation && (
+      {hasComponentLimit && (
+        <div className="canvas-warning" role="status">
+          컴포넌트 확장이 안전 한도를 초과해 간단히 표시됩니다.
+        </div>
+      )}
+      {!hasComponentLimit && hasUnsupportedRotation && (
         <div className="canvas-warning" role="status">
           회전된 레이어의 이동과 크기 조절은 지원하지 않습니다.
         </div>
       )}
-      {!hasUnsupportedRotation && hasAutoLayoutSelection && (
+      {!hasComponentLimit && !hasUnsupportedRotation && hasAutoLayoutSelection && (
         <div className="canvas-warning" role="status">
           Auto layout 자식은 캔버스에서 직접 이동할 수 없습니다. 레이어 순서 또는 Auto layout 설정을 사용하세요.
         </div>

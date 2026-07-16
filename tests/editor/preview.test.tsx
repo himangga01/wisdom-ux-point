@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Preview } from '../../src/editor/Preview.js';
 import type { ComponentNode, FrameNode, InstanceNode, ProjectDocument, RectNode, TextNode } from '../../src/model/types.js';
-import { rectDocument } from './fixtures.js';
+import { expansionDocument, rectDocument } from './fixtures.js';
 
 function prototypeDocument(): ProjectDocument {
   const document = rectDocument();
@@ -119,6 +119,15 @@ function clippedInstanceDocument(): ProjectDocument {
 afterEach(cleanup);
 
 describe('prototype preview', () => {
+  it('shows a bounded fallback when component expansion exceeds the editor budget', () => {
+    expect(() => render(
+      <Preview document={expansionDocument()} startPageId="page-1" onClose={vi.fn()} />,
+    )).not.toThrow();
+
+    expect(screen.getByTestId('node-expansion-root')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('컴포넌트 확장이 안전 한도');
+  });
+
   it('renders only each page designated start root across navigation', async () => {
     const document = prototypeDocument();
     const alternateA = structuredClone(document.nodes['frame-a'] as FrameNode);

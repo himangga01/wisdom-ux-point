@@ -196,6 +196,54 @@ export function rendererDocument(): ProjectDocument {
   return document;
 }
 
+export function expansionDocument(componentCount = 18, branches = 2): ProjectDocument {
+  const document = rectDocument();
+  const components: string[] = [];
+  for (let index = 0; index < componentCount; index += 1) {
+    const componentId = `expansion-component-${index}`;
+    const childIds = index + 1 < componentCount
+      ? Array.from({ length: branches }, (_, branch) => `expansion-instance-${index}-${branch}`)
+      : [];
+    document.nodes[componentId] = {
+      ...baseNode(componentId, componentId, null),
+      type: 'component',
+      componentKey: componentId,
+      children: childIds,
+      autoLayout: null,
+    } satisfies ComponentNode;
+    components.push(componentId);
+    for (const childId of childIds) {
+      document.nodes[childId] = {
+        ...baseNode(childId, childId, componentId),
+        type: 'instance',
+        componentId: `expansion-component-${index + 1}`,
+        overrides: {},
+        rootOverrides: {},
+      } satisfies InstanceNode;
+    }
+  }
+  const root: InstanceNode = {
+    ...baseNode('expansion-root', 'Expansion root', null),
+    type: 'instance',
+    componentId: components[0]!,
+    overrides: {},
+    rootOverrides: {},
+  };
+  document.nodes = {
+    ...Object.fromEntries(Object.entries(document.nodes).filter(([id]) => id.startsWith('expansion-'))),
+    [root.id]: root,
+  };
+  document.pages['page-1']!.rootIds = [root.id];
+  document.pages['page-1']!.flowStartNodeId = root.id;
+  document.pageOrder.push('page-components');
+  document.pages['page-components'] = {
+    id: 'page-components',
+    name: 'Components',
+    rootIds: components,
+  };
+  return document;
+}
+
 export interface FixtureApi extends ApiClient {
   getDocument: ReturnType<typeof vi.fn<ApiClient['getDocument']>>;
   execute: ReturnType<typeof vi.fn<ApiClient['execute']>>;

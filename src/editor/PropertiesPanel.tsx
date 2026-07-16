@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { inspectNode } from '../model/inspect.js';
-import { resolveNode } from '../model/components.js';
+import type { KeyboardEventHandler, Ref } from 'react';
+import { resolveNodeResult } from '../model/components.js';
 import type {
   AutoLayout,
   DocumentCommand,
@@ -33,13 +34,17 @@ import { koreanErrorMessage } from './errors.js';
 import { usePropertyDraft } from './usePropertyDraft.js';
 
 export interface PropertiesPanelProps {
+  backgroundInert?: boolean;
   document: ProjectDocument;
   selectedId?: string;
   selectedCount?: number;
   mutationDisabled: boolean;
   execute(command: DocumentCommand, expectedRevision: number): void | Promise<unknown>;
   drawerOpen?: boolean;
+  drawerModal?: boolean;
+  onDrawerKeyDown?: KeyboardEventHandler<HTMLElement>;
   onCloseDrawer?(): void;
+  panelRef?: Ref<HTMLElement>;
 }
 
 type Notice = { kind: 'error' | 'success'; text: string } | null;
@@ -50,22 +55,30 @@ function errorText(error: unknown): string {
 
 
 function SelectedProperties({
+  backgroundInert = false,
   document,
   node,
   mutationDisabled,
   execute,
   drawerOpen = false,
+  drawerModal = false,
+  onDrawerKeyDown,
   onCloseDrawer,
+  panelRef,
 }: Omit<PropertiesPanelProps, 'selectedId'> & { node: SceneNode }) {
   const [notice, setNotice] = useState<Notice>(null);
   const [isSubmitting, setSubmitting] = useState(false);
   const [awaitingReconcile, setAwaitingReconcile] = useState(false);
   const submittedRevision = useRef<number | null>(null);
   const pendingReset = useRef<(() => void) | null>(null);
-  const resolvedRoot = useMemo(
-    () => node.type === 'instance' ? resolveNode(document, node.id) : node,
+  const resolution = useMemo(
+    () => node.type === 'instance'
+      ? resolveNodeResult(document, node.id)
+      : { ok: true as const, node },
     [document, node],
   );
+  const resolvedRoot = resolution.node;
+  const hasComponentLimit = !resolution.ok;
   const geometrySource = useMemo(() => ({
     x: String(node.x),
     y: String(node.y),
@@ -259,16 +272,36 @@ function SelectedProperties({
   };
 
   return (
-    <aside className={`properties-panel${drawerOpen ? ' is-drawer-open' : ''}`} aria-label="속성 패널">
+    <aside
+      ref={panelRef}
+      className={`properties-panel${drawerOpen ? ' is-drawer-open' : ''}`}
+      aria-label="속성 패널"
+      aria-modal={drawerModal || undefined}
+      inert={backgroundInert}
+      role={drawerModal ? 'dialog' : undefined}
+      onKeyDown={onDrawerKeyDown}
+    >
       <div className="panel-heading properties-heading">
         <div>
           <h2>속성</h2>
           <span className="properties-selection-name">{node.name}</span>
         </div>
         <span className="live-dot" title="서비스 문서와 동기화됨" />
-        <button className="properties-drawer-close" type="button" aria-label="속성 패널 닫기" disabled={mutationDisabled || isSubmitting} onClick={onCloseDrawer}>×</button>
+        <button
+          data-drawer-close="true"
+          className="properties-drawer-close"
+          type="button"
+          aria-label="속성 패널 닫기"
+          disabled={!drawerModal && (mutationDisabled || isSubmitting)}
+          onClick={onCloseDrawer}
+        >×</button>
       </div>
       <div className="properties-scroll">
+        {hasComponentLimit && (
+          <p className="property-lock-note" role="status">
+            컴포넌트 확장이 안전 한도를 초과했습니다. 기본 속성만 표시합니다.
+          </p>
+        )}
         {node.locked && <p className="property-lock-note">잠긴 레이어는 속성을 변경할 수 없습니다.</p>}
         {notice !== null && (
           <p className={`property-notice ${notice.kind}`} role={notice.kind === 'error' ? 'alert' : 'status'}>
@@ -392,6 +425,7 @@ function SelectedProperties({
           document={document}
           node={node}
           disabled={disabled}
+          componentLimited={hasComponentLimit}
           submit={submit}
         />
 
@@ -446,11 +480,13 @@ function ComponentGroup({
   document,
   node,
   disabled,
+  componentLimited,
   submit,
 }: {
   document: ProjectDocument;
   node: SceneNode;
   disabled: boolean;
+  componentLimited: boolean;
   submit(makeCommand: () => DocumentCommand, resetSubmittedDraft?: () => void): Promise<void>;
 }) {
   if (node.type === 'frame') {
@@ -470,7 +506,12 @@ function ComponentGroup({
     );
   }
   if (node.type === 'instance') {
-    return <InstanceControls document={document} instance={node} disabled={disabled} submit={submit} />;
+    return <InstanceControls
+      document={document}
+      instance={node}
+      disabled={disabled || componentLimited}
+      submit={submit}
+    />;
   }
   return (
     <Group title="컴포넌트">
@@ -591,22 +632,41 @@ function InstanceOverrideEditor({
 }
 
 export function PropertiesPanel({
+  backgroundInert = false,
   document,
   selectedId,
   selectedCount = selectedId === undefined ? 0 : 1,
   mutationDisabled,
   execute,
   drawerOpen = false,
+  drawerModal = false,
+  onDrawerKeyDown,
   onCloseDrawer,
+  panelRef,
 }: PropertiesPanelProps) {
   const node = selectedId === undefined ? undefined : document.nodes[selectedId];
   if (node === undefined) {
     return (
-      <aside className={`properties-panel${drawerOpen ? ' is-drawer-open' : ''}`} aria-label="속성 패널">
+      <aside
+        ref={panelRef}
+        className={`properties-panel${drawerOpen ? ' is-drawer-open' : ''}`}
+        aria-label="속성 패널"
+        aria-modal={drawerModal || undefined}
+        inert={backgroundInert}
+        role={drawerModal ? 'dialog' : undefined}
+        onKeyDown={onDrawerKeyDown}
+      >
         <div className="panel-heading properties-heading">
           <h2>속성</h2>
           <span className="live-dot" title="서비스 문서와 동기화됨" />
-          <button className="properties-drawer-close" type="button" aria-label="속성 패널 닫기" disabled={mutationDisabled} onClick={onCloseDrawer}>×</button>
+          <button
+            data-drawer-close="true"
+            className="properties-drawer-close"
+            type="button"
+            aria-label="속성 패널 닫기"
+            disabled={!drawerModal && mutationDisabled}
+            onClick={onCloseDrawer}
+          >×</button>
         </div>
         <div className="properties-empty">
           <span className="properties-icon" aria-hidden="true">◇</span>
@@ -624,7 +684,11 @@ export function PropertiesPanel({
       mutationDisabled={mutationDisabled}
       execute={execute}
       drawerOpen={drawerOpen}
+      drawerModal={drawerModal}
+      backgroundInert={backgroundInert}
+      onDrawerKeyDown={onDrawerKeyDown}
       onCloseDrawer={onCloseDrawer}
+      panelRef={panelRef}
     />
   );
 }

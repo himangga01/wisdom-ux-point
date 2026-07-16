@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 
-import { resolveNode } from '../model/components.js';
+import { resolveNodeResult } from '../model/components.js';
 import type { ProjectDocument, PrototypeInteraction, ResolvedNode } from '../model/types.js';
 import { NodeView } from './NodeView.js';
 
@@ -156,10 +156,12 @@ export function Preview({ document, startPageId, onClose }: PreviewProps) {
   }, [requestedInitialPage]);
 
   const page = document.pages[currentPageId];
-  const roots = useMemo(
-    () => previewRootIds(document, currentPageId).map((nodeId) => resolveNode(document, nodeId)),
+  const rootResults = useMemo(
+    () => previewRootIds(document, currentPageId).map((nodeId) => resolveNodeResult(document, nodeId)),
     [currentPageId, document, page?.flowStartNodeId, page?.rootIds],
   );
+  const roots = rootResults.map((result) => result.node);
+  const hasComponentLimit = rootResults.some((result) => !result.ok);
   const allowedPages = useMemo(
     () => new Set(document.pageOrder.filter((pageId) => document.pages[pageId] !== undefined)),
     [document],
@@ -241,6 +243,11 @@ export function Preview({ document, startPageId, onClose }: PreviewProps) {
         </div>
       </header>
       {navigationError !== null && <p className="preview-error" role="alert">{navigationError}</p>}
+      {navigationError === null && hasComponentLimit && (
+        <p className="preview-error" role="status">
+          컴포넌트 확장이 안전 한도를 초과해 간단히 표시됩니다.
+        </p>
+      )}
       <main className="preview-stage">
         {page === undefined ? (
           <div className="preview-empty">미리 볼 페이지가 없습니다.</div>

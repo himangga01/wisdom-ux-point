@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import type { InstanceRootOverride, ProjectDocument } from './types.js';
+import { componentDependencyCycles } from './componentGraph.js';
 
 export function isWellFormedUnicode(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -361,64 +362,12 @@ export const projectDocumentSchema = z
       }
     }
 
-    const componentVisitState = new Map<string, 'visiting' | 'visited'>();
-    const componentStack: string[] = [];
-    const reportedComponentCycles = new Set<string>();
-    const visitComponent = (componentId: string): void => {
-      const state = componentVisitState.get(componentId);
-      if (state === 'visiting') {
-        if (!reportedComponentCycles.has(componentId)) {
-          const cycleStart = componentStack.indexOf(componentId);
-          const cycle = [...componentStack.slice(Math.max(0, cycleStart)), componentId];
-          context.addIssue({
-            code: 'custom',
-            message: `Component reference cycle detected: ${cycle.join(' -> ')}`,
-            path: ['nodes', componentId, 'componentId'],
-          });
-          reportedComponentCycles.add(componentId);
-        }
-        return;
-      }
-      if (state === 'visited') {
-        return;
-      }
-
-      const component = document.nodes[componentId];
-      if (component?.type !== 'component') {
-        return;
-      }
-
-      componentVisitState.set(componentId, 'visiting');
-      componentStack.push(componentId);
-      const pending = [...component.children];
-      const visitedDescendants = new Set<string>();
-      const dependencies = new Set<string>();
-      while (pending.length > 0) {
-        const descendantId = pending.pop();
-        if (descendantId === undefined || visitedDescendants.has(descendantId)) {
-          continue;
-        }
-        visitedDescendants.add(descendantId);
-        const descendant = document.nodes[descendantId];
-        if (descendant !== undefined) {
-          if (descendant.type === 'instance') {
-            dependencies.add(descendant.componentId);
-          }
-          pending.push(...descendant.children);
-        }
-      }
-
-      for (const dependencyId of dependencies) {
-        visitComponent(dependencyId);
-      }
-      componentStack.pop();
-      componentVisitState.set(componentId, 'visited');
-    };
-
-    for (const node of Object.values(document.nodes)) {
-      if (node.type === 'component') {
-        visitComponent(node.id);
-      }
+    for (const cycle of componentDependencyCycles(document)) {
+      context.addIssue({
+        code: 'custom',
+        message: `Component reference cycle detected: ${cycle.path.join(' -> ')}`,
+        path: ['nodes', cycle.componentId, 'componentId'],
+      });
     }
 
     for (const [assetKey, asset] of Object.entries(document.assets)) {

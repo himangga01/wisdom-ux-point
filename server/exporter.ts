@@ -4,7 +4,12 @@ import { join, posix, relative, resolve } from 'node:path';
 
 import sharp from 'sharp';
 
-import { resolveNode } from '../src/model/components.js';
+import {
+  ComponentError,
+  ComponentLimitError,
+  preflightComponentResolution,
+  resolveNode,
+} from '../src/model/components.js';
 import type { ProjectDocument, ResolvedNode } from '../src/model/types.js';
 import type { AssetStore } from './assets.js';
 import { writeFileAtomically } from './atomicFile.js';
@@ -322,28 +327,21 @@ function preparedRoots(document: ProjectDocument, options: SerializeSvgOptions):
     });
   }
   if (rootIds.length === 0) throw new ExportError('INVALID_EXPORT', '내보낼 노드가 없습니다.');
-  let count = 0;
-  const countResolvedNodes = (nodeId: string, activeComponents: Set<string>): void => {
-    const node = document.nodes[nodeId];
-    if (node === undefined) {
-      throw new ExportError('INVALID_EXPORT', '내보낼 노드를 찾을 수 없습니다. 선택을 다시 확인하세요.');
+  try {
+    preflightComponentResolution(document, rootIds, { maxOccurrences: MAX_RESOLVED_NODES });
+  } catch (error) {
+    if (error instanceof ComponentLimitError) {
+      throw new ExportError(
+        'EXPORT_LIMIT_EXCEEDED',
+        '내보낼 resolved node가 1,000개를 초과했거나 컴포넌트 중첩이 너무 깊습니다.',
+        413,
+      );
     }
-    count += 1;
-    if (count > MAX_RESOLVED_NODES) {
-      throw new ExportError('EXPORT_LIMIT_EXCEEDED', '내보낼 resolved node가 1,000개를 초과했습니다.', 413);
-    }
-    if (node.type !== 'instance') {
-      node.children.forEach((childId) => countResolvedNodes(childId, activeComponents));
-      return;
-    }
-    const component = document.nodes[node.componentId];
-    if (component?.type !== 'component' || activeComponents.has(component.id)) {
+    if (error instanceof ComponentError) {
       throw new ExportError('INVALID_EXPORT', '컴포넌트를 해석할 수 없습니다. 인스턴스 연결을 확인하세요.');
     }
-    const nextActive = new Set(activeComponents).add(component.id);
-    component.children.forEach((childId) => countResolvedNodes(childId, nextActive));
-  };
-  rootIds.forEach((nodeId) => countResolvedNodes(nodeId, new Set()));
+    throw error;
+  }
   const roots = rootIds.map((nodeId) => ({
     node: resolveNode(document, nodeId),
     ancestorMatrix: options.nodeIds === undefined ? identityMatrix : ancestorMatrix(document, nodeId),

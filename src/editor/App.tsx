@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 
 import type { DocumentCommand, ProjectDocument } from '../model/types.js';
 import {
@@ -19,6 +26,32 @@ import { useEditorStore } from './store.js';
 
 export interface AppProps {
   api: ApiClient;
+}
+
+const drawerFocusableSelector = [
+  'button:not(:disabled)',
+  '[href]',
+  'input:not(:disabled)',
+  'select:not(:disabled)',
+  'textarea:not(:disabled)',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() => (
+    typeof window === 'undefined' || window.matchMedia === undefined
+      ? false
+      : window.matchMedia(query).matches
+  ));
+  useEffect(() => {
+    if (window.matchMedia === undefined) return undefined;
+    const media = window.matchMedia(query);
+    const update = (): void => setMatches(media.matches);
+    update();
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, [query]);
+  return matches;
 }
 
 function errorMessage(error: unknown): string {
@@ -50,11 +83,89 @@ export function App({ api }: AppProps) {
   const setSelectedIds = useEditorStore((state) => state.setSelectedIds);
   const setPreviewOpen = useEditorStore((state) => state.setPreviewOpen);
   const documentRef = useRef<ProjectDocument | null>(null);
+  const capabilityRevisionRef = useRef(-1);
   const desiredRevisionRef = useRef(-1);
   const reloadRequestedRef = useRef(false);
   const reloadPromiseRef = useRef<Promise<ProjectDocument | null> | null>(null);
   const mutationTail = useRef<Promise<void>>(Promise.resolve());
   const mutationPendingRef = useRef(false);
+  const layersTriggerRef = useRef<HTMLButtonElement>(null);
+  const propertiesTriggerRef = useRef<HTMLButtonElement>(null);
+  const layersPanelRef = useRef<HTMLElement>(null);
+  const propertiesPanelRef = useRef<HTMLElement>(null);
+  const previousDrawerRef = useRef<'layers' | 'properties' | null>(null);
+  const layersAtDrawerBreakpoint = useMediaQuery('(max-width: 640px)');
+  const propertiesAtDrawerBreakpoint = useMediaQuery('(max-width: 900px)');
+  const layersDrawerModal = layersAtDrawerBreakpoint && isLayersOpen;
+  const propertiesDrawerModal = propertiesAtDrawerBreakpoint && isPropertiesOpen;
+  const drawerModalOpen = layersDrawerModal || propertiesDrawerModal;
+
+  useEffect(() => {
+    const currentDrawer = layersDrawerModal ? 'layers' : propertiesDrawerModal
+      ? 'properties'
+      : null;
+    const previousDrawer = previousDrawerRef.current;
+    previousDrawerRef.current = currentDrawer;
+    if (currentDrawer !== null) {
+      const panel = currentDrawer === 'layers' ? layersPanelRef.current : propertiesPanelRef.current;
+      panel?.querySelector<HTMLElement>('[data-drawer-close]')?.focus();
+    } else if (previousDrawer !== null) {
+      const trigger = previousDrawer === 'layers' ? layersTriggerRef : propertiesTriggerRef;
+      trigger.current?.focus();
+    }
+  }, [layersDrawerModal, propertiesDrawerModal]);
+
+  const handleDrawerKeyDown = useCallback((event: ReactKeyboardEvent<HTMLElement>): void => {
+    if (!layersDrawerModal && !propertiesDrawerModal) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (layersDrawerModal) setLayersOpen(false);
+      if (propertiesDrawerModal) setPropertiesOpen(false);
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const focusable = Array.from(
+      event.currentTarget.querySelectorAll<HTMLElement>(drawerFocusableSelector),
+    );
+    if (focusable.length === 0) {
+      event.preventDefault();
+      event.currentTarget.focus();
+      return;
+    }
+    const first = focusable[0]!;
+    const last = focusable[focusable.length - 1]!;
+    const focusedIndex = focusable.indexOf(event.target as HTMLElement);
+    if (event.shiftKey && focusedIndex <= 0) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && focusedIndex === focusable.length - 1) {
+      event.preventDefault();
+      first.focus();
+    }
+  }, [layersDrawerModal, propertiesDrawerModal]);
+
+  const toggleLayers = useCallback((): void => {
+    setPropertiesOpen(false);
+    setLayersOpen((open) => !open);
+  }, []);
+  const toggleProperties = useCallback((): void => {
+    setLayersOpen(false);
+    setPropertiesOpen((open) => !open);
+  }, []);
+
+  const acceptHistoryCapabilities = useCallback((source: {
+    revision: number;
+    canUndo?: boolean;
+    canRedo?: boolean;
+  }): void => {
+    if (
+      source.revision < capabilityRevisionRef.current ||
+      typeof source.canUndo !== 'boolean' ||
+      typeof source.canRedo !== 'boolean'
+    ) return;
+    capabilityRevisionRef.current = source.revision;
+    setHistoryCapabilities({ canUndo: source.canUndo, canRedo: source.canRedo });
+  }, []);
 
   const acceptDocument = useCallback((nextDocument: ProjectDocument): void => {
     if (
@@ -63,6 +174,10 @@ export function App({ api }: AppProps) {
     ) {
       return;
     }
+    capabilityRevisionRef.current = Math.max(
+      capabilityRevisionRef.current,
+      nextDocument.revision,
+    );
     documentRef.current = nextDocument;
     setDocument((currentDocument) => {
       if (
@@ -116,9 +231,7 @@ export function App({ api }: AppProps) {
     if (api.getServiceStatus !== undefined) {
       void api.getServiceStatus().then((status) => {
         if (!active) return;
-        if (typeof status.canUndo === 'boolean' && typeof status.canRedo === 'boolean') {
-          setHistoryCapabilities({ canUndo: status.canUndo, canRedo: status.canRedo });
-        }
+        acceptHistoryCapabilities(status);
         if (status.recovery.state === 'clean') return;
         const quarantinedFile = status.recovery.quarantinedFile;
         setRecoveryWarning({
@@ -133,9 +246,12 @@ export function App({ api }: AppProps) {
     }
     const unsubscribe = api.subscribeRevisions((event) => {
       if (!active) return;
-      if (typeof event.canUndo === 'boolean' && typeof event.canRedo === 'boolean') {
-        setHistoryCapabilities({ canUndo: event.canUndo, canRedo: event.canRedo });
-      }
+      if (event.revision < Math.max(
+        capabilityRevisionRef.current,
+        desiredRevisionRef.current,
+        documentRef.current?.revision ?? -1,
+      )) return;
+      acceptHistoryCapabilities(event);
       if (event.revision <= (documentRef.current?.revision ?? -1)) return;
       desiredRevisionRef.current = Math.max(desiredRevisionRef.current, event.revision);
       void reload();
@@ -144,7 +260,7 @@ export function App({ api }: AppProps) {
       active = false;
       unsubscribe();
     };
-  }, [api, reload]);
+  }, [acceptHistoryCapabilities, api, reload]);
 
   const pageId = useMemo(() => {
     if (document === null) return '';
@@ -188,10 +304,13 @@ export function App({ api }: AppProps) {
       const result = await mutate(capturedRevision ?? currentDocument.revision);
       if (
         typeof result === 'object' && result !== null &&
-        'canUndo' in result && typeof result.canUndo === 'boolean' &&
-        'canRedo' in result && typeof result.canRedo === 'boolean'
+        'revision' in result && typeof result.revision === 'number'
       ) {
-        setHistoryCapabilities({ canUndo: result.canUndo, canRedo: result.canRedo });
+        acceptHistoryCapabilities(result as {
+          revision: number;
+          canUndo?: boolean;
+          canRedo?: boolean;
+        });
       }
       if (
         typeof result === 'object' &&
@@ -215,7 +334,7 @@ export function App({ api }: AppProps) {
       });
     mutationTail.current = handled.catch(() => undefined);
     return handled;
-  }, [acceptDocument, reload]);
+  }, [acceptDocument, acceptHistoryCapabilities, reload]);
   const execute = useCallback((command: DocumentCommand, capturedRevision?: number): void => {
     const createdNodeId = command.type === 'createNode' ? command.node.id : undefined;
     const createdPageId = command.type === 'createNode' ? command.pageId : undefined;
@@ -259,9 +378,7 @@ export function App({ api }: AppProps) {
       if (currentDocument === null) currentDocument = await reload();
       if (currentDocument === null) throw new Error('최신 문서를 불러오지 못했습니다.');
       const result = await operation(currentDocument.revision);
-      if (typeof result.canUndo === 'boolean' && typeof result.canRedo === 'boolean') {
-        setHistoryCapabilities({ canUndo: result.canUndo, canRedo: result.canRedo });
-      }
+      acceptHistoryCapabilities(result);
       acceptDocument(result.document);
       setError(null);
       setSelectedIds([result.nodeId]);
@@ -276,7 +393,7 @@ export function App({ api }: AppProps) {
       mutationPendingRef.current = false;
       setMutationPending(false);
     }
-  }, [acceptDocument, reload, setSelectedIds]);
+  }, [acceptDocument, acceptHistoryCapabilities, reload, setSelectedIds]);
 
   const importAsset = useCallback((file: File, signal: AbortSignal): Promise<ImportResult> =>
     runImport((expectedRevision) => api.importAsset(file, expectedRevision, pageId, signal)),
@@ -305,9 +422,7 @@ export function App({ api }: AppProps) {
       if (currentDocument === null) currentDocument = await reload();
       if (currentDocument === null) throw new Error('최신 문서를 불러오지 못했습니다.');
       const result = await api.importDocument(input, currentDocument.revision, signal);
-      if (typeof result.canUndo === 'boolean' && typeof result.canRedo === 'boolean') {
-        setHistoryCapabilities({ canUndo: result.canUndo, canRedo: result.canRedo });
-      }
+      acceptHistoryCapabilities(result);
       acceptDocument(result.document);
       setSelectedIds([]);
       setActivePageId(result.document.pageOrder[0] ?? null);
@@ -323,7 +438,7 @@ export function App({ api }: AppProps) {
       mutationPendingRef.current = false;
       setMutationPending(false);
     }
-  }, [acceptDocument, api, reload, setActivePageId, setSelectedIds]);
+  }, [acceptDocument, acceptHistoryCapabilities, api, reload, setActivePageId, setSelectedIds]);
 
   const exportDocument = useCallback(async (format: ExportFormat): Promise<void> => {
     if (mutationPendingRef.current || pageId === '') return;
@@ -370,6 +485,9 @@ export function App({ api }: AppProps) {
         inert={isPreviewOpen || isImportOpen}
       >
       <Toolbar
+        backgroundInert={drawerModalOpen}
+        layersTriggerRef={layersTriggerRef}
+        propertiesTriggerRef={propertiesTriggerRef}
         revision={document.revision}
         mutationDisabled={isMutationPending}
         canUndo={historyCapabilities.canUndo}
@@ -380,9 +498,9 @@ export function App({ api }: AppProps) {
         onOpenImport={() => setImportOpen(true)}
         onExport={(format) => void exportDocument(format)}
         propertiesOpen={isPropertiesOpen}
-        onToggleProperties={() => setPropertiesOpen((open) => !open)}
+        onToggleProperties={toggleProperties}
         layersOpen={isLayersOpen}
-        onToggleLayers={() => setLayersOpen((open) => !open)}
+        onToggleLayers={toggleLayers}
       />
       {error !== null && <div className="error-banner" role="alert">{error}</div>}
       {error === null && recoveryWarning !== null && (
@@ -411,16 +529,21 @@ export function App({ api }: AppProps) {
       )}
       <div className="workspace">
         <LayersPanel
+          backgroundInert={propertiesDrawerModal}
           document={document}
+          drawerModal={layersDrawerModal}
           pageId={pageId}
           mutationDisabled={isMutationPending}
           onSelectPage={selectPage}
           execute={execute}
           drawerOpen={isLayersOpen}
+          onDrawerKeyDown={handleDrawerKeyDown}
           onCloseDrawer={() => setLayersOpen(false)}
+          panelRef={layersPanelRef}
         />
         <Canvas
           api={api}
+          backgroundInert={drawerModalOpen}
           document={document}
           pageId={pageId}
           mutationDisabled={isMutationPending}
@@ -428,13 +551,17 @@ export function App({ api }: AppProps) {
           onMutationError={(nextError) => setError(errorMessage(nextError))}
         />
         <PropertiesPanel
+          backgroundInert={layersDrawerModal}
           document={document}
+          drawerModal={propertiesDrawerModal}
           selectedId={selectedIds.length === 1 ? selectedIds[0] : undefined}
           selectedCount={selectedIds.length}
           mutationDisabled={isMutationPending}
           execute={executeProperties}
           drawerOpen={isPropertiesOpen}
+          onDrawerKeyDown={handleDrawerKeyDown}
           onCloseDrawer={() => setPropertiesOpen(false)}
+          panelRef={propertiesPanelRef}
         />
       </div>
       </div>

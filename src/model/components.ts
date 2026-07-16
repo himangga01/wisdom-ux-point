@@ -17,6 +17,7 @@ export type ComponentErrorCode =
   | 'INVALID_COMPONENT'
   | 'INVALID_OVERRIDE'
   | 'COMPONENT_CYCLE'
+  | 'COMPONENT_LIMIT_EXCEEDED'
   | 'INVALID_DOCUMENT';
 
 export class ComponentError extends Error {
@@ -27,6 +28,41 @@ export class ComponentError extends Error {
     super(message);
     this.name = 'ComponentError';
   }
+}
+
+export const MAX_RESOLVED_COMPONENT_OCCURRENCES = 10_000;
+export const MAX_COMPONENT_NESTING_DEPTH = 64;
+
+export type ComponentLimitKind = 'occurrences' | 'depth';
+
+export class ComponentLimitError extends ComponentError {
+  readonly code = 'COMPONENT_LIMIT_EXCEEDED' as const;
+
+  constructor(
+    readonly limitKind: ComponentLimitKind,
+    readonly maxOccurrences: number,
+    readonly maxDepth: number,
+    readonly observedOccurrences: number,
+    readonly observedDepth: number,
+  ) {
+    super(
+      'COMPONENT_LIMIT_EXCEEDED',
+      limitKind === 'occurrences'
+        ? `Resolved component occurrences exceed ${maxOccurrences}`
+        : `Component nesting depth exceeds ${maxDepth}`,
+    );
+    this.name = 'ComponentLimitError';
+  }
+}
+
+export interface ComponentResolutionBudget {
+  maxOccurrences?: number;
+  maxDepth?: number;
+}
+
+export interface ComponentResolutionPreflight {
+  occurrences: number;
+  depth: number;
 }
 
 function nodeOrThrow(document: ProjectDocument, nodeId: string): SceneNode {
@@ -106,6 +142,101 @@ function validateOverrides(
   }
 }
 
+type PreflightFrame =
+  | { kind: 'node'; nodeId: string; componentDepth: number }
+  | { kind: 'leave-component'; componentId: string };
+
+export function preflightComponentResolution(
+  document: ProjectDocument,
+  rootIds: string | readonly string[],
+  budget: ComponentResolutionBudget = {},
+): ComponentResolutionPreflight {
+  const maxOccurrences = Math.max(
+    1,
+    Math.min(
+      budget.maxOccurrences ?? MAX_RESOLVED_COMPONENT_OCCURRENCES,
+      MAX_RESOLVED_COMPONENT_OCCURRENCES,
+    ),
+  );
+  const maxDepth = Math.max(
+    1,
+    Math.min(budget.maxDepth ?? MAX_COMPONENT_NESTING_DEPTH, MAX_COMPONENT_NESTING_DEPTH),
+  );
+  let occurrences = 0;
+  let depth = 0;
+  const activeComponents = new Set<string>();
+  const validatedInstances = new Set<string>();
+  const roots = typeof rootIds === 'string' ? [rootIds] : [...rootIds];
+  const stack: PreflightFrame[] = roots.reverse().map((nodeId) => ({
+    kind: 'node',
+    nodeId,
+    componentDepth: 0,
+  }));
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.kind === 'leave-component') {
+      activeComponents.delete(frame.componentId);
+      continue;
+    }
+    const node = nodeOrThrow(document, frame.nodeId);
+    occurrences = Math.min(maxOccurrences + 1, occurrences + 1);
+    if (occurrences > maxOccurrences) {
+      throw new ComponentLimitError(
+        'occurrences',
+        maxOccurrences,
+        maxDepth,
+        occurrences,
+        depth,
+      );
+    }
+
+    if (node.type === 'instance') {
+      const component = componentOrThrow(document, node.componentId);
+      const componentDepth = frame.componentDepth + 1;
+      depth = Math.max(depth, componentDepth);
+      if (componentDepth > maxDepth) {
+        throw new ComponentLimitError(
+          'depth',
+          maxOccurrences,
+          maxDepth,
+          occurrences,
+          componentDepth,
+        );
+      }
+      if (!validatedInstances.has(node.id)) {
+        validateOverrides(document, component, node.overrides);
+        validatedInstances.add(node.id);
+      }
+      if (activeComponents.has(component.id)) {
+        throw new ComponentError(
+          'COMPONENT_CYCLE',
+          `Recursive component resolution cycle detected at ${component.id}`,
+        );
+      }
+      activeComponents.add(component.id);
+      stack.push({ kind: 'leave-component', componentId: component.id });
+      for (let index = component.children.length - 1; index >= 0; index -= 1) {
+        stack.push({
+          kind: 'node',
+          nodeId: component.children[index]!,
+          componentDepth,
+        });
+      }
+      continue;
+    }
+
+    for (let index = node.children.length - 1; index >= 0; index -= 1) {
+      stack.push({
+        kind: 'node',
+        nodeId: node.children[index]!,
+        componentDepth: frame.componentDepth,
+      });
+    }
+  }
+  return { occurrences, depth };
+}
+
 function applyOverride(node: ResolvedNode, override: InstanceOverride | undefined): ResolvedNode {
   if (override === undefined) {
     return node;
@@ -147,6 +278,35 @@ const instanceRootKeys = [
   'cornerRadius',
 ] as const;
 
+export type EffectiveRoot = Pick<
+  SceneNode,
+  'width' | 'height' | 'visible' | 'opacity' | 'fill' | 'stroke' | 'strokeWidth' | 'cornerRadius'
+>;
+
+export function effectiveNodeRoot(
+  document: ProjectDocument,
+  node: SceneNode,
+): EffectiveRoot {
+  if (node.type !== 'instance') {
+    return node;
+  }
+  const component = document.nodes[node.componentId];
+  if (component?.type !== 'component') {
+    return node;
+  }
+  const overrides = node.rootOverrides;
+  return {
+    width: overrides?.width ?? component.width,
+    height: overrides?.height ?? component.height,
+    visible: overrides?.visible ?? component.visible,
+    opacity: overrides?.opacity ?? component.opacity,
+    fill: overrides?.fill ?? component.fill,
+    stroke: overrides?.stroke ?? component.stroke,
+    strokeWidth: overrides?.strokeWidth ?? component.strokeWidth,
+    cornerRadius: overrides?.cornerRadius ?? component.cornerRadius,
+  };
+}
+
 function applyInstanceRoot(
   resolved: ResolvedNode,
   component: ComponentNode,
@@ -160,55 +320,102 @@ function applyInstanceRoot(
   return next;
 }
 
-function resolveStoredNode(
-  document: ProjectDocument,
-  node: SceneNode,
-  inheritedOverrides: Record<string, InstanceOverride> | undefined,
-  activeComponents: Set<string>,
-): ResolvedNode {
-  let resolved: ResolvedNode;
+interface ResolveFrame {
+  node: SceneNode;
+  inheritedOverrides: Record<string, InstanceOverride> | undefined;
+  childIds: string[];
+  childOverrides: Record<string, InstanceOverride> | undefined;
+  component?: ComponentNode;
+  nextChild: number;
+  children: ResolvedNode[];
+}
 
-  if (node.type === 'instance') {
-    const component = componentOrThrow(document, node.componentId);
-    validateOverrides(document, component, node.overrides);
-    if (activeComponents.has(component.id)) {
-      throw new ComponentError(
-        'COMPONENT_CYCLE',
-        `Recursive component resolution cycle detected at ${component.id}`,
-      );
-    }
-
-    activeComponents.add(component.id);
-    try {
-      const children = component.children.map((childId) =>
-        resolveStoredNode(
-          document,
-          nodeOrThrow(document, childId),
-          node.overrides,
-          activeComponents,
-        ),
-      );
-      resolved = applyInstanceRoot(cloneResolvedNode(node, children), component, node.rootOverrides);
-    } finally {
-      activeComponents.delete(component.id);
-    }
-  } else {
-    const children = node.children.map((childId) =>
-      resolveStoredNode(
-        document,
-        nodeOrThrow(document, childId),
+function resolveIteratively(document: ProjectDocument, nodeId: string): ResolvedNode {
+  const createFrame = (
+    node: SceneNode,
+    inheritedOverrides: Record<string, InstanceOverride> | undefined,
+  ): ResolveFrame => {
+    if (node.type === 'instance') {
+      const component = componentOrThrow(document, node.componentId);
+      return {
+        node,
         inheritedOverrides,
-        activeComponents,
-      ),
-    );
-    resolved = cloneResolvedNode(node, children);
-  }
+        childIds: [...component.children],
+        childOverrides: node.overrides,
+        component,
+        nextChild: 0,
+        children: [],
+      };
+    }
+    return {
+      node,
+      inheritedOverrides,
+      childIds: [...node.children],
+      childOverrides: inheritedOverrides,
+      nextChild: 0,
+      children: [],
+    };
+  };
 
-  return applyOverride(resolved, inheritedOverrides?.[node.id]);
+  const stack: ResolveFrame[] = [createFrame(nodeOrThrow(document, nodeId), undefined)];
+  let result: ResolvedNode | undefined;
+  while (stack.length > 0) {
+    const frame = stack.at(-1)!;
+    const childId = frame.childIds[frame.nextChild];
+    if (childId !== undefined) {
+      frame.nextChild += 1;
+      stack.push(createFrame(nodeOrThrow(document, childId), frame.childOverrides));
+      continue;
+    }
+    let resolved = cloneResolvedNode(frame.node, frame.children);
+    if (frame.node.type === 'instance' && frame.component !== undefined) {
+      resolved = applyInstanceRoot(
+        resolved,
+        frame.component,
+        frame.node.rootOverrides,
+      );
+    }
+    resolved = applyOverride(resolved, frame.inheritedOverrides?.[frame.node.id]);
+    stack.pop();
+    const parent = stack.at(-1);
+    if (parent === undefined) result = resolved;
+    else parent.children.push(resolved);
+  }
+  if (result === undefined) {
+    throw new ComponentError('NODE_NOT_FOUND', `Node ${nodeId} could not be resolved`);
+  }
+  return result;
 }
 
 export function resolveNode(document: ProjectDocument, nodeId: string): ResolvedNode {
-  return resolveStoredNode(document, nodeOrThrow(document, nodeId), undefined, new Set());
+  preflightComponentResolution(document, nodeId);
+  return resolveIteratively(document, nodeId);
+}
+
+export type ComponentResolutionResult =
+  | { ok: true; node: ResolvedNode }
+  | { ok: false; node: ResolvedNode; error: ComponentLimitError };
+
+function shallowFallbackNode(document: ProjectDocument, nodeId: string): ResolvedNode {
+  const node = nodeOrThrow(document, nodeId);
+  let fallback = cloneResolvedNode(node, []);
+  if (node.type === 'instance') {
+    const component = componentOrThrow(document, node.componentId);
+    fallback = applyInstanceRoot(fallback, component, node.rootOverrides);
+  }
+  return fallback;
+}
+
+export function resolveNodeResult(
+  document: ProjectDocument,
+  nodeId: string,
+): ComponentResolutionResult {
+  try {
+    return { ok: true, node: resolveNode(document, nodeId) };
+  } catch (error) {
+    if (!(error instanceof ComponentLimitError)) throw error;
+    return { ok: false, node: shallowFallbackNode(document, nodeId), error };
+  }
 }
 
 function detachedFrameFromInstance(
@@ -309,28 +516,45 @@ export function detachInstance(
     return candidate;
   };
 
-  const materialize = (node: ResolvedNode, parentId: string): string => {
-    const id = allocateId(node.sourceId);
-    const childIds = node.children.map((child) => materialize(child, id));
+  const materializedIds = new Map<ResolvedNode, string>();
+  const entries: Array<{ node: ResolvedNode; id: string; parentId: string }> = [];
+  const pending = [...resolved.children].reverse().map((node) => ({
+    node,
+    parentId: instance.id,
+  }));
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    const id = allocateId(current.node.sourceId);
+    materializedIds.set(current.node, id);
+    entries.push({ node: current.node, id, parentId: current.parentId });
+    for (let index = current.node.children.length - 1; index >= 0; index -= 1) {
+      pending.push({ node: current.node.children[index]!, parentId: id });
+    }
+  }
+  for (const entry of entries) {
+    const childIds = entry.node.children.map((child) => materializedIds.get(child)!);
     let detached: SceneNode;
-
-    if (node.type === 'instance' || node.type === 'component') {
-      detached = detachedFrameFromResolved(document, node, id, parentId, childIds);
+    if (entry.node.type === 'instance' || entry.node.type === 'component') {
+      detached = detachedFrameFromResolved(
+        document,
+        entry.node,
+        entry.id,
+        entry.parentId,
+        childIds,
+      );
     } else {
-      const { sourceId: _sourceId, children: _children, ...base } = node;
+      const { sourceId: _sourceId, children: _children, ...base } = entry.node;
       detached = {
         ...base,
-        id,
-        parentId,
+        id: entry.id,
+        parentId: entry.parentId,
         children: childIds,
       } as SceneNode;
     }
+    document.nodes[entry.id] = detached;
+  }
 
-    document.nodes[id] = detached;
-    return id;
-  };
-
-  const rootChildIds = resolved.children.map((child) => materialize(child, instance.id));
+  const rootChildIds = resolved.children.map((child) => materializedIds.get(child)!);
   document.nodes[instance.id] = detachedFrameFromInstance(instance, component, resolved, rootChildIds);
   document.revision = inputDocument.revision + 1;
 

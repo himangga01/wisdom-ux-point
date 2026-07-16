@@ -78,6 +78,9 @@ const mcpNodeListRequestSchema = z.object({
   limit: z.number().int().min(1).max(500).optional(),
   cursor: z.string().min(1).max(1_024).optional(),
 }).strict();
+const mcpResourceListRequestSchema = z.object({
+  cursor: z.string().min(1).max(1_024).optional(),
+}).strict();
 const mcpNodeRequestSchema = z.object({ nodeId: mcpIdentifierSchema }).strict();
 const mcpPageRequestSchema = z.object({ pageId: mcpIdentifierSchema }).strict();
 const mcpExportRequestSchema = z.object({
@@ -162,6 +165,7 @@ export class AsyncRequestRegistry {
 
 export interface SseClientRegistryOptions {
   blockedTimeoutMs?: number;
+  maxClients?: number;
   maxPendingBytes?: number;
 }
 
@@ -175,23 +179,30 @@ interface SseClientState {
   blocked: boolean;
   pending?: string;
   timer?: ReturnType<typeof setTimeout>;
+  close(): void;
   drain(): void;
 }
+
+export const DEFAULT_MAX_SSE_CLIENTS = 32;
 
 export class SseClientRegistry {
   private readonly clients = new Set<SseClientState>();
   private readonly blockedTimeoutMs: number;
+  private readonly maxClients: number;
   private readonly maxPendingBytes: number;
 
   constructor(options: SseClientRegistryOptions = {}) {
     this.blockedTimeoutMs = Math.max(10, Math.min(options.blockedTimeoutMs ?? 10_000, 60_000));
+    this.maxClients = Math.max(1, Math.min(options.maxClients ?? DEFAULT_MAX_SSE_CLIENTS, 256));
     this.maxPendingBytes = Math.max(1_024, Math.min(options.maxPendingBytes ?? 128 * 1_024, 1024 * 1024));
   }
 
-  add(response: express.Response): SseClient {
+  add(response: express.Response): SseClient | null {
+    if (this.clients.size >= this.maxClients) return null;
     const state: SseClientState = {
       response,
       blocked: false,
+      close: () => undefined,
       drain: () => {
         if (!this.clients.has(state)) return;
         state.blocked = false;
@@ -208,11 +219,14 @@ export class SseClientRegistry {
       state.timer = undefined;
       state.pending = undefined;
       response.off('drain', state.drain);
+      response.off('close', remove);
+      response.off('error', remove);
     };
     const close = (): void => {
       remove();
       if (!response.writableEnded && !response.destroyed) response.end();
     };
+    state.close = close;
     const markBlocked = (): void => {
       state.blocked = true;
       response.once('drain', state.drain);
@@ -231,16 +245,13 @@ export class SseClientRegistry {
       if (!response.write(frame)) markBlocked();
     };
     this.clients.add(state);
+    response.once('close', remove);
+    response.once('error', remove);
     return { send, remove };
   }
 
   closeAll(): void {
-    for (const state of [...this.clients]) {
-      if (state.timer !== undefined) clearTimeout(state.timer);
-      state.response.off('drain', state.drain);
-      this.clients.delete(state);
-      if (!state.response.writableEnded && !state.response.destroyed) state.response.end();
-    }
+    for (const state of [...this.clients]) state.close();
   }
 }
 
@@ -464,6 +475,16 @@ export function createApp(options: CreateAppOptions): express.Express {
     response.json(options.service.listMcpNodes(mcpNodeListRequestSchema.parse(request.body)));
   });
 
+  app.post('/api/mcp/resources/list', (request, response) => {
+    if (!isLoopbackRequest(request)) {
+      response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
+      return;
+    }
+    response.json(options.service.listMcpResources(
+      mcpResourceListRequestSchema.parse(request.body),
+    ));
+  });
+
   app.post('/api/mcp/nodes/get', (request, response) => {
     if (!isLoopbackRequest(request)) {
       response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
@@ -559,9 +580,17 @@ export function createApp(options: CreateAppOptions): express.Express {
   );
 
   app.get('/api/events', (request, response) => {
+    const client = sseClients.add(response);
+    if (client === null) {
+      response.status(503).json({
+        error: 'SSE_CAPACITY_EXCEEDED',
+        message: '실시간 연결이 가득 찼습니다. 잠시 후 다시 시도해 주세요.',
+      });
+      return;
+    }
     let cleaned = false;
-    let removeClient = (): void => undefined;
-    let sendEvent = (_frame: string): void => undefined;
+    const removeClient = client.remove;
+    const sendEvent = client.send;
     let unsubscribe = (): void => undefined;
     const cleanup = (): void => {
       if (cleaned) return;
@@ -570,9 +599,11 @@ export function createApp(options: CreateAppOptions): express.Express {
       removeClient();
       request.off('close', cleanup);
       response.off('close', cleanup);
+      response.off('error', cleanup);
     };
     request.once('close', cleanup);
     response.once('close', cleanup);
+    response.once('error', cleanup);
 
     response.status(200);
     response.set({
@@ -586,9 +617,6 @@ export function createApp(options: CreateAppOptions): express.Express {
       cleanup();
       return;
     }
-    const client = sseClients.add(response);
-    removeClient = client.remove;
-    sendEvent = client.send;
     if (cleaned || request.destroyed || response.destroyed || response.closed) {
       removeClient();
       return;

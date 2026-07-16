@@ -65,7 +65,7 @@ button:focus-visible {
 }
 
 .toolbar-group { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: #111218; border: 1px solid var(--border); }
-.layers-control { display: none; }
+.layers-control, .properties-control { display: none; }
 .toolbar-group button, .export-menu button {
   min-width: 34px;
   height: 30px;
@@ -269,6 +269,7 @@ button:focus-visible {
 .loading-screen button { min-height: 34px; border: 1px solid rgba(124,92,255,.5); border-radius: 8px; padding: 0 12px; color: white; background: #6548dc; cursor: pointer; }
 
 @media (max-width: 900px) {
+  .properties-control { display: flex; }
   .workspace { grid-template-columns: 224px minmax(300px, 1fr); }
   .properties-panel { position: fixed; z-index: 40; top: 52px; right: 0; bottom: 0; display: none; width: min(360px, 100vw); border: 1px solid var(--border); box-shadow: -18px 0 55px rgba(0,0,0,.45); }
   .properties-panel.is-drawer-open { display: flex; }

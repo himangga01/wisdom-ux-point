@@ -1,4 +1,5 @@
 import type { ProjectDocument, SceneNode } from './types.js';
+import { componentDependencyCycles } from './componentGraph.js';
 
 export type InvariantCode =
   | 'PAGE_ORDER_DUPLICATE'
@@ -294,64 +295,12 @@ export function validateInvariants(document: ProjectDocument): InvariantIssue[] 
     }
   }
 
-  const componentVisitState = new Map<string, 'visiting' | 'visited'>();
-  const componentStack: string[] = [];
-  const reportedComponentCycles = new Set<string>();
-  const visitComponent = (componentId: string): void => {
-    const state = componentVisitState.get(componentId);
-    if (state === 'visiting') {
-      if (!reportedComponentCycles.has(componentId)) {
-        const cycleStart = componentStack.indexOf(componentId);
-        const cycle = [...componentStack.slice(Math.max(0, cycleStart)), componentId];
-        issues.push({
-          code: 'INVALID_COMPONENT_REFERENCE',
-          message: `Component reference cycle detected: ${cycle.join(' -> ')}`,
-          nodeId: componentId,
-        });
-        reportedComponentCycles.add(componentId);
-      }
-      return;
-    }
-    if (state === 'visited') {
-      return;
-    }
-
-    const component = document.nodes[componentId];
-    if (component?.type !== 'component') {
-      return;
-    }
-
-    componentVisitState.set(componentId, 'visiting');
-    componentStack.push(componentId);
-    const pending = [...component.children];
-    const visitedDescendants = new Set<string>();
-    const dependencies = new Set<string>();
-    while (pending.length > 0) {
-      const descendantId = pending.pop();
-      if (descendantId === undefined || visitedDescendants.has(descendantId)) {
-        continue;
-      }
-      visitedDescendants.add(descendantId);
-      const descendant = document.nodes[descendantId];
-      if (descendant !== undefined) {
-        if (descendant.type === 'instance') {
-          dependencies.add(descendant.componentId);
-        }
-        pending.push(...descendant.children);
-      }
-    }
-
-    for (const dependencyId of dependencies) {
-      visitComponent(dependencyId);
-    }
-    componentStack.pop();
-    componentVisitState.set(componentId, 'visited');
-  };
-
-  for (const node of Object.values(document.nodes)) {
-    if (node.type === 'component') {
-      visitComponent(node.id);
-    }
+  for (const cycle of componentDependencyCycles(document)) {
+    issues.push({
+      code: 'INVALID_COMPONENT_REFERENCE',
+      message: `Component reference cycle detected: ${cycle.path.join(' -> ')}`,
+      nodeId: cycle.componentId,
+    });
   }
 
   const visitState = new Map<string, 'visiting' | 'visited'>();

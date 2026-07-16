@@ -152,10 +152,10 @@ describe('ImportDialog', () => {
       }),
     );
 
-    expect(onImportDocument).toHaveBeenCalledWith(
+    await waitFor(() => expect(onImportDocument).toHaveBeenCalledWith(
       expect.objectContaining({ schemaVersion: 1 }),
       expect.any(AbortSignal),
-    );
+    ));
     expect(await screen.findByText('자산 폴더를 함께 복사하세요.')).toBeInTheDocument();
   });
 
@@ -284,10 +284,11 @@ describe('App import and export toolbar', () => {
     await user.click(screen.getByRole('button', { name: '가져오기 닫기' }));
 
     await user.click(screen.getByRole('button', { name: '내보내기' }));
-    await user.keyboard('{ArrowDown}');
     expect(screen.getByRole('menuitem', { name: 'SVG 내보내기' })).toHaveFocus();
+    await user.keyboard('{ArrowDown}');
+    expect(screen.getByRole('menuitem', { name: 'PNG 내보내기' })).toHaveFocus();
     await user.keyboard('{ArrowUp}');
-    expect(screen.getByRole('menuitem', { name: 'JPG 내보내기' })).toHaveFocus();
+    expect(screen.getByRole('menuitem', { name: 'SVG 내보내기' })).toHaveFocus();
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('menu')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '내보내기' })).toHaveFocus();

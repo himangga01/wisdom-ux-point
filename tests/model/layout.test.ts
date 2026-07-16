@@ -4,7 +4,9 @@ import { createDefaultDocument } from '../../src/model/factory.js';
 import { layoutDocument } from '../../src/model/layout.js';
 import type {
   AutoLayout,
+  ComponentNode,
   FrameNode,
+  InstanceNode,
   ProjectDocument,
   RectNode,
   SceneNode,
@@ -99,6 +101,154 @@ function node(document: ProjectDocument, nodeId: string): SceneNode {
 }
 
 describe('layoutDocument', () => {
+  it('measures a hug instance master before a hug parent regardless of storage order', () => {
+    const root = frame(
+      'root',
+      null,
+      ['instance', 'sibling'],
+      autoLayout('horizontal', { gap: 10 }),
+      { width: 1, height: 40, horizontalSizing: 'hug' },
+    );
+    const master: ComponentNode = {
+      ...frame(
+        'master',
+        null,
+        ['master-child'],
+        autoLayout('horizontal'),
+        { width: 1, height: 30, horizontalSizing: 'hug' },
+      ),
+      type: 'component',
+      componentKey: 'hug-master',
+    };
+    const instance: InstanceNode = {
+      ...baseRect('instance', root.id, { width: 1, height: 30 }),
+      type: 'instance',
+      componentId: master.id,
+      overrides: {},
+      rootOverrides: {},
+    };
+    const output = layoutDocument(documentWith(root, [
+      instance,
+      baseRect('sibling', root.id, { width: 40, height: 30 }),
+      master,
+      baseRect('master-child', master.id, { width: 80, height: 30 }),
+    ]));
+
+    expect(node(output, 'master')).toMatchObject({ width: 80 });
+    expect(node(output, 'root')).toMatchObject({ width: 130 });
+    expect(node(output, 'sibling')).toMatchObject({ x: 90 });
+  });
+
+  it('uses effective instance roots for horizontal fixed, hug, fill, and sibling placement', () => {
+    const root = frame(
+      'root',
+      null,
+      ['fixed-instance', 'hug-instance', 'fill-instance', 'sibling'],
+      autoLayout('horizontal', {
+        paddingTop: 10,
+        paddingRight: 10,
+        paddingBottom: 10,
+        paddingLeft: 10,
+        gap: 10,
+      }),
+      { width: 500, height: 200 },
+    );
+    const component = (id: string, width: number, height: number): ComponentNode => ({
+      ...baseRect(id, '', { parentId: null, width, height }),
+      type: 'component',
+      componentKey: id,
+      autoLayout: null,
+    });
+    const instance = (
+      id: string,
+      componentId: string,
+      horizontalSizing: SizingMode,
+      verticalSizing: SizingMode,
+      rootOverrides: InstanceNode['rootOverrides'] = {},
+    ): InstanceNode => ({
+      ...baseRect(id, root.id, {
+        width: 1,
+        height: 1,
+        horizontalSizing,
+        verticalSizing,
+      }),
+      type: 'instance',
+      componentId,
+      overrides: {},
+      rootOverrides,
+    });
+    const output = layoutDocument(documentWith(root, [
+      component('fixed-master', 90, 40),
+      component('hug-master', 70, 50),
+      component('fill-master', 50, 60),
+      instance('fixed-instance', 'fixed-master', 'fixed', 'fixed', { width: 100 }),
+      instance('hug-instance', 'hug-master', 'hug', 'hug'),
+      instance('fill-instance', 'fill-master', 'fill', 'fill'),
+      baseRect('sibling', root.id, { width: 40, height: 30 }),
+    ]));
+
+    expect(node(output, 'fixed-instance')).toMatchObject({ x: 10, y: 10, width: 1, height: 1 });
+    expect(node(output, 'hug-instance')).toMatchObject({ x: 120, y: 10, width: 1, height: 1 });
+    expect(node(output, 'fill-instance')).toMatchObject({
+      x: 200,
+      y: 10,
+      width: 1,
+      height: 1,
+      rootOverrides: { width: 240, height: 180 },
+    });
+    expect(node(output, 'sibling')).toMatchObject({ x: 450, y: 10, width: 40 });
+  });
+
+  it('uses effective instance roots for vertical allocation and cross-axis fill', () => {
+    const root = frame(
+      'root',
+      null,
+      ['fixed-instance', 'hug-instance', 'fill-instance'],
+      autoLayout('vertical', {
+        paddingTop: 10,
+        paddingRight: 10,
+        paddingBottom: 10,
+        paddingLeft: 10,
+        gap: 10,
+      }),
+      { width: 220, height: 400 },
+    );
+    const component = (id: string, width: number, height: number): ComponentNode => ({
+      ...baseRect(id, '', { parentId: null, width, height }),
+      type: 'component',
+      componentKey: id,
+      autoLayout: null,
+    });
+    const instance = (
+      id: string,
+      componentId: string,
+      verticalSizing: SizingMode,
+      horizontalSizing: SizingMode = 'fixed',
+    ): InstanceNode => ({
+      ...baseRect(id, root.id, { width: 1, height: 1, horizontalSizing, verticalSizing }),
+      type: 'instance',
+      componentId,
+      overrides: {},
+      rootOverrides: {},
+    });
+    const output = layoutDocument(documentWith(root, [
+      component('fixed-master', 70, 60),
+      component('hug-master', 90, 80),
+      component('fill-master', 40, 20),
+      instance('fixed-instance', 'fixed-master', 'fixed'),
+      instance('hug-instance', 'hug-master', 'hug'),
+      instance('fill-instance', 'fill-master', 'fill', 'fill'),
+    ]));
+
+    expect(node(output, 'fixed-instance')).toMatchObject({ x: 10, y: 10 });
+    expect(node(output, 'hug-instance')).toMatchObject({ x: 10, y: 80 });
+    expect(node(output, 'fill-instance')).toMatchObject({
+      x: 10,
+      y: 170,
+      rootOverrides: { width: 200, height: 220 },
+    });
+  });
+
   it('measures leaf text hug sizing with a deterministic sans-serif fallback', () => {
     const root = frame(
       'root',

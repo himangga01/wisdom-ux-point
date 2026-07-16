@@ -9,7 +9,7 @@ import { MAX_SERIALIZED_DOCUMENT_BYTES } from '../../server/limits.js';
 import { DocumentService } from '../../server/documentService.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
 import { parseDocument } from '../../src/model/schema.js';
-import type { RectNode } from '../../src/model/types.js';
+import type { ProjectDocument, RectNode } from '../../src/model/types.js';
 
 const temporaryDirectories: string[] = [];
 
@@ -557,6 +557,28 @@ describe('JsonRepository', () => {
     expect(parseDocument(JSON.parse(await readFile(repository.documentPath, 'utf8')))).toMatchObject(
       { name: 'Validated Accepted backup' },
     );
+  });
+
+  it('surfaces an unexpected validator RangeError without quarantining canonical files', async () => {
+    const directory = await temporaryDirectory();
+    const current = JSON.stringify(createDefaultDocument('Operational current'));
+    const backup = JSON.stringify(createDefaultDocument('Operational backup'));
+    const validator = vi.fn((): ProjectDocument => {
+      throw new RangeError('validator implementation overflow');
+    });
+    const repository = new JsonRepository(directory, validator);
+    await writeFile(repository.documentPath, current, 'utf8');
+    await writeFile(repository.backupPath, backup, 'utf8');
+
+    await expect(repository.load()).rejects.toMatchObject({
+      name: 'RepositoryError',
+      cause: expect.objectContaining({ name: 'RangeError' }),
+    });
+    expect(await readFile(repository.documentPath, 'utf8')).toBe(current);
+    expect(await readFile(repository.backupPath, 'utf8')).toBe(backup);
+    expect((await readdir(directory)).filter((name) => name.startsWith('document.corrupt-')))
+      .toEqual([]);
+    expect(validator).toHaveBeenCalledTimes(1);
   });
 
   it('propagates operational load errors without attempting backup restoration', async () => {

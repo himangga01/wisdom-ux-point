@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type Ref } from 'react';
 import { createPortal } from 'react-dom';
 
 import { useEditorStore } from './store.js';
 import { exportFormatLabel, type ExportFormat } from './export.js';
 
 interface ToolbarProps {
+  backgroundInert?: boolean;
   revision: number;
   mutationDisabled: boolean;
   canUndo: boolean;
@@ -18,9 +19,12 @@ interface ToolbarProps {
   onToggleProperties(): void;
   layersOpen: boolean;
   onToggleLayers(): void;
+  layersTriggerRef?: Ref<HTMLButtonElement>;
+  propertiesTriggerRef?: Ref<HTMLButtonElement>;
 }
 
 export function Toolbar({
+  backgroundInert = false,
   revision,
   mutationDisabled,
   canUndo,
@@ -34,6 +38,8 @@ export function Toolbar({
   onToggleProperties,
   layersOpen,
   onToggleLayers,
+  layersTriggerRef,
+  propertiesTriggerRef,
 }: ToolbarProps) {
   const [isExportMenuOpen, setExportMenuOpen] = useState(false);
   const [exportMenuPosition, setExportMenuPosition] = useState({ top: 0, left: 0 });
@@ -66,21 +72,49 @@ export function Toolbar({
 
   const focusExportItem = (index: number): void => {
     queueMicrotask(() => {
-      const items = exportMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
+      const items = exportMenuRef.current?.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:not(:disabled)',
+      );
       if (items === undefined || items.length === 0) return;
       items[(index + items.length) % items.length]?.focus();
     });
   };
 
+  const openExportMenu = (itemIndex: number): void => {
+    positionExportMenu();
+    setExportMenuOpen(true);
+    focusExportItem(itemIndex);
+  };
+
+  const closeExportMenuForTab = (backward: boolean): void => {
+    const trigger = exportTriggerRef.current;
+    const toolbarItems = Array.from(
+      trigger?.closest('header')?.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
+      ) ?? [],
+    );
+    const triggerIndex = trigger === null ? -1 : toolbarItems.indexOf(trigger);
+    const target = backward
+      ? trigger
+      : toolbarItems[triggerIndex + 1] ?? trigger;
+    setExportMenuOpen(false);
+    queueMicrotask(() => target?.focus());
+  };
+
   const handleExportMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
     const items = Array.from(
-      exportMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [],
+      exportMenuRef.current?.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:not(:disabled)',
+      ) ?? [],
     );
     const index = items.findIndex((item) => item === document.activeElement);
     if (event.key === 'Escape') {
       event.preventDefault();
       setExportMenuOpen(false);
       exportTriggerRef.current?.focus();
+    } else if (event.key === 'Tab') {
+      event.preventDefault();
+      closeExportMenuForTab(event.shiftKey);
     } else if (event.key === 'ArrowDown') {
       event.preventDefault();
       focusExportItem(index + 1);
@@ -117,7 +151,7 @@ export function Toolbar({
   }, [isExportMenuOpen]);
 
   return (
-    <header className="toolbar">
+    <header className="toolbar" inert={backgroundInert}>
       <div className="brand" aria-label="LocalFrame">
         <span className="brand-mark" aria-hidden="true">L</span>
         <span className="brand-name">LocalFrame</span>
@@ -125,6 +159,7 @@ export function Toolbar({
       </div>
       <div className="toolbar-group layers-control">
         <button
+          ref={layersTriggerRef}
           type="button"
           aria-label={layersOpen ? '레이어 패널 접기' : '레이어 패널 열기'}
           aria-expanded={layersOpen}
@@ -179,16 +214,21 @@ export function Toolbar({
             aria-expanded={isExportMenuOpen}
             aria-controls="export-format-menu"
             onKeyDown={(event) => {
-              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+              if (event.key === 'Escape' && isExportMenuOpen) {
                 event.preventDefault();
-                positionExportMenu();
-                setExportMenuOpen(true);
-                focusExportItem(event.key === 'ArrowDown' ? 0 : -1);
+                setExportMenuOpen(false);
+                exportTriggerRef.current?.focus();
+              } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault();
+                openExportMenu(event.key === 'ArrowDown' ? 0 : -1);
               }
             }}
             onClick={() => {
-              if (!isExportMenuOpen) positionExportMenu();
-              setExportMenuOpen((open) => !open);
+              if (isExportMenuOpen) {
+                setExportMenuOpen(false);
+              } else {
+                openExportMenu(0);
+              }
             }}
           >
             내보내기
@@ -247,6 +287,7 @@ export function Toolbar({
       </div>
       <div className="toolbar-group properties-control">
         <button
+          ref={propertiesTriggerRef}
           type="button"
           aria-label={propertiesOpen ? '속성 패널 닫기' : '속성 패널 열기'}
           aria-expanded={propertiesOpen}

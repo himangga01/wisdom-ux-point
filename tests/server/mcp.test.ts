@@ -26,8 +26,15 @@ import {
   publicAtomicCommandSchema,
 } from '../../server/publicCommands.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
-import type { ProjectDocument, RectNode, TextNode } from '../../src/model/types.js';
+import type {
+  ComponentNode,
+  InstanceNode,
+  ProjectDocument,
+  RectNode,
+  TextNode,
+} from '../../src/model/types.js';
 import { JsonRepository } from '../../server/repository.js';
+import { isWellFormedUnicode } from '../../src/model/schema.js';
 
 const temporaryDirectories: string[] = [];
 const activeServices: DocumentService[] = [];
@@ -150,6 +157,18 @@ function reachable(document: ProjectDocument, pageId: string): Set<string> {
   return ids;
 }
 
+function encodeResourceIdentifier(value: string): string | undefined {
+  if (!isWellFormedUnicode(value)) return undefined;
+  const segments = value.split('/');
+  const opaque = value.startsWith('~lf1~') ||
+    /%[0-9A-Fa-f]{2}/.test(value) ||
+    /[\u0000-\u001f\u007f\\]/u.test(value) ||
+    segments.some((segment) => segment === '.' || segment === '..');
+  return opaque
+    ? `~lf1~${Buffer.from(value, 'utf8').toString('base64url')}`
+    : encodeURIComponent(value);
+}
+
 function textResource(
   content: { text: string } | { blob: string },
 ): string {
@@ -190,6 +209,38 @@ function clientFor(document = createDefaultDocument('MCP 테스트')): LocalServ
           revision: document.revision,
           nodes: ids.filter((id) => types === undefined || types.has(document.nodes[id]?.type))
             .map((id) => nodeSummary(document, id)),
+        };
+      }
+      if (path === '/api/mcp/resources/list') {
+        return {
+          revision: document.revision,
+          resources: [
+            {
+              uri: 'localframe://document/current',
+              name: 'current-document',
+              title: '현재 LocalFrame 문서',
+              mimeType: 'application/json',
+            },
+            ...document.pageOrder.flatMap((pageId) => {
+              const encodedId = encodeResourceIdentifier(pageId);
+              return encodedId === undefined ? [] : [{
+                uri: `localframe://pages/${encodedId}`,
+                name: document.pages[pageId]?.name ?? pageId,
+                title: 'LocalFrame 페이지',
+                mimeType: 'application/json',
+              }];
+            }),
+            ...Object.values(document.nodes).flatMap((node) => {
+              const encodedId = encodeResourceIdentifier(node.id);
+              return encodedId === undefined ? [] : [{
+                uri: `localframe://nodes/${encodedId}`,
+                name: node.name || node.id,
+                title: 'LocalFrame 노드',
+                description: node.type,
+                mimeType: 'application/json',
+              }];
+            }),
+          ],
         };
       }
       if (path === '/api/mcp/nodes/get') {
@@ -398,6 +449,119 @@ describe('LocalFrame MCP tools', () => {
 });
 
 describe('MCP dry-run service boundary', () => {
+  it('keeps public command parity for start-frame and instance root override commands over real loopback', async () => {
+    const directory = await temporaryDirectory();
+    const initial = createDefaultDocument('Public command parity');
+    const source = initial.nodes['frame-product']!;
+    const component: ComponentNode = {
+      ...structuredClone(source),
+      id: 'component-card',
+      type: 'component',
+      name: 'Card',
+      componentKey: 'card',
+      children: [],
+      autoLayout: null,
+    };
+    const instance: InstanceNode = {
+      ...rect('instance-card'),
+      type: 'instance',
+      name: 'Card instance',
+      x: 420,
+      componentId: component.id,
+      children: [],
+      overrides: {},
+      rootOverrides: {},
+    };
+    initial.nodes[component.id] = component;
+    initial.nodes[instance.id] = instance;
+    initial.pages['page-product']!.rootIds.push(component.id, instance.id);
+    const service = new DocumentService(new JsonRepository(directory), initial);
+    activeServices.push(service);
+    const baseUrl = await listen(createApp({ service }));
+
+    const startResponse = await fetch(`${baseUrl}/api/commands`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedRevision: 0,
+        command: {
+          type: 'updatePage',
+          pageId: 'page-product',
+          patch: { flowStartNodeId: 'frame-product' },
+        },
+      }),
+    });
+    expect(startResponse.status).toBe(200);
+
+    const tools = createMcpTools(new HttpLocalServiceClient(baseUrl));
+    await expect(tools.applyCommands({
+      expectedRevision: 1,
+      operations: [{
+        type: 'updateNode',
+        nodeId: instance.id,
+        patch: {
+          rootOverrides: {
+            width: 260,
+            height: 144,
+            fill: '#123456',
+            stroke: '#abcdef',
+            strokeWidth: 3,
+            opacity: 0.75,
+            cornerRadius: 18,
+            visible: false,
+          },
+        },
+      }],
+    })).resolves.toMatchObject({ revision: 2 });
+
+    expect(service.getDocument()).toMatchObject({
+      revision: 2,
+      pages: { 'page-product': { flowStartNodeId: 'frame-product' } },
+      nodes: {
+        [instance.id]: {
+          rootOverrides: {
+            width: 260,
+            height: 144,
+            fill: '#123456',
+            stroke: '#abcdef',
+            strokeWidth: 3,
+            opacity: 0.75,
+            cornerRadius: 18,
+            visible: false,
+          },
+        },
+      },
+    });
+  });
+
+  it('keeps new public command fields strict and bounded', () => {
+    expect(publicAtomicCommandSchema.safeParse({
+      type: 'updatePage',
+      pageId: 'page-product',
+      patch: { flowStartNodeId: null },
+    }).success).toBe(true);
+    expect(publicAtomicCommandSchema.safeParse({
+      type: 'updatePage',
+      pageId: 'page-product',
+      patch: { flowStartNodeId: 'frame-product', unknown: true },
+    }).success).toBe(false);
+    expect(publicAtomicCommandSchema.safeParse({
+      type: 'updateNode',
+      nodeId: 'instance-card',
+      patch: { rootOverrides: { fill: 'x'.repeat(1_025) } },
+    }).success).toBe(false);
+    expect(publicAtomicCommandSchema.safeParse({
+      type: 'updateNode',
+      nodeId: 'instance-card',
+      patch: { rootOverrides: { width: -1 } },
+    }).success).toBe(false);
+    expect(publicAtomicCommandSchema.safeParse({
+      type: 'updateNode',
+      nodeId: 'instance-card',
+      patch: { rootOverrides: { width: 100, unknown: true } },
+    }).success).toBe(false);
+  });
+
   it('validates through the service without revision, history, SSE, or persistence changes', async () => {
     const directory = await temporaryDirectory();
     const repository = new JsonRepository(directory);
@@ -862,6 +1026,55 @@ describe('HTTP Local Document Service client', () => {
 });
 
 describe('MCP protocol registration', () => {
+  it('uses one atomic resource page endpoint and returns a typed stale cursor after mutation', async () => {
+    const directory = await temporaryDirectory();
+    const document = createDefaultDocument('Atomic resources');
+    for (let index = 0; index < 520; index += 1) {
+      const pageId = `empty-page-${index}`;
+      document.pageOrder.push(pageId);
+      document.pages[pageId] = { id: pageId, name: pageId, rootIds: [] };
+    }
+    const service = new DocumentService(new JsonRepository(directory), document);
+    activeServices.push(service);
+    const baseUrl = await listen(createApp({ service }));
+    const serviceFetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
+    const server = createLocalFrameMcpServer(new HttpLocalServiceClient(baseUrl, {
+      fetch: serviceFetch as typeof fetch,
+    }));
+    const client = new Client({ name: 'localframe-atomic-resource-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      serviceFetch.mockClear();
+      const first = await client.listResources();
+      expect(first.resources).toHaveLength(500);
+      expect(first.resources.slice(0, 3).map((resource) => resource.uri)).toEqual([
+        'localframe://document/current',
+        'localframe://pages/page-product',
+        'localframe://pages/page-complete',
+      ]);
+      expect(first.nextCursor).toEqual(expect.any(String));
+      expect(serviceFetch.mock.calls.map(([input]) => new URL(String(input)).pathname)).toEqual([
+        '/api/mcp/resources/list',
+      ]);
+
+      await service.execute({
+        type: 'updateNode',
+        nodeId: 'frame-product',
+        patch: { x: 42 },
+      }, 0);
+      const staleError = await client.listResources({ cursor: first.nextCursor }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(JSON.stringify(staleError)).toContain('STALE_MCP_RESOURCE_CURSOR');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it('reads a designated prototype start page through the real MCP resource contract', async () => {
     const directory = await temporaryDirectory();
     const document = createDefaultDocument('Designated start resource');

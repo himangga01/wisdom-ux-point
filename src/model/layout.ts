@@ -5,6 +5,7 @@ import type {
   ProjectDocument,
   SceneNode,
 } from './types.js';
+import { effectiveNodeRoot } from './components.js';
 
 type LayoutContainer = (FrameNode | ComponentNode) & { autoLayout: AutoLayout };
 
@@ -118,13 +119,19 @@ function measureDocument(document: ProjectDocument): Map<string, Size> {
     assertFiniteGeometry(node);
     visiting.add(nodeId);
 
+    if (node.type === 'instance') {
+      const component = document.nodes[node.componentId];
+      if (component?.type === 'component') measureNode(component.id);
+    }
+
     const childSizes = node.children.map((childId) => ({
       node: nodeOrThrow(document, childId),
       size: measureNode(childId),
     }));
 
-    let width = node.width;
-    let height = node.height;
+    const effectiveRoot = effectiveNodeRoot(document, node);
+    let width = effectiveRoot.width;
+    let height = effectiveRoot.height;
 
     if (node.type === 'text') {
       const intrinsic = measureTextIntrinsic(node);
@@ -188,8 +195,10 @@ function measureDocument(document: ProjectDocument): Map<string, Size> {
 
     assertFiniteNonnegative(width, `Measured width for ${node.id}`);
     assertFiniteNonnegative(height, `Measured height for ${node.id}`);
-    node.width = width;
-    node.height = height;
+    if (node.type !== 'instance') {
+      node.width = width;
+      node.height = height;
+    }
 
     const size = { width, height };
     measured.set(nodeId, size);
@@ -204,15 +213,36 @@ function measureDocument(document: ProjectDocument): Map<string, Size> {
   return measured;
 }
 
-function mainSize(node: SceneNode, direction: AutoLayout['direction']): number {
-  return direction === 'horizontal' ? node.width : node.height;
+function mainSize(
+  document: ProjectDocument,
+  node: SceneNode,
+  direction: AutoLayout['direction'],
+): number {
+  const root = effectiveNodeRoot(document, node);
+  return direction === 'horizontal' ? root.width : root.height;
 }
 
-function crossSize(node: SceneNode, direction: AutoLayout['direction']): number {
-  return direction === 'horizontal' ? node.height : node.width;
+function crossSize(
+  document: ProjectDocument,
+  node: SceneNode,
+  direction: AutoLayout['direction'],
+): number {
+  const root = effectiveNodeRoot(document, node);
+  return direction === 'horizontal' ? root.height : root.width;
 }
 
-function setMainSize(node: SceneNode, direction: AutoLayout['direction'], value: number): void {
+function setMainSize(
+  node: SceneNode,
+  direction: AutoLayout['direction'],
+  value: number,
+): void {
+  if (node.type === 'instance') {
+    node.rootOverrides = {
+      ...node.rootOverrides,
+      [direction === 'horizontal' ? 'width' : 'height']: value,
+    };
+    return;
+  }
   if (direction === 'horizontal') {
     node.width = value;
   } else {
@@ -220,7 +250,18 @@ function setMainSize(node: SceneNode, direction: AutoLayout['direction'], value:
   }
 }
 
-function setCrossSize(node: SceneNode, direction: AutoLayout['direction'], value: number): void {
+function setCrossSize(
+  node: SceneNode,
+  direction: AutoLayout['direction'],
+  value: number,
+): void {
+  if (node.type === 'instance') {
+    node.rootOverrides = {
+      ...node.rootOverrides,
+      [direction === 'horizontal' ? 'height' : 'width']: value,
+    };
+    return;
+  }
   if (direction === 'horizontal') {
     node.height = value;
   } else {
@@ -257,14 +298,14 @@ function assignDocument(document: ProjectDocument): void {
       const horizontal = layout.direction === 'horizontal';
       const innerMain = Math.max(
         0,
-        mainSize(node, layout.direction) -
+        mainSize(document, node, layout.direction) -
           (horizontal
             ? layout.paddingLeft + layout.paddingRight
             : layout.paddingTop + layout.paddingBottom),
       );
       const innerCross = Math.max(
         0,
-        crossSize(node, layout.direction) -
+        crossSize(document, node, layout.direction) -
           (horizontal
             ? layout.paddingTop + layout.paddingBottom
             : layout.paddingLeft + layout.paddingRight),
@@ -274,7 +315,9 @@ function assignDocument(document: ProjectDocument): void {
       );
       const nonFillMain = children.reduce(
         (sum, child) =>
-          sum + (mainSizing(child, layout.direction) === 'fill' ? 0 : mainSize(child, layout.direction)),
+          sum + (mainSizing(child, layout.direction) === 'fill'
+            ? 0
+            : mainSize(document, child, layout.direction)),
         0,
       );
       const baseGapTotal = gapTotal(layout, children.length);
@@ -293,7 +336,10 @@ function assignDocument(document: ProjectDocument): void {
       }
 
       const occupiedMain =
-        children.reduce((sum, child) => sum + mainSize(child, layout.direction), 0) + baseGapTotal;
+        children.reduce(
+          (sum, child) => sum + mainSize(document, child, layout.direction),
+          0,
+        ) + baseGapTotal;
       const freeMain = Math.max(0, innerMain - occupiedMain);
       let effectiveGap = layout.gap;
       let mainOffset = 0;
@@ -319,7 +365,7 @@ function assignDocument(document: ProjectDocument): void {
       const crossStart = horizontal ? layout.paddingTop : layout.paddingLeft;
 
       for (const child of children) {
-        const remainingCross = innerCross - crossSize(child, layout.direction);
+        const remainingCross = innerCross - crossSize(document, child, layout.direction);
         const crossOffset =
           layout.crossAxisAlignment === 'center'
             ? remainingCross / 2
@@ -336,7 +382,7 @@ function assignDocument(document: ProjectDocument): void {
         }
 
         assertFiniteGeometry(child);
-        cursor += mainSize(child, layout.direction) + effectiveGap;
+        cursor += mainSize(document, child, layout.direction) + effectiveGap;
       }
     }
 
