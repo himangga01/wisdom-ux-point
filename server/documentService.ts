@@ -1,7 +1,7 @@
 import { createDefaultDocument } from '../src/model/factory.js';
 import { validateInvariants } from '../src/model/invariants.js';
 import { layoutDocument } from '../src/model/layout.js';
-import { applyCommand } from '../src/model/reducer.js';
+import { applyCommand, CommandError } from '../src/model/reducer.js';
 import { parseDocument } from '../src/model/schema.js';
 import type { DocumentCommand, ProjectDocument } from '../src/model/types.js';
 import type { JsonRepository } from './repository.js';
@@ -133,6 +133,15 @@ export class DocumentService {
   getDocumentAtRevision(expectedRevision: number): ProjectDocument {
     this.assertRevision(expectedRevision);
     return cloneDocument(this.document);
+  }
+
+  preflightImport(expectedRevision: number, pageId?: string): string {
+    this.assertRevision(expectedRevision);
+    const targetPageId = pageId ?? this.document.pageOrder[0];
+    if (targetPageId === undefined || this.document.pages[targetPageId] === undefined) {
+      throw new CommandError('PAGE_NOT_FOUND', `Page ${targetPageId ?? '(none)'} is missing`);
+    }
+    return targetPageId;
   }
 
   canUndo(): boolean {

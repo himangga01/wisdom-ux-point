@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { App } from '../../src/editor/App.js';
 import { ImportDialog } from '../../src/editor/ImportDialog.js';
-import type { ImportResult } from '../../src/editor/api.js';
+import { ApiError, HttpApiClient, type ImportResult } from '../../src/editor/api.js';
 import { resetEditorStore } from '../../src/editor/store.js';
 import { fixtureApi, rectDocument } from './fixtures.js';
 
@@ -42,7 +43,10 @@ beforeEach(() => {
   resetEditorStore();
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe('ImportDialog', () => {
   it('keeps the PAT in an uncontrolled password field and clears it before awaiting', async () => {
@@ -71,6 +75,7 @@ describe('ImportDialog', () => {
     expect(onImportFigma).toHaveBeenCalledWith(
       'https://www.figma.com/design/key/App?node-id=1-2',
       'one-request-secret',
+      expect.any(AbortSignal),
     );
     expect(token).toHaveValue('');
     expect(document.body).not.toHaveTextContent('one-request-secret');
@@ -100,6 +105,63 @@ describe('ImportDialog', () => {
     expect(onImportAsset).not.toHaveBeenCalled();
     expect(screen.getByRole('alert')).toHaveTextContent(/직접 가져올 수 없습니다.*SVG\/PNG\/JPG.*링크/);
   });
+
+  it('traps focus, restores the opener, and closes with Escape', async () => {
+    const user = userEvent.setup();
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      return <>
+        <button type="button" onClick={() => setOpen(true)}>열기</button>
+        {open && <ImportDialog mutationDisabled={false} onClose={() => setOpen(false)} onImportAsset={vi.fn()} onImportFigma={vi.fn()} />}
+      </>;
+    }
+    render(<Harness />);
+    const opener = screen.getByRole('button', { name: '열기' });
+    await user.click(opener);
+    expect(screen.getByRole('button', { name: '가져오기 닫기' })).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(screen.getByRole('button', { name: '가져오기 취소' })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(opener).toHaveFocus();
+  });
+
+  it('aborts a pending request when cancelled', async () => {
+    const user = userEvent.setup();
+    let requestSignal: AbortSignal | undefined;
+    const onClose = vi.fn();
+    const onImportFigma = vi.fn((_url: string, _token: string, signal: AbortSignal) => {
+      requestSignal = signal;
+      return new Promise<ImportResult>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+      });
+    });
+    render(<ImportDialog mutationDisabled={false} onClose={onClose} onImportAsset={vi.fn()} onImportFigma={onImportFigma} />);
+    await user.type(screen.getByLabelText('Figma 링크'), 'https://www.figma.com/design/key/App?node-id=1-2');
+    await user.type(screen.getByLabelText('Figma PAT'), 'secret');
+    await user.click(screen.getByRole('button', { name: 'Figma 렌더 가져오기' }));
+
+    await user.click(screen.getByRole('button', { name: '가져오기 취소' }));
+    expect(requestSignal?.aborted).toBe(true);
+    expect(onClose).toHaveBeenCalled();
+  });
+});
+
+describe('HttpApiClient import errors', () => {
+  it.each([
+    [() => Promise.reject(new TypeError('socket details')), 'NETWORK_ERROR'],
+    [() => Promise.resolve(new Response('{broken', { status: 200 })), 'INVALID_RESPONSE'],
+  ] as const)('maps transport responses to typed Korean errors', async (implementation, code) => {
+    vi.stubGlobal('fetch', vi.fn(implementation));
+    const api = new HttpApiClient();
+
+    await expect(api.importFigma({
+      url: 'https://www.figma.com/design/key/App?node-id=1-2', token: 'secret', expectedRevision: 0, pageId: 'page-1',
+    }, new AbortController().signal)).rejects.toMatchObject({
+      code,
+      message: expect.stringMatching(/[가-힣]/),
+    } satisfies Partial<ApiError>);
+  });
 });
 
 describe('App import and export toolbar', () => {
@@ -113,7 +175,7 @@ describe('App import and export toolbar', () => {
       size: 123,
       relativePath: 'exports/abcdef0123456789abcdef0123456789.svg',
       url: '/api/exports/abcdef0123456789abcdef0123456789',
-      lossWarnings: [],
+      lossWarnings: ['SVG에서 지원하지 않는 효과가 단순화되었습니다.'],
     });
     render(<App api={api} />);
 
@@ -121,6 +183,7 @@ describe('App import and export toolbar', () => {
     expect(screen.getByRole('dialog', { name: '자산 가져오기' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '가져오기 닫기' }));
 
+    await user.click(screen.getByRole('button', { name: '내보내기' }));
     await user.click(screen.getByRole('button', { name: 'SVG 내보내기' }));
     expect(api.exportDocument).toHaveBeenCalledWith({
       expectedRevision: 0,
@@ -130,5 +193,6 @@ describe('App import and export toolbar', () => {
     const download = await screen.findByRole('link', { name: 'SVG 다운로드' });
     expect(download).toHaveAttribute('href', '/api/exports/abcdef0123456789abcdef0123456789');
     expect(download).toHaveAttribute('download');
+    expect(screen.getByText('SVG에서 지원하지 않는 효과가 단순화되었습니다.')).toBeInTheDocument();
   });
 });

@@ -11,6 +11,10 @@ import type { AssetStore } from './assets.js';
 export type ExportFormat = 'svg' | 'png' | 'jpg';
 
 const MAX_EXPORT_BYTES = 50 * 1024 * 1024;
+const MAX_EMBEDDED_ASSET_BYTES = 40 * 1024 * 1024;
+const MAX_EXPORT_DIMENSION = 8192;
+const MAX_EXPORT_PIXELS = 32 * 1024 * 1024;
+const MAX_RESOLVED_NODES = 1000;
 
 const mimeTypeByFormat: Record<ExportFormat, string> = {
   svg: 'image/svg+xml',
@@ -20,7 +24,7 @@ const mimeTypeByFormat: Record<ExportFormat, string> = {
 
 export class ExportError extends Error {
   constructor(
-    readonly code: 'EXPORT_NOT_FOUND' | 'INVALID_EXPORT' | 'EXPORT_TOO_LARGE',
+    readonly code: 'EXPORT_NOT_FOUND' | 'INVALID_EXPORT' | 'EXPORT_TOO_LARGE' | 'EXPORT_LIMIT_EXCEEDED',
     message: string,
     readonly status = 400,
   ) {
@@ -146,63 +150,223 @@ function serializeNode(
   return `<g data-node-id="${escapeXml(node.id)}" transform="${nodeTransform(node)}" opacity="${svgNumber(node.opacity)}">${shapeFor(node, assetDataUrls)}${clippedChildren}</g>`;
 }
 
-function absolutePosition(document: ProjectDocument, nodeId: string): { x: number; y: number } {
-  const node = document.nodes[nodeId];
-  if (node === undefined) throw new ExportError('INVALID_EXPORT', `Node ${nodeId} does not exist`);
-  let x = node.x;
-  let y = node.y;
-  let parentId = node.parentId;
-  const visited = new Set<string>();
-  while (parentId !== null && !visited.has(parentId)) {
-    visited.add(parentId);
-    const parent = document.nodes[parentId];
-    if (parent === undefined) break;
-    x += parent.x;
-    y += parent.y;
-    parentId = parent.parentId;
-  }
-  return { x, y };
+interface Matrix { a: number; b: number; c: number; d: number; e: number; f: number }
+interface Bounds { minX: number; minY: number; maxX: number; maxY: number }
+interface PreparedRoot { node: ResolvedNode; ancestorMatrix: Matrix }
+
+const identityMatrix: Matrix = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+
+function multiply(left: Matrix, right: Matrix): Matrix {
+  return {
+    a: left.a * right.a + left.c * right.b,
+    b: left.b * right.a + left.d * right.b,
+    c: left.a * right.c + left.c * right.d,
+    d: left.b * right.c + left.d * right.d,
+    e: left.a * right.e + left.c * right.f + left.e,
+    f: left.b * right.e + left.d * right.f + left.f,
+  };
 }
 
-function rootsFor(document: ProjectDocument, options: SerializeSvgOptions): ResolvedNode[] {
+function localMatrix(node: Pick<ResolvedNode, 'x' | 'y' | 'width' | 'height' | 'rotation'>): Matrix {
+  const radians = node.rotation * Math.PI / 180;
+  const cosine = Math.cos(radians);
+  const sine = Math.sin(radians);
+  const cx = node.width / 2;
+  const cy = node.height / 2;
+  return {
+    a: cosine,
+    b: sine,
+    c: -sine,
+    d: cosine,
+    e: node.x + cx - cosine * cx + sine * cy,
+    f: node.y + cy - sine * cx - cosine * cy,
+  };
+}
+
+function matrixAttribute(matrix: Matrix): string {
+  return `matrix(${svgNumber(matrix.a)} ${svgNumber(matrix.b)} ${svgNumber(matrix.c)} ${svgNumber(matrix.d)} ${svgNumber(matrix.e)} ${svgNumber(matrix.f)})`;
+}
+
+function transformPoint(matrix: Matrix, x: number, y: number): { x: number; y: number } {
+  return { x: matrix.a * x + matrix.c * y + matrix.e, y: matrix.b * x + matrix.d * y + matrix.f };
+}
+
+function transformBounds(matrix: Matrix, bounds: Bounds): Bounds {
+  const points = [
+    transformPoint(matrix, bounds.minX, bounds.minY),
+    transformPoint(matrix, bounds.maxX, bounds.minY),
+    transformPoint(matrix, bounds.maxX, bounds.maxY),
+    transformPoint(matrix, bounds.minX, bounds.maxY),
+  ];
+  return {
+    minX: Math.min(...points.map((point) => point.x)),
+    minY: Math.min(...points.map((point) => point.y)),
+    maxX: Math.max(...points.map((point) => point.x)),
+    maxY: Math.max(...points.map((point) => point.y)),
+  };
+}
+
+function unionBounds(left: Bounds, right: Bounds): Bounds {
+  return {
+    minX: Math.min(left.minX, right.minX), minY: Math.min(left.minY, right.minY),
+    maxX: Math.max(left.maxX, right.maxX), maxY: Math.max(left.maxY, right.maxY),
+  };
+}
+
+function intersectBounds(left: Bounds, right: Bounds): Bounds | null {
+  const result = {
+    minX: Math.max(left.minX, right.minX), minY: Math.max(left.minY, right.minY),
+    maxX: Math.min(left.maxX, right.maxX), maxY: Math.min(left.maxY, right.maxY),
+  };
+  return result.maxX >= result.minX && result.maxY >= result.minY ? result : null;
+}
+
+function isClipped(document: ProjectDocument, node: ResolvedNode): boolean {
+  const master = node.type === 'instance' ? document.nodes[node.componentId] : undefined;
+  return ((node.type === 'frame' || node.type === 'component') && node.clipContent === true) ||
+    (node.type === 'instance' && master?.type === 'component' && master.clipContent === true);
+}
+
+function visualBounds(document: ProjectDocument, node: ResolvedNode, parentMatrix: Matrix): Bounds | null {
+  if (!node.visible || node.opacity <= 0) return null;
+  const world = multiply(parentMatrix, localMatrix(node));
+  const safeFill = safePaint(node.fill);
+  const safeStroke = safePaint(node.stroke);
+  const fillVisible = !['none', 'transparent'].includes(safeFill.toLowerCase());
+  const strokeVisible = !['none', 'transparent'].includes(safeStroke.toLowerCase()) && node.strokeWidth > 0;
+  const shapeVisible = node.type === 'image' || node.type === 'svg' || fillVisible || strokeVisible;
+  const stroke = strokeVisible ? node.strokeWidth / 2 : 0;
+  const localShape = { minX: -stroke, minY: -stroke, maxX: node.width + stroke, maxY: node.height + stroke };
+  let result: Bounds | null = shapeVisible ? transformBounds(world, localShape) : null;
+  let childBounds: Bounds | null = null;
+  for (const child of node.children) {
+    const bounds = visualBounds(document, child, world);
+    if (bounds !== null) childBounds = childBounds === null ? bounds : unionBounds(childBounds, bounds);
+  }
+  if (childBounds !== null) {
+    if (isClipped(document, node)) {
+      const clip = transformBounds(world, { minX: 0, minY: 0, maxX: node.width, maxY: node.height });
+      const clipped = intersectBounds(childBounds, clip);
+      if (clipped !== null) result = result === null ? clipped : unionBounds(result, clipped);
+    } else {
+      result = result === null ? childBounds : unionBounds(result, childBounds);
+    }
+  }
+  return result;
+}
+
+function reachableNodeIds(document: ProjectDocument, pageId: string): Set<string> {
+  const page = document.pages[pageId];
+  if (page === undefined) throw new ExportError('INVALID_EXPORT', `Page ${pageId} does not exist`);
+  const reachable = new Set<string>();
+  const pending = [...page.rootIds];
+  while (pending.length > 0) {
+    const id = pending.pop();
+    if (id === undefined || reachable.has(id)) continue;
+    reachable.add(id);
+    const node = document.nodes[id];
+    if (node !== undefined) pending.push(...node.children);
+  }
+  return reachable;
+}
+
+function ancestorMatrix(document: ProjectDocument, nodeId: string): Matrix {
+  const parents = [];
+  let parentId = document.nodes[nodeId]?.parentId ?? null;
+  while (parentId !== null) {
+    const parent = document.nodes[parentId];
+    if (parent === undefined) break;
+    parents.unshift(parent);
+    parentId = parent.parentId;
+  }
+  return parents.reduce((matrix, parent) => multiply(matrix, localMatrix(parent)), identityMatrix);
+}
+
+function preparedRoots(document: ProjectDocument, options: SerializeSvgOptions): PreparedRoot[] {
   const page = document.pages[options.pageId];
   if (page === undefined) throw new ExportError('INVALID_EXPORT', `Page ${options.pageId} does not exist`);
-  const rootIds = options.nodeIds ?? page.rootIds;
+  const reachable = reachableNodeIds(document, options.pageId);
+  let rootIds = options.nodeIds === undefined ? [...page.rootIds] : [...new Set(options.nodeIds)];
+  if (rootIds.some((nodeId) => !reachable.has(nodeId))) {
+    throw new ExportError('INVALID_EXPORT', '선택한 노드가 내보낼 페이지에 속하지 않습니다.');
+  }
+  if (options.nodeIds !== undefined) {
+    const selected = new Set(rootIds);
+    rootIds = rootIds.filter((nodeId) => {
+      let parentId = document.nodes[nodeId]?.parentId ?? null;
+      while (parentId !== null) {
+        if (selected.has(parentId)) return false;
+        parentId = document.nodes[parentId]?.parentId ?? null;
+      }
+      return true;
+    });
+  }
   if (rootIds.length === 0) throw new ExportError('INVALID_EXPORT', '내보낼 노드가 없습니다.');
-  return rootIds.map((nodeId) => {
-    const resolved = resolveNode(document, nodeId);
-    if (options.nodeIds !== undefined) {
-      const position = absolutePosition(document, nodeId);
-      resolved.x = position.x;
-      resolved.y = position.y;
+  let count = 0;
+  const countResolvedNodes = (nodeId: string, activeComponents: Set<string>): void => {
+    const node = document.nodes[nodeId];
+    if (node === undefined) throw new ExportError('INVALID_EXPORT', `Node ${nodeId} is missing`);
+    count += 1;
+    if (count > MAX_RESOLVED_NODES) {
+      throw new ExportError('EXPORT_LIMIT_EXCEEDED', '내보낼 resolved node가 1,000개를 초과했습니다.', 413);
     }
-    return resolved;
-  });
+    if (node.type !== 'instance') {
+      node.children.forEach((childId) => countResolvedNodes(childId, activeComponents));
+      return;
+    }
+    const component = document.nodes[node.componentId];
+    if (component?.type !== 'component' || activeComponents.has(component.id)) {
+      throw new ExportError('INVALID_EXPORT', `Component ${node.componentId} cannot be resolved`);
+    }
+    const nextActive = new Set(activeComponents).add(component.id);
+    component.children.forEach((childId) => countResolvedNodes(childId, nextActive));
+  };
+  rootIds.forEach((nodeId) => countResolvedNodes(nodeId, new Set()));
+  const roots = rootIds.map((nodeId) => ({
+    node: resolveNode(document, nodeId),
+    ancestorMatrix: options.nodeIds === undefined ? identityMatrix : ancestorMatrix(document, nodeId),
+  }));
+  return roots;
 }
 
 export function serializeSvg(document: ProjectDocument, options: SerializeSvgOptions): string {
-  const roots = rootsFor(document, options);
-  const minX = Math.min(...roots.map((node) => node.x));
-  const minY = Math.min(...roots.map((node) => node.y));
-  const maxX = Math.max(...roots.map((node) => node.x + node.width));
-  const maxY = Math.max(...roots.map((node) => node.y + node.height));
-  const width = Math.max(1, maxX - minX);
-  const height = Math.max(1, maxY - minY);
+  const roots = preparedRoots(document, options);
+  const rootBounds = roots.map((root) => visualBounds(document, root.node, root.ancestorMatrix))
+    .filter((bounds): bounds is Bounds => bounds !== null);
+  if (rootBounds.length === 0) throw new ExportError('INVALID_EXPORT', '표시 가능한 노드가 없습니다.');
+  const bounds = rootBounds.reduce(unionBounds);
+  const width = Math.max(1, bounds.maxX - bounds.minX);
+  const height = Math.max(1, bounds.maxY - bounds.minY);
+  if (width > MAX_EXPORT_DIMENSION || height > MAX_EXPORT_DIMENSION || width * height > MAX_EXPORT_PIXELS) {
+    throw new ExportError('EXPORT_LIMIT_EXCEEDED', '내보내기 크기 또는 픽셀 수가 안전 제한을 초과했습니다.', 413);
+  }
   const body = roots
-    .map((node, index) => serializeNode(document, node, options.assetDataUrls ?? {}, `root-${index}`))
+    .map((root, index) => {
+      const serialized = serializeNode(document, root.node, options.assetDataUrls ?? {}, `root-${index}`);
+      return root.ancestorMatrix === identityMatrix
+        ? serialized
+        : `<g transform="${matrixAttribute(root.ancestorMatrix)}">${serialized}</g>`;
+    })
     .join('');
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${svgNumber(width)}" height="${svgNumber(height)}" viewBox="${svgNumber(minX)} ${svgNumber(minY)} ${svgNumber(width)} ${svgNumber(height)}">${body}</svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${svgNumber(width)}" height="${svgNumber(height)}" viewBox="${svgNumber(bounds.minX)} ${svgNumber(bounds.minY)} ${svgNumber(width)} ${svgNumber(height)}">${body}</svg>`;
 }
 
 function collectAssetIds(document: ProjectDocument, request: ExportRequest): Set<string> {
-  const roots = rootsFor(document, request);
+  const roots = preparedRoots(document, request);
   const ids = new Set<string>();
   const visit = (node: ResolvedNode): void => {
     if (node.type === 'image' || node.type === 'svg') ids.add(node.assetId);
     node.children.forEach(visit);
   };
-  roots.forEach(visit);
+  roots.forEach((root) => visit(root.node));
   return ids;
+}
+
+function lossWarningsFor(format: ExportFormat): string[] {
+  if (format === 'svg') return [];
+  const warnings = ['벡터와 텍스트가 래스터 이미지로 변환되었습니다.'];
+  if (format === 'jpg') warnings.push('JPG의 투명 영역은 흰색 배경으로 합성되었습니다.');
+  return warnings;
 }
 
 function assertInside(directory: string, candidate: string): void {
@@ -224,19 +388,42 @@ export class Exporter {
 
   async export(document: ProjectDocument, request: ExportRequest): Promise<ExportResult> {
     const assetDataUrls: Record<string, string> = {};
-    for (const assetId of collectAssetIds(document, request)) {
+    const assetIds = collectAssetIds(document, request);
+    const estimatedEmbeddedBytes = [...assetIds].reduce((sum, assetId) => {
+      const metadata = document.assets[assetId];
+      if (metadata === undefined) throw new ExportError('INVALID_EXPORT', `Asset ${assetId} is missing`);
+      return sum + Math.ceil(metadata.size / 3) * 4;
+    }, 0);
+    if (estimatedEmbeddedBytes > MAX_EMBEDDED_ASSET_BYTES) {
+      throw new ExportError('EXPORT_LIMIT_EXCEEDED', '포함할 asset data가 40MB 제한을 초과했습니다.', 413);
+    }
+    let embeddedBytes = 0;
+    for (const assetId of assetIds) {
       const stored = await this.assetStore.read(assetId);
-      assetDataUrls[assetId] = `data:${stored.metadata.mimeType};base64,${stored.bytes.toString('base64')}`;
+      const encoded = stored.bytes.toString('base64');
+      embeddedBytes += Buffer.byteLength(encoded);
+      if (embeddedBytes > MAX_EMBEDDED_ASSET_BYTES) {
+        throw new ExportError('EXPORT_LIMIT_EXCEEDED', '포함된 asset data가 40MB 제한을 초과했습니다.', 413);
+      }
+      assetDataUrls[assetId] = `data:${stored.metadata.mimeType};base64,${encoded}`;
     }
     const svg = serializeSvg(document, { ...request, assetDataUrls });
     const svgBytes = Buffer.from(svg, 'utf8');
+    if (svgBytes.length > MAX_EXPORT_BYTES) {
+      throw new ExportError('EXPORT_TOO_LARGE', 'SVG 직렬화 결과가 50MB 제한을 초과했습니다.', 413);
+    }
     let bytes: Buffer;
-    if (request.format === 'svg') {
-      bytes = svgBytes;
-    } else if (request.format === 'png') {
-      bytes = await sharp(svgBytes, { density: 144 }).png().toBuffer();
-    } else {
-      bytes = await sharp(svgBytes, { density: 144 }).jpeg({ quality: 90 }).toBuffer();
+    try {
+      if (request.format === 'svg') {
+        bytes = svgBytes;
+      } else if (request.format === 'png') {
+        bytes = await sharp(svgBytes, { density: 72, limitInputPixels: MAX_EXPORT_PIXELS }).png().toBuffer();
+      } else {
+        bytes = await sharp(svgBytes, { density: 72, limitInputPixels: MAX_EXPORT_PIXELS })
+          .flatten({ background: '#ffffff' }).jpeg({ quality: 90 }).toBuffer();
+      }
+    } catch {
+      throw new ExportError('INVALID_EXPORT', '래스터 내보내기를 안전하게 처리하지 못했습니다.');
     }
     if (bytes.length > MAX_EXPORT_BYTES) {
       throw new ExportError('EXPORT_TOO_LARGE', '내보내기 결과가 50MB 제한을 초과했습니다.', 413);
@@ -262,7 +449,7 @@ export class Exporter {
       size: bytes.length,
       relativePath: posix.join('exports', fileName),
       url: `/api/exports/${id}`,
-      lossWarnings: [],
+      lossWarnings: lossWarningsFor(request.format),
     };
   }
 
@@ -288,7 +475,7 @@ export class Exporter {
             size: bytes.length,
             relativePath: posix.join('exports', fileName),
             url: `/api/exports/${id}`,
-            lossWarnings: [],
+            lossWarnings: lossWarningsFor(format),
           },
           bytes,
         };

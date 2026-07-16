@@ -8,8 +8,8 @@ const PROPRIETARY_RECOVERY =
 interface ImportDialogProps {
   mutationDisabled: boolean;
   onClose(): void;
-  onImportAsset(file: File): Promise<ImportResult>;
-  onImportFigma(url: string, token: string): Promise<ImportResult>;
+  onImportAsset(file: File, signal: AbortSignal): Promise<ImportResult>;
+  onImportFigma(url: string, token: string, signal: AbortSignal): Promise<ImportResult>;
   onImported?(result: ImportResult): void;
 }
 
@@ -30,16 +30,54 @@ export function ImportDialog({
   const [result, setResult] = useState<ImportResult | null>(null);
   const tokenRef = useRef<HTMLInputElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLElement>(null);
+  const activeControllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const disabled = mutationDisabled || pending;
 
   useEffect(() => {
+    mountedRef.current = true;
+    const previousFocus = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
     closeRef.current?.focus();
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && !pending) onClose();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        activeControllerRef.current?.abort();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      ) ?? []);
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first?.focus();
+      }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose, pending]);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      mountedRef.current = false;
+      activeControllerRef.current?.abort();
+      document.removeEventListener('keydown', handleKeyDown);
+      previousFocus?.focus();
+    };
+  }, []);
+
+  const cancelAndClose = (): void => {
+    activeControllerRef.current?.abort();
+    onCloseRef.current();
+  };
 
   const complete = (nextResult: ImportResult): void => {
     setResult(nextResult);
@@ -56,14 +94,18 @@ export function ImportDialog({
       return;
     }
     if (tokenInput !== null) tokenInput.value = '';
+    const controller = new AbortController();
+    activeControllerRef.current = controller;
     setPending(true);
     setError(null);
     try {
-      complete(await onImportFigma(url.trim(), token));
+      const nextResult = await onImportFigma(url.trim(), token, controller.signal);
+      if (mountedRef.current) complete(nextResult);
     } catch (nextError) {
-      setError(messageFor(nextError));
+      if (mountedRef.current && !controller.signal.aborted) setError(messageFor(nextError));
     } finally {
-      setPending(false);
+      if (activeControllerRef.current === controller) activeControllerRef.current = null;
+      if (mountedRef.current) setPending(false);
     }
   };
 
@@ -74,14 +116,18 @@ export function ImportDialog({
       setResult(null);
       return;
     }
+    const controller = new AbortController();
+    activeControllerRef.current = controller;
     setPending(true);
     setError(null);
     try {
-      complete(await onImportAsset(file));
+      const nextResult = await onImportAsset(file, controller.signal);
+      if (mountedRef.current) complete(nextResult);
     } catch (nextError) {
-      setError(messageFor(nextError));
+      if (mountedRef.current && !controller.signal.aborted) setError(messageFor(nextError));
     } finally {
-      setPending(false);
+      if (activeControllerRef.current === controller) activeControllerRef.current = null;
+      if (mountedRef.current) setPending(false);
     }
   };
 
@@ -89,13 +135,13 @@ export function ImportDialog({
 
   return (
     <div className="modal-backdrop">
-      <section className="import-dialog" role="dialog" aria-modal="true" aria-labelledby="import-dialog-title">
+      <section ref={dialogRef} className="import-dialog" role="dialog" aria-modal="true" aria-labelledby="import-dialog-title">
         <header className="import-dialog-header">
           <div>
             <h2 id="import-dialog-title">자산 가져오기</h2>
             <p>정적 렌더를 안전하게 가져오며 편집 가능한 Figma 왕복은 지원하지 않습니다.</p>
           </div>
-          <button ref={closeRef} type="button" aria-label="가져오기 닫기" disabled={pending} onClick={onClose}>×</button>
+          <button ref={closeRef} type="button" aria-label="가져오기 닫기" onClick={cancelAndClose}>×</button>
         </header>
 
         <div className="import-dialog-content">
@@ -152,6 +198,7 @@ export function ImportDialog({
               )}
             </section>
           )}
+          <button className="import-cancel" type="button" onClick={cancelAndClose}>가져오기 취소</button>
         </div>
       </section>
     </div>

@@ -278,6 +278,22 @@ function applyRegisterAsset(
   document: ProjectDocument,
   command: Extract<AtomicDocumentCommand, { type: 'registerAsset' }>,
 ): void {
+  const extension = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/webp': 'webp',
+    'image/svg+xml': 'svg',
+  }[command.asset.mimeType];
+  if (
+    !/^[a-f0-9]{64}$/.test(command.asset.id) ||
+    extension === undefined ||
+    !Number.isInteger(command.asset.size) ||
+    command.asset.size < 0 ||
+    command.asset.size > 10 * 1024 * 1024 ||
+    command.asset.relativePath !== `assets/${command.asset.id}.${extension}`
+  ) {
+    throw new CommandError('INVALID_COMMAND', 'Registered asset metadata is not canonical');
+  }
   const current = document.assets[command.asset.id];
   if (current !== undefined && JSON.stringify(current) !== JSON.stringify(command.asset)) {
     throw new CommandError(

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { sanitizeSvg } from '../../server/assets.js';
+import { sanitizeSvg, sanitizeSvgDetailed } from '../../server/assets.js';
 
 describe('sanitizeSvg', () => {
   it('removes executable and remote SVG content', () => {
@@ -20,5 +20,30 @@ describe('sanitizeSvg', () => {
     expect(safe).toContain('id="embedded"');
     expect(safe).toContain('data:image/png;base64,iVBORw0KGgo=');
     expect(safe).not.toMatch(/remote|evil\.test|https:/i);
+  });
+
+  it('reports structured removal reasons without flagging a clean SVG', () => {
+    const unsafe = sanitizeSvgDetailed(
+      '<svg><script>x()</script><path onclick="x()" fill="url(https://evil.test/a)" d="M0 0"/></svg>',
+    );
+    expect(unsafe.removals.map((removal) => removal.code)).toEqual(expect.arrayContaining([
+      'script', 'event-handler', 'remote-reference',
+    ]));
+
+    const clean = sanitizeSvgDetailed(
+      '\n  <svg viewBox="0 0 10 10">\n    <path fill="#fff" d="M0 0L1 1"/>\n  </svg>\n',
+    );
+    expect(clean.removals).toEqual([]);
+    expect(clean.svg).toContain('<path');
+  });
+
+  it('reports self-closing executable or foreign elements that are discarded', () => {
+    const result = sanitizeSvgDetailed(
+      '<svg><script/><style/><foreignObject/><rect width="1" height="1"/></svg>',
+    );
+
+    expect(result.removals.map((removal) => removal.code)).toEqual(expect.arrayContaining([
+      'script', 'style', 'foreign-object',
+    ]));
   });
 });

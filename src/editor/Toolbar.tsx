@@ -1,3 +1,5 @@
+import { useEffect, useRef, useState } from 'react';
+
 import { useEditorStore } from './store.js';
 import { exportFormatLabel, type ExportFormat } from './export.js';
 
@@ -20,6 +22,8 @@ export function Toolbar({
   onOpenImport,
   onExport,
 }: ToolbarProps) {
+  const [isExportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
   const activeTool = useEditorStore((state) => state.activeTool);
   const setActiveTool = useEditorStore((state) => state.setActiveTool);
   const viewport = useEditorStore((state) => state.viewport);
@@ -28,6 +32,23 @@ export function Toolbar({
   const setZoom = (zoom: number): void => {
     setViewport({ ...viewport, zoom: Math.min(8, Math.max(0.1, zoom)) });
   };
+
+  useEffect(() => {
+    if (!isExportMenuOpen) return undefined;
+    const closeMenu = (event: MouseEvent | KeyboardEvent): void => {
+      if (event instanceof KeyboardEvent) {
+        if (event.key === 'Escape') setExportMenuOpen(false);
+        return;
+      }
+      if (!exportMenuRef.current?.contains(event.target as Node)) setExportMenuOpen(false);
+    };
+    document.addEventListener('mousedown', closeMenu);
+    document.addEventListener('keydown', closeMenu);
+    return () => {
+      document.removeEventListener('mousedown', closeMenu);
+      document.removeEventListener('keydown', closeMenu);
+    };
+  }, [isExportMenuOpen]);
 
   return (
     <header className="toolbar">
@@ -57,17 +78,35 @@ export function Toolbar({
       <div className="toolbar-spacer" />
       <div className="toolbar-group interchange-controls" aria-label="가져오기와 내보내기">
         <button type="button" disabled={mutationDisabled} onClick={onOpenImport}>가져오기</button>
-        {(['svg', 'png', 'jpg'] as const).map((format) => (
+        <div ref={exportMenuRef} className="export-menu-wrap">
           <button
-            key={format}
             type="button"
             disabled={mutationDisabled}
-            aria-label={`${exportFormatLabel[format]} 내보내기`}
-            onClick={() => onExport(format)}
+            aria-haspopup="menu"
+            aria-expanded={isExportMenuOpen}
+            onClick={() => setExportMenuOpen((open) => !open)}
           >
-            {exportFormatLabel[format]}
+            내보내기
           </button>
-        ))}
+          {isExportMenuOpen && (
+            <div className="export-menu" role="group" aria-label="내보내기 형식">
+              {(['svg', 'png', 'jpg'] as const).map((format) => (
+                <button
+                  key={format}
+                  type="button"
+                  disabled={mutationDisabled}
+                  aria-label={`${exportFormatLabel[format]} 내보내기`}
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    onExport(format);
+                  }}
+                >
+                  {exportFormatLabel[format]}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
       <div className="toolbar-group preview-control">
         <button type="button" aria-label="프로토타입 미리보기" onClick={onOpenPreview}>

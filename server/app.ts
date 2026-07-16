@@ -8,9 +8,9 @@ import { z } from 'zod';
 
 import { CommandError } from '../src/model/reducer.js';
 import { LayoutError } from '../src/model/layout.js';
-import { assetMetadataSchema, sceneNodeSchema } from '../src/model/schema.js';
+import { sceneNodeSchema } from '../src/model/schema.js';
 import type { DocumentCommand } from '../src/model/types.js';
-import { AssetError, MAX_ASSET_BYTES, sanitizeSvg, type AssetStore } from './assets.js';
+import { AssetError, MAX_ASSET_BYTES, sanitizeSvgDetailed, type AssetStore } from './assets.js';
 import {
   DocumentService,
   HistoryUnavailableError,
@@ -34,12 +34,6 @@ const atomicCommandSchema = z.discriminatedUnion('type', [
       pageId: z.string().min(1),
       node: sceneNodeSchema,
       index: z.number().int().nonnegative().optional(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('registerAsset'),
-      asset: assetMetadataSchema,
     })
     .strict(),
   z
@@ -113,6 +107,7 @@ export interface CreateAppOptions {
   development?: boolean;
   editorOrigin?: string;
   figmaFetch?: typeof fetch;
+  figmaTimeoutMs?: number;
   exporter?: Exporter;
 }
 
@@ -311,10 +306,12 @@ export function createApp(options: CreateAppOptions): express.Express {
           throw new ProprietaryFigmaFileError();
         }
         const input = assetImportRequestSchema.parse(request.body);
+        const pageId = options.service.preflightImport(input.expectedRevision, input.pageId);
         const mimeType = importMimeType(request.file);
-        const sanitizedSvg = mimeType === 'image/svg+xml'
-          ? sanitizeSvg(request.file.buffer.toString('utf8'))
+        const svgDetails = mimeType === 'image/svg+xml'
+          ? sanitizeSvgDetailed(request.file.buffer.toString('utf8'))
           : undefined;
+        const sanitizedSvg = svgDetails?.svg;
         let imageMetadata: sharp.Metadata;
         try {
           imageMetadata = await sharp(
@@ -323,45 +320,54 @@ export function createApp(options: CreateAppOptions): express.Express {
         } catch {
           throw new AssetError('INVALID_ASSET', '이미지 파일이 손상되었거나 올바르지 않습니다.');
         }
-        const stored = await options.assetStore!.put(
+        const stage = await options.assetStore!.stage(
           request.file.buffer,
           mimeType,
         );
-        const asset = {
-          ...stored,
-          width: positiveDimension(imageMetadata.width, 100),
-          height: positiveDimension(imageMetadata.height, 100),
-        };
-        const lossWarnings = sanitizedSvg !== undefined &&
-          sanitizedSvg !== request.file.buffer.toString('utf8').trim()
-          ? ['SVG에서 실행 가능하거나 외부 참조된 콘텐츠를 제거했습니다.']
-          : [];
-        const provenance = {
-          source: 'local-asset' as const,
-          sourceName: request.file.originalname,
-          fetchedAt: new Date().toISOString(),
-          lossWarnings,
-        };
-        const nodeId = `import-${randomUUID()}`;
-        const result = await options.service.execute(
-          createImportedAssetCommand({
-            asset,
-            pageId: input.pageId,
+        try {
+          const asset = {
+            ...stage.metadata,
+            width: positiveDimension(imageMetadata.width, 100),
+            height: positiveDimension(imageMetadata.height, 100),
+          };
+          const lossWarnings = svgDetails?.removals.map((removal) => removal.message) ?? [];
+          const provenance = {
+            source: 'local-asset' as const,
+            sourceName: request.file.originalname,
+            fetchedAt: new Date().toISOString(),
+            lossWarnings,
+          };
+          const nodeId = `import-${randomUUID()}`;
+          const backing = await options.assetStore!.read(asset.id);
+          if (backing.metadata.relativePath !== stage.metadata.relativePath) {
+            throw new AssetError('INVALID_ASSET', '저장된 자산 경로가 올바르지 않습니다.');
+          }
+          const result = await options.service.execute(
+            createImportedAssetCommand({
+              asset,
+              pageId,
+              nodeId,
+              name: request.file.originalname,
+              width: asset.width,
+              height: asset.height,
+              provenance,
+            }),
+            input.expectedRevision,
+          );
+          response.status(201).json({
+            ...result,
             nodeId,
-            name: request.file.originalname,
-            width: asset.width,
-            height: asset.height,
+            asset,
             provenance,
-          }),
-          input.expectedRevision,
-        );
-        response.status(201).json({
-          ...result,
-          nodeId,
-          asset,
-          provenance,
-          lossWarnings: provenance.lossWarnings,
-        });
+            lossWarnings: provenance.lossWarnings,
+          });
+        } catch (error) {
+          await options.assetStore!.rollbackStage(
+            stage,
+            () => options.service.getDocument().assets[stage.metadata.id] !== undefined,
+          );
+          throw error;
+        }
       }),
     );
 
@@ -373,12 +379,26 @@ export function createApp(options: CreateAppOptions): express.Express {
           return;
         }
         const input = figmaImportRequestSchema.parse(request.body);
-        const result = await importFigmaRender(input, {
-          assetStore: options.assetStore!,
-          service: options.service,
-          ...(options.figmaFetch === undefined ? {} : { fetch: options.figmaFetch }),
-        });
-        response.status(201).json(result);
+        const controller = new AbortController();
+        const abortRequest = (): void => controller.abort();
+        const abortClosedResponse = (): void => {
+          if (!response.writableEnded) controller.abort();
+        };
+        request.once('aborted', abortRequest);
+        response.once('close', abortClosedResponse);
+        try {
+          const result = await importFigmaRender(input, {
+            assetStore: options.assetStore!,
+            service: options.service,
+            signal: controller.signal,
+            ...(options.figmaFetch === undefined ? {} : { fetch: options.figmaFetch }),
+            ...(options.figmaTimeoutMs === undefined ? {} : { timeoutMs: options.figmaTimeoutMs }),
+          });
+          response.status(201).json(result);
+        } finally {
+          request.off('aborted', abortRequest);
+          response.off('close', abortClosedResponse);
+        }
       }),
     );
 
@@ -432,6 +452,11 @@ export function createApp(options: CreateAppOptions): express.Express {
   }
 
   const errorHandler: ErrorRequestHandler = (error, _request, response, _next) => {
+    if (response.destroyed) return;
+    if (response.headersSent) {
+      _next(error);
+      return;
+    }
     if (error instanceof RevisionConflictError) {
       response
         .status(409)

@@ -104,6 +104,22 @@ describe('asset import routes', () => {
     expect(stored.bytes.toString('utf8')).not.toMatch(/script/i);
   });
 
+  it('does not report a loss warning for harmless SVG formatting changes', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(new JsonRepository(workspace), createDefaultDocument('Clean SVG'));
+    const app = createApp({ service, assetStore: new AssetStore(workspace) });
+    const response = await request(app)
+      .post('/api/import/assets')
+      .field('expectedRevision', '0')
+      .field('pageId', 'page-product')
+      .attach('file', Buffer.from('\n <svg viewBox="0 0 10 10">\n <path fill="#fff" d="M0 0"/>\n </svg>\n'), {
+        filename: 'clean.svg', contentType: 'image/svg+xml',
+      });
+
+    expect(response.status).toBe(201);
+    expect(response.body.lossWarnings).toEqual([]);
+  });
+
   it.each(['fig', 'jam', 'deck'])('rejects proprietary .%s files with recovery guidance', async (extension) => {
     const workspace = await temporaryDirectory();
     const service = new DocumentService(
@@ -148,6 +164,49 @@ describe('asset import routes', () => {
     expect(response.body).toMatchObject({ error: 'INVALID_ASSET' });
     expect(service.getDocument().revision).toBe(0);
   });
+
+  it.each([
+    ['stale revision', 'page-product', '9', 409, 'REVISION_CONFLICT'],
+    ['invalid page', 'page-missing', '0', 400, 'INVALID_REQUEST'],
+  ])('preflights %s before processing or storing local bytes', async (_label, pageId, revision, status, code) => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(new JsonRepository(workspace), createDefaultDocument('Preflight'));
+    const assetStore = new AssetStore(workspace);
+    const put = vi.spyOn(assetStore, 'stage');
+    const app = createApp({ service, assetStore });
+
+    const response = await request(app)
+      .post('/api/import/assets')
+      .field('expectedRevision', revision)
+      .field('pageId', pageId)
+      .attach('file', Buffer.from('<svg viewBox="0 0 10 10"><path d="M0 0"/></svg>'), {
+        filename: 'asset.svg', contentType: 'image/svg+xml',
+      });
+
+    expect(response.status).toBe(status);
+    expect(response.body.error).toBe(code);
+    expect(put).not.toHaveBeenCalled();
+    await expect(readdir(assetStore.assetDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('rolls back a newly-created blob when the canonical command fails', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(new JsonRepository(workspace), createDefaultDocument('Rollback'));
+    const assetStore = new AssetStore(workspace);
+    vi.spyOn(service, 'execute').mockRejectedValueOnce(new Error('forced command failure'));
+    const app = createApp({ service, assetStore });
+
+    const response = await request(app)
+      .post('/api/import/assets')
+      .field('expectedRevision', '0')
+      .field('pageId', 'page-product')
+      .attach('file', Buffer.from('<svg viewBox="0 0 10 10"><path d="M0 0"/></svg>'), {
+        filename: 'asset.svg', contentType: 'image/svg+xml',
+      });
+
+    expect(response.status).toBe(500);
+    await expect(readdir(assetStore.assetDirectory)).resolves.toEqual([]);
+  });
 });
 
 describe('importFigmaRender', () => {
@@ -181,7 +240,11 @@ describe('importFigmaRender', () => {
         });
       }
       if (url.includes('/v1/images/')) {
-        return Response.json({ images: { '1:42': 'https://render.figma.test/node.svg' } });
+        return Response.json({
+          images: {
+            '1:42': 'https://figma-alpha-api.s3.us-west-2.amazonaws.com/node.svg',
+          },
+        });
       }
       return new Response(
         '<svg viewBox="0 0 320 180"><path onclick="x()" d="M0 0L1 1"/></svg>',
@@ -202,6 +265,7 @@ describe('importFigmaRender', () => {
         fetch: fetchMock as typeof fetch,
         now: () => new Date('2026-07-16T06:00:00.000Z'),
         createId: () => 'import-figma-1',
+        resolveHost: async () => ['8.8.8.8'],
       },
     );
 
@@ -218,7 +282,10 @@ describe('importFigmaRender', () => {
         nodeId: '1:42',
         version: 'version-7',
         fetchedAt: '2026-07-16T06:00:00.000Z',
-        lossWarnings: [expect.stringMatching(/편집 가능한.*아닌.*렌더/)],
+        lossWarnings: expect.arrayContaining([
+          expect.stringMatching(/편집 가능한.*아닌.*렌더/),
+          expect.stringMatching(/event|이벤트|제거/i),
+        ]),
       },
     });
     expect(JSON.stringify(result)).not.toContain(token);
@@ -233,6 +300,102 @@ describe('importFigmaRender', () => {
     );
     expect(persisted.join('\n')).not.toContain(token);
     expect((await assetStore.read(result.asset.id)).bytes.toString('utf8')).not.toMatch(/onclick/i);
+  });
+
+  it.each([
+    ['https://evil.test/node.svg', async () => ['8.8.8.8']],
+    ['https://figma-alpha-api.s3.us-west-2.amazonaws.com/node.svg', async () => ['127.0.0.1']],
+  ] as const)('rejects an arbitrary or private render target before downloading: %s', async (renderUrl, resolveHost) => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(workspace),
+      createDefaultDocument('SSRF import'),
+    );
+    const fetchMock = vi.fn(async (input: string | URL | Request, _init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/v1/files/')) {
+        return Response.json({
+          nodes: { '1:42': { document: { name: 'Node', absoluteBoundingBox: { width: 10, height: 10 } } } },
+        });
+      }
+      return Response.json({ images: { '1:42': renderUrl } });
+    });
+
+    await expect(importFigmaRender({
+      url: 'https://www.figma.com/design/abc123/App?node-id=1-42',
+      token: 'secret',
+      expectedRevision: 0,
+      pageId: 'page-product',
+    }, {
+      assetStore: new AssetStore(workspace),
+      service,
+      fetch: fetchMock as typeof fetch,
+      resolveHost,
+    })).rejects.toMatchObject({ code: 'FIGMA_RENDER_HOST_FORBIDDEN' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('validates every manual redirect and rejects an escape from the render allowlist', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(new JsonRepository(workspace), createDefaultDocument('Redirect'));
+    const fetchMock = vi.fn(async (input: string | URL | Request, _init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/v1/files/')) {
+        return Response.json({ nodes: { '1:42': { document: { absoluteBoundingBox: { width: 10, height: 10 } } } } });
+      }
+      if (url.includes('/v1/images/')) {
+        return Response.json({ images: { '1:42': 'https://figma-alpha-api.s3.us-west-2.amazonaws.com/node.svg' } });
+      }
+      return new Response(null, { status: 302, headers: { Location: 'https://evil.test/escape.svg' } });
+    });
+
+    await expect(importFigmaRender({
+      url: 'https://www.figma.com/design/abc123/App?node-id=1-42', token: 'secret', expectedRevision: 0, pageId: 'page-product',
+    }, {
+      assetStore: new AssetStore(workspace), service, fetch: fetchMock as typeof fetch,
+      resolveHost: async () => ['8.8.8.8'],
+    })).rejects.toMatchObject({ code: 'FIGMA_RENDER_HOST_FORBIDDEN' });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[2]?.[1]).toMatchObject({ redirect: 'manual' });
+  });
+
+  it('maps transport, timeout, and invalid JSON failures to typed Korean errors', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(new JsonRepository(workspace), createDefaultDocument('Transport'));
+    const common = {
+      url: 'https://www.figma.com/design/abc123/App?node-id=1-42', token: 'secret', expectedRevision: 0, pageId: 'page-product',
+    };
+    const cases = [
+      {
+        fetch: vi.fn(async () => { throw new TypeError('socket secret details'); }),
+        code: 'FIGMA_NETWORK_ERROR',
+      },
+      {
+        fetch: vi.fn(async (_input: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+        })),
+        code: 'FIGMA_TIMEOUT',
+        timeoutMs: 5,
+      },
+      {
+        fetch: vi.fn(async () => new Response('{broken', { status: 200, headers: { 'Content-Type': 'application/json' } })),
+        code: 'FIGMA_INVALID_RESPONSE',
+      },
+      {
+        fetch: vi.fn(async () => new Response('{}', {
+          status: 200,
+          headers: { 'Content-Length': String(5 * 1024 * 1024 + 1) },
+        })),
+        code: 'FIGMA_RESPONSE_TOO_LARGE',
+      },
+    ];
+
+    for (const current of cases) {
+      await expect(importFigmaRender(common, {
+        assetStore: new AssetStore(workspace), service, fetch: current.fetch as typeof fetch,
+        ...(current.timeoutMs === undefined ? {} : { timeoutMs: current.timeoutMs }),
+      })).rejects.toMatchObject({ code: current.code, message: expect.stringMatching(/[가-힣]/) });
+    }
   });
 
   it.each([
@@ -262,6 +425,30 @@ describe('importFigmaRender', () => {
     )).rejects.toMatchObject({ code, message: expect.stringMatching(message) });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(service.getDocument().revision).toBe(0);
+  });
+
+  it('normalizes an HTTP-date Retry-After value to seconds', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(
+      new JsonRepository(workspace),
+      createDefaultDocument('Figma retry date'),
+    );
+    const fetchMock = vi.fn(async () => new Response(null, {
+      status: 429,
+      headers: { 'Retry-After': 'Thu, 16 Jul 2026 06:00:10 GMT' },
+    }));
+
+    await expect(importFigmaRender({
+      url: 'https://www.figma.com/design/abc123/App?node-id=1-42',
+      token: 'secret',
+      expectedRevision: 0,
+      pageId: 'page-product',
+    }, {
+      assetStore: new AssetStore(workspace),
+      service,
+      fetch: fetchMock as typeof fetch,
+      now: () => new Date('2026-07-16T06:00:00.000Z'),
+    })).rejects.toMatchObject({ code: 'FIGMA_RATE_LIMITED', retryAfter: '10' });
   });
 });
 
@@ -297,5 +484,22 @@ describe('Figma import API', () => {
     });
     expect(JSON.stringify(response.body)).not.toContain('api-route-secret');
     expect(figmaFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a stale revision before using the PAT or making a network request', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(new JsonRepository(workspace), createDefaultDocument('Figma preflight'));
+    const figmaFetch = vi.fn();
+    const assetStore = new AssetStore(workspace);
+    const app = createApp({ service, assetStore, figmaFetch: figmaFetch as typeof fetch });
+
+    const response = await request(app).post('/api/import/figma').send({
+      url: 'https://www.figma.com/design/abc123/App?node-id=1-42',
+      token: 'must-not-be-used', expectedRevision: 7, pageId: 'page-product',
+    });
+
+    expect(response.status).toBe(409);
+    expect(figmaFetch).not.toHaveBeenCalled();
+    await expect(readdir(assetStore.assetDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

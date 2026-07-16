@@ -27,13 +27,18 @@ export interface ApiClient {
   execute(command: DocumentCommand, expectedRevision: number): Promise<MutationResult>;
   undo(expectedRevision: number): Promise<MutationResult>;
   redo(expectedRevision: number): Promise<MutationResult>;
-  importAsset(file: File, expectedRevision: number, pageId: string): Promise<ImportResult>;
+  importAsset(
+    file: File,
+    expectedRevision: number,
+    pageId: string,
+    signal?: AbortSignal,
+  ): Promise<ImportResult>;
   importFigma(input: {
     url: string;
     token: string;
     expectedRevision: number;
     pageId: string;
-  }): Promise<ImportResult>;
+  }, signal?: AbortSignal): Promise<ImportResult>;
   exportDocument(input: {
     expectedRevision: number;
     pageId: string;
@@ -54,8 +59,29 @@ export class ApiError extends Error {
   }
 }
 
-async function readJson<T>(response: Response): Promise<T> {
-  const body = (await response.json()) as unknown;
+function isAbortFailure(error: unknown, signal?: AbortSignal): boolean {
+  return signal?.aborted === true
+    || (error instanceof DOMException && error.name === 'AbortError')
+    || (error instanceof Error && error.name === 'AbortError');
+}
+
+async function requestJson<T>(input: RequestInfo | URL, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(input, init);
+  } catch (error) {
+    if (isAbortFailure(error, init?.signal ?? undefined)) {
+      throw new ApiError(499, 'REQUEST_ABORTED', '요청이 취소되었습니다.');
+    }
+    throw new ApiError(0, 'NETWORK_ERROR', '서버에 연결하지 못했습니다. 네트워크 연결을 확인하세요.');
+  }
+
+  let body: unknown;
+  try {
+    body = await response.json() as unknown;
+  } catch {
+    throw new ApiError(response.status, 'INVALID_RESPONSE', '서버 응답을 해석하지 못했습니다.');
+  }
   if (!response.ok) {
     const error = body as { error?: unknown; message?: unknown };
     throw new ApiError(
@@ -71,7 +97,7 @@ export class HttpApiClient implements ApiClient {
   constructor(private readonly baseUrl = '') {}
 
   async getDocument(): Promise<ProjectDocument> {
-    return readJson<ProjectDocument>(await fetch(`${this.baseUrl}/api/document`));
+    return requestJson<ProjectDocument>(`${this.baseUrl}/api/document`);
   }
 
   async execute(
@@ -93,15 +119,17 @@ export class HttpApiClient implements ApiClient {
     file: File,
     expectedRevision: number,
     pageId: string,
+    signal?: AbortSignal,
   ): Promise<ImportResult> {
     const body = new FormData();
     body.append('expectedRevision', String(expectedRevision));
     body.append('pageId', pageId);
     body.append('file', file, file.name);
-    return readJson<ImportResult>(await fetch(`${this.baseUrl}/api/import/assets`, {
+    return requestJson<ImportResult>(`${this.baseUrl}/api/import/assets`, {
       method: 'POST',
       body,
-    }));
+      signal,
+    });
   }
 
   async importFigma(input: {
@@ -109,8 +137,8 @@ export class HttpApiClient implements ApiClient {
     token: string;
     expectedRevision: number;
     pageId: string;
-  }): Promise<ImportResult> {
-    return this.post('/api/import/figma', input);
+  }, signal?: AbortSignal): Promise<ImportResult> {
+    return this.post('/api/import/figma', input, signal);
   }
 
   async exportDocument(input: {
@@ -142,12 +170,12 @@ export class HttpApiClient implements ApiClient {
     return () => source.close();
   }
 
-  private async post<T>(path: string, body: unknown): Promise<T> {
-    const response = await fetch(`${this.baseUrl}${path}`, {
+  private async post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+    return requestJson<T>(`${this.baseUrl}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      signal,
     });
-    return readJson<T>(response);
   }
 }

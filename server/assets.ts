@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 
 import sanitizeHtml from 'sanitize-html';
@@ -44,6 +44,32 @@ export class AssetError extends Error {
 export interface StoredAsset {
   metadata: AssetMetadata;
   bytes: Buffer;
+}
+
+export interface StagedAsset {
+  metadata: AssetMetadata;
+  created: boolean;
+  removals: SvgRemoval[];
+}
+
+export type SvgRemovalCode =
+  | 'script'
+  | 'style'
+  | 'foreign-object'
+  | 'event-handler'
+  | 'remote-reference'
+  | 'unsafe-css'
+  | 'unsupported-element';
+
+export interface SvgRemoval {
+  code: SvgRemovalCode;
+  message: string;
+  count: number;
+}
+
+export interface SvgSanitizationResult {
+  svg: string;
+  removals: SvgRemoval[];
 }
 
 function sha256(bytes: Buffer): string {
@@ -198,12 +224,50 @@ function canonicalizeCssValue(value: string): string | null {
   return canonical;
 }
 
-export function sanitizeSvg(source: string): string {
+const removalMessages: Record<SvgRemovalCode, string> = {
+  script: 'SVG script 요소를 제거했습니다.',
+  style: 'SVG style 요소를 제거했습니다.',
+  'foreign-object': 'SVG foreignObject 요소를 제거했습니다.',
+  'event-handler': 'SVG 이벤트 핸들러를 제거했습니다.',
+  'remote-reference': 'SVG 외부 또는 실행 가능 참조를 제거했습니다.',
+  'unsafe-css': 'SVG의 안전하지 않은 CSS 값을 제거했습니다.',
+  'unsupported-element': '지원하지 않는 SVG 요소를 제거했습니다.',
+};
+
+export function sanitizeSvgDetailed(source: string): SvgSanitizationResult {
+  const removalCounts = new Map<SvgRemovalCode, number>();
+  const record = (code: SvgRemovalCode): void => {
+    removalCounts.set(code, (removalCounts.get(code) ?? 0) + 1);
+  };
+  const allowedLowerTags = new Set(svgTags.map((tag) => tag.toLowerCase()));
+  for (const match of source.matchAll(/<\/?([A-Za-z][A-Za-z0-9:.-]*)\b/g)) {
+    const tag = match[1]?.toLowerCase();
+    if (tag !== undefined && !allowedLowerTags.has(tag) && !['script', 'style', 'foreignobject'].includes(tag)) {
+      record('unsupported-element');
+    }
+  }
+  const stripTag = (input: string, expression: RegExp, code: SvgRemovalCode): string =>
+    input.replace(expression, () => {
+      record(code);
+      return '';
+    });
+  let prepared = stripTag(
+    source,
+    /<script\b(?:[^>]*?\/\s*>|[^>]*>[\s\S]*?(?:<\/script\s*>|$))/gi,
+    'script',
+  );
+  prepared = stripTag(
+    prepared,
+    /<style\b(?:[^>]*?\/\s*>|[^>]*>[\s\S]*?(?:<\/style\s*>|$))/gi,
+    'style',
+  );
+  prepared = stripTag(
+    prepared,
+    /<foreignObject\b(?:[^>]*?\/\s*>|[^>]*>[\s\S]*?(?:<\/foreignObject\s*>|$))/gi,
+    'foreign-object',
+  );
   const clean = sanitizeHtml(
-    source
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '')
-    .replace(/<foreignObject\b[^>]*>[\s\S]*?<\/foreignObject\s*>/gi, ''),
+    prepared,
     {
     allowedTags: svgTags,
     allowedAttributes: { '*': svgAttributes },
@@ -223,15 +287,18 @@ export function sanitizeSvg(source: string): string {
             continue;
           }
           if (lowerName.startsWith('on') || lowerName === 'style') {
+            record(lowerName.startsWith('on') ? 'event-handler' : 'unsafe-css');
             continue;
           }
           if (lowerName === 'href' || lowerName === 'xlink:href') {
             const safeReference = safeSvgReference(value);
             if (safeReference !== null) safeAttributes[name] = safeReference;
+            else record('remote-reference');
             continue;
           }
           const canonicalValue = canonicalizeCssValue(value);
           if (canonicalValue === null) {
+            record(/https?:|javascript:|@import|url\s*\(/i.test(value) ? 'remote-reference' : 'unsafe-css');
             continue;
           }
           safeAttributes[name] = canonicalValue;
@@ -249,11 +316,23 @@ export function sanitizeSvg(source: string): string {
   if (!/^<svg(?:\s|>)/i.test(clean)) {
     throw new AssetError('INVALID_ASSET', 'SVG content does not contain a safe root element');
   }
-  return clean;
+  return {
+    svg: clean,
+    removals: [...removalCounts.entries()].map(([code, count]) => ({
+      code,
+      count,
+      message: removalMessages[code],
+    })),
+  };
 }
 
-function sanitizeSvgBytes(bytes: Buffer): Buffer {
-  return Buffer.from(sanitizeSvg(bytes.toString('utf8')), 'utf8');
+export function sanitizeSvg(source: string): string {
+  return sanitizeSvgDetailed(source).svg;
+}
+
+function sanitizeSvgBytes(bytes: Buffer): { bytes: Buffer; removals: SvgRemoval[] } {
+  const detailed = sanitizeSvgDetailed(bytes.toString('utf8'));
+  return { bytes: Buffer.from(detailed.svg, 'utf8'), removals: detailed.removals };
 }
 
 function assertSupportedMimeType(mimeType: string): asserts mimeType is SupportedMimeType {
@@ -270,6 +349,10 @@ export class AssetStore {
   }
 
   async put(inputBytes: Uint8Array, mimeType: string): Promise<AssetMetadata> {
+    return (await this.stage(inputBytes, mimeType)).metadata;
+  }
+
+  async stage(inputBytes: Uint8Array, mimeType: string): Promise<StagedAsset> {
     if (inputBytes.byteLength > MAX_ASSET_BYTES) {
       throw new AssetError('ASSET_TOO_LARGE', 'Assets cannot exceed 10 MB');
     }
@@ -287,13 +370,21 @@ export class AssetStore {
       );
     }
 
-    const storedBytes = mimeType === 'image/svg+xml' ? sanitizeSvgBytes(bytes) : bytes;
+    const sanitized = mimeType === 'image/svg+xml'
+      ? sanitizeSvgBytes(bytes)
+      : { bytes, removals: [] as SvgRemoval[] };
+    const storedBytes = sanitized.bytes;
+    if (storedBytes.byteLength > MAX_ASSET_BYTES) {
+      throw new AssetError('ASSET_TOO_LARGE', 'Sanitized assets cannot exceed 10 MB');
+    }
     const id = sha256(storedBytes);
     const extension = extensionByMimeType[mimeType];
     const fileName = `${id}.${extension}`;
     await mkdir(this.assetDirectory, { recursive: true });
+    let created = false;
     try {
       await writeFile(join(this.assetDirectory, fileName), storedBytes, { flag: 'wx' });
+      created = true;
     } catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) {
         throw error;
@@ -301,11 +392,31 @@ export class AssetStore {
     }
 
     return {
-      id,
-      mimeType,
-      size: storedBytes.length,
-      relativePath: posix.join('assets', fileName),
+      created,
+      removals: sanitized.removals,
+      metadata: {
+        id,
+        mimeType,
+        size: storedBytes.length,
+        relativePath: posix.join('assets', fileName),
+      },
     };
+  }
+
+  async rollbackStage(stage: StagedAsset, isReferenced: () => boolean): Promise<boolean> {
+    if (!stage.created || isReferenced()) return false;
+    const extension = extensionByMimeType[stage.metadata.mimeType];
+    const expectedPath = posix.join('assets', `${stage.metadata.id}.${extension}`);
+    if (stage.metadata.relativePath !== expectedPath || !/^[a-f0-9]{64}$/.test(stage.metadata.id)) {
+      throw new AssetError('INVALID_ASSET', 'Staged asset metadata is invalid');
+    }
+    try {
+      await unlink(join(this.assetDirectory, `${stage.metadata.id}.${extension}`));
+      return true;
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false;
+      throw error;
+    }
   }
 
   async read(id: string): Promise<StoredAsset> {

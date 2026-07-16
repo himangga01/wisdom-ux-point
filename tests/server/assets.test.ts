@@ -52,6 +52,16 @@ describe('AssetStore', () => {
     ).rejects.toMatchObject({ code: 'ASSET_TOO_LARGE' });
   });
 
+  it('rechecks the sanitized SVG size before hashing or writing', async () => {
+    const store = new AssetStore(await temporaryDirectory());
+    const expandingSvg = Buffer.from(`<svg><text>${'&'.repeat(2_200_000)}</text></svg>`);
+
+    await expect(store.put(expandingSvg, 'image/svg+xml')).rejects.toMatchObject({
+      code: 'ASSET_TOO_LARGE',
+    });
+    await expect(readdir(store.assetDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('checks byteLength before attempting to copy oversized input', async () => {
     const store = new AssetStore(await temporaryDirectory());
     const oversized = new Proxy(new Uint8Array(0), {

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 import request from 'supertest';
 import sharp from 'sharp';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../../server/app.js';
 import { AssetStore } from '../../server/assets.js';
@@ -117,6 +117,96 @@ describe('serializeSvg', () => {
     expect(svg).not.toMatch(/https:|evil\.test/);
     expect(svg).toContain('fill="none"');
   });
+
+  it('rejects cross-page selections and removes duplicate descendant roots', () => {
+    const document = exportFixture();
+
+    expect(() => serializeSvg(document, {
+      pageId: 'page-product', nodeIds: ['frame-complete'],
+    })).toThrowError(/page|페이지/i);
+
+    const svg = serializeSvg(document, {
+      pageId: 'page-product', nodeIds: ['frame-1', 'rect-1', 'frame-1'],
+    });
+    expect(svg.match(/data-node-id="frame-1"/g)).toHaveLength(1);
+    expect(svg.match(/data-node-id="rect-1"/g)).toHaveLength(1);
+  });
+
+  it('composes ancestor rotation for a nested selection', () => {
+    const document = exportFixture();
+    const frame = document.nodes['frame-1']!;
+    frame.x = 100;
+    frame.y = 50;
+    frame.width = 100;
+    frame.height = 100;
+    frame.rotation = 90;
+    const rect = document.nodes['rect-1']!;
+    rect.x = 10;
+    rect.y = 20;
+    rect.width = 20;
+    rect.height = 10;
+    rect.strokeWidth = 0;
+
+    const svg = serializeSvg(document, { pageId: 'page-product', nodeIds: ['rect-1'] });
+
+    expect(svg).toContain('viewBox="170 60 10 20"');
+    expect(svg).toMatch(/matrix\(0 1 -1 0 200 50\)/);
+  });
+
+  it('includes stroke and unclipped descendants but respects frame clipping', () => {
+    const document = exportFixture();
+    const frame = document.nodes['frame-1']!;
+    frame.width = 100;
+    frame.height = 100;
+    const rect = document.nodes['rect-1']!;
+    rect.x = 90;
+    rect.y = 40;
+    rect.width = 20;
+    rect.height = 20;
+    rect.stroke = '#000000';
+    rect.strokeWidth = 10;
+    frame.children = ['rect-1'];
+    if (frame.type !== 'frame') throw new Error('fixture frame missing');
+    frame.clipContent = false;
+
+    expect(serializeSvg(document, { pageId: 'page-product' })).toContain(
+      'viewBox="0 0 115 100"',
+    );
+    frame.clipContent = true;
+    expect(serializeSvg(document, { pageId: 'page-product' })).toContain(
+      'viewBox="0 0 100 100"',
+    );
+  });
+
+  it('does not count a transparent container as painted visual bounds', () => {
+    const document = exportFixture();
+    const frame = document.nodes['frame-1']!;
+    frame.fill = 'transparent';
+    frame.stroke = 'transparent';
+    frame.children = ['rect-1'];
+    const rect = document.nodes['rect-1']!;
+    rect.x = 90;
+    rect.y = 40;
+    rect.width = 20;
+    rect.height = 20;
+
+    expect(serializeSvg(document, { pageId: 'page-product' })).toContain(
+      'viewBox="90 40 20 20"',
+    );
+  });
+
+  it('rejects an expanded node tree before resolving more than 1,000 nodes', () => {
+    const document = exportFixture();
+    const frame = document.nodes['frame-1']!;
+    frame.children = [];
+    for (let index = 0; index < 1_000; index += 1) {
+      const id = `rect-${index + 10}`;
+      document.nodes[id] = { ...baseNode(id, frame.id), type: 'rect' };
+      frame.children.push(id);
+    }
+
+    expect(() => serializeSvg(document, { pageId: 'page-product' })).toThrowError(/1,000/);
+  });
 });
 
 describe('Exporter', () => {
@@ -135,8 +225,8 @@ describe('Exporter', () => {
       format,
       relativePath: expect.stringMatching(new RegExp(`^exports/[a-f0-9]{32}\\.${format}$`)),
       url: expect.stringMatching(/^\/api\/exports\/[a-f0-9]{32}$/),
-      lossWarnings: [],
     });
+    expect(result.lossWarnings.length).toBe(format === 'svg' ? 0 : format === 'png' ? 1 : 2);
     const stored = await exporter.read(result.id);
     expect(stored.bytes.length).toBeGreaterThan(20);
     expect(await readFile(join(workspace, result.relativePath))).toEqual(stored.bytes);
@@ -178,6 +268,51 @@ describe('Exporter', () => {
     await expect(exporter.read('../document')).rejects.toMatchObject({
       code: 'EXPORT_NOT_FOUND',
     });
+  });
+
+  it('rejects excessive dimensions before invoking Sharp', async () => {
+    const workspace = await temporaryDirectory();
+    const document = exportFixture();
+    document.nodes['frame-1']!.width = 20_000;
+    const exporter = new Exporter(workspace, new AssetStore(workspace));
+
+    await expect(exporter.export(document, {
+      pageId: 'page-product', format: 'png',
+    })).rejects.toMatchObject({ code: 'EXPORT_LIMIT_EXCEEDED' });
+  });
+
+  it('rejects estimated embedded asset bytes before reading blobs', async () => {
+    const workspace = await temporaryDirectory();
+    const document = exportFixture();
+    const frame = document.nodes['frame-1']!;
+    frame.children = [];
+    for (let index = 0; index < 6; index += 1) {
+      const id = `asset-${index}`;
+      document.assets[id] = { id, mimeType: 'image/png', size: 8 * 1024 * 1024, relativePath: `assets/${id}.png` };
+      const nodeId = `image-${index}`;
+      document.nodes[nodeId] = { ...baseNode(nodeId, frame.id), type: 'image', assetId: id, fit: 'fit' };
+      frame.children.push(nodeId);
+    }
+    const assetStore = new AssetStore(workspace);
+    const read = vi.spyOn(assetStore, 'read');
+    const exporter = new Exporter(workspace, assetStore);
+
+    await expect(exporter.export(document, {
+      pageId: 'page-product', format: 'svg',
+    })).rejects.toMatchObject({ code: 'EXPORT_LIMIT_EXCEEDED' });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['png', /래스터/],
+    ['jpg', /래스터|투명/],
+  ] as const)('reports real %s conversion losses', async (format, warning) => {
+    const workspace = await temporaryDirectory();
+    const exporter = new Exporter(workspace, new AssetStore(workspace));
+
+    const result = await exporter.export(exportFixture(), { pageId: 'page-product', format });
+
+    expect(result.lossWarnings).toEqual(expect.arrayContaining([expect.stringMatching(warning)]));
   });
 });
 

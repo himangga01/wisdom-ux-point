@@ -355,4 +355,16 @@ describe('applyCommand', () => {
     expect((withInstance.nodes['instance-1'] as InstanceNode).overrides).toEqual({});
     expect(withInstance.revision).toBe(1);
   });
+
+  it.each([
+    { id: 'not-a-hash', mimeType: 'image/png', size: 8, relativePath: 'assets/not-a-hash.png' },
+    { id: 'a'.repeat(64), mimeType: 'image/png', size: 8, relativePath: `assets/${'a'.repeat(64)}.jpg` },
+    { id: 'a'.repeat(64), mimeType: 'image/png', size: 11 * 1024 * 1024, relativePath: `assets/${'a'.repeat(64)}.png` },
+  ] as const)('rejects non-canonical registered asset metadata', (asset) => {
+    const document = createDefaultDocument('Asset metadata');
+
+    expect(() => applyCommand(document, { type: 'registerAsset', asset })).toThrow(/asset metadata/i);
+    expect(document.assets).toEqual({});
+    expect(document.revision).toBe(0);
+  });
 });

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { DocumentCommand, ProjectDocument } from '../model/types.js';
-import type { ApiClient, ImportResult } from './api.js';
+import { ApiError, type ApiClient, type ImportResult } from './api.js';
 import { Canvas } from './Canvas.js';
 import { exportFormatLabel, type ExportFormat, type ExportResult } from './export.js';
 import { ImportDialog } from './ImportDialog.js';
@@ -17,6 +17,11 @@ export interface AppProps {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '서비스와 연결하지 못했습니다.';
+}
+
+function isCancelled(error: unknown): boolean {
+  return (error instanceof ApiError && error.code === 'REQUEST_ABORTED')
+    || (error instanceof Error && error.name === 'AbortError');
 }
 
 export function App({ api }: AppProps) {
@@ -183,8 +188,10 @@ export function App({ api }: AppProps) {
       setSelectedIds([result.nodeId]);
       return result;
     } catch (nextError) {
-      setError(errorMessage(nextError));
-      await reload();
+      if (!isCancelled(nextError)) {
+        setError(errorMessage(nextError));
+        await reload();
+      }
       throw nextError;
     } finally {
       mutationPendingRef.current = false;
@@ -192,17 +199,17 @@ export function App({ api }: AppProps) {
     }
   }, [acceptDocument, reload, setSelectedIds]);
 
-  const importAsset = useCallback((file: File): Promise<ImportResult> =>
-    runImport((expectedRevision) => api.importAsset(file, expectedRevision, pageId)),
+  const importAsset = useCallback((file: File, signal: AbortSignal): Promise<ImportResult> =>
+    runImport((expectedRevision) => api.importAsset(file, expectedRevision, pageId, signal)),
   [api, pageId, runImport]);
 
-  const importFigma = useCallback((url: string, token: string): Promise<ImportResult> =>
+  const importFigma = useCallback((url: string, token: string, signal: AbortSignal): Promise<ImportResult> =>
     runImport((expectedRevision) => api.importFigma({
       url,
       token,
       expectedRevision,
       pageId,
-    })),
+    }, signal)),
   [api, pageId, runImport]);
 
   const exportDocument = useCallback(async (format: ExportFormat): Promise<void> => {
@@ -258,7 +265,14 @@ export function App({ api }: AppProps) {
       {error !== null && <div className="error-banner" role="alert">{error}</div>}
       {exportResult !== null && (
         <div className="export-banner" role="status">
-          <span>{exportFormatLabel[exportResult.format]} 내보내기 완료</span>
+          <div>
+            <span>{exportFormatLabel[exportResult.format]} 내보내기 완료</span>
+            {exportResult.lossWarnings.length > 0 && (
+              <ul className="export-warnings">
+                {exportResult.lossWarnings.map((warning) => <li key={warning}>{warning}</li>)}
+              </ul>
+            )}
+          </div>
           <a href={exportResult.url} download={`LocalFrame.${exportResult.format}`}>
             {exportFormatLabel[exportResult.format]} 다운로드
           </a>

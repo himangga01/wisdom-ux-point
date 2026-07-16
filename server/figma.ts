@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 
 import type { AssetMetadata, ImportProvenance, SceneNode } from '../src/model/types.js';
 import { MAX_ASSET_BYTES, type AssetStore } from './assets.js';
 import type { CommandResponse, DocumentService } from './documentService.js';
 
 export type FigmaEditorType = 'design' | 'file' | 'board';
+
+const MAX_FIGMA_JSON_BYTES = 5 * 1024 * 1024;
 
 export interface ParsedFigmaUrl {
   fileKey: string;
@@ -157,6 +161,9 @@ export interface ImportFigmaRenderDependencies {
   fetch?: typeof fetch;
   now?: () => Date;
   createId?: () => string;
+  resolveHost?: (hostname: string) => Promise<string[]>;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface ImportFigmaRenderResult extends CommandResponse {
@@ -170,8 +177,16 @@ function finiteDimension(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
-function figmaErrorFor(response: Response): FigmaImportError {
-  const retryAfter = response.headers.get('Retry-After') ?? undefined;
+function retryAfterSeconds(value: string | null, now: Date): string | undefined {
+  if (value === null) return undefined;
+  if (/^\d+$/.test(value.trim())) return String(Number(value.trim()));
+  const date = Date.parse(value);
+  if (!Number.isFinite(date)) return undefined;
+  return String(Math.max(0, Math.ceil((date - now.getTime()) / 1000)));
+}
+
+function figmaErrorFor(response: Response, now: Date): FigmaImportError {
+  const retryAfter = retryAfterSeconds(response.headers.get('Retry-After'), now);
   switch (response.status) {
     case 401:
       return new FigmaImportError(
@@ -211,26 +226,204 @@ async function officialJson<T>(
   fetchImplementation: typeof fetch,
   url: URL,
   token: string,
+  dependencies: ImportFigmaRenderDependencies,
 ): Promise<T> {
-  const response = await fetchImplementation(url, {
-    headers: {
-      Accept: 'application/json',
-      'X-Figma-Token': token,
-    },
-  });
-  if (!response.ok) throw figmaErrorFor(response);
-  return await response.json() as T;
+  return withNetworkTimeout(async (signal) => {
+    const response = await fetchImplementation(url, {
+      redirect: 'manual',
+      signal,
+      headers: {
+        Accept: 'application/json',
+        'X-Figma-Token': token,
+      },
+    });
+    if (!response.ok) {
+      throw figmaErrorFor(response, (dependencies.now ?? (() => new Date()))());
+    }
+    try {
+      const bytes = await readBoundedResponse(
+        response,
+        MAX_FIGMA_JSON_BYTES,
+        () => new FigmaImportError(
+          'FIGMA_RESPONSE_TOO_LARGE',
+          'Figma API 응답이 허용된 크기를 초과했습니다.',
+          502,
+        ),
+      );
+      return JSON.parse(bytes.toString('utf8')) as T;
+    } catch (error) {
+      if (error instanceof FigmaImportError) throw error;
+      throw new FigmaImportError(
+        'FIGMA_INVALID_RESPONSE',
+        'Figma API 응답 형식이 올바르지 않습니다. 잠시 후 다시 시도하세요.',
+        502,
+      );
+    }
+  }, dependencies);
+}
+
+async function withNetworkTimeout<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  dependencies: Pick<ImportFigmaRenderDependencies, 'signal' | 'timeoutMs'>,
+): Promise<T> {
+  const controller = new AbortController();
+  const externalSignal = dependencies.signal;
+  const abortFromExternal = (): void => controller.abort();
+  if (externalSignal?.aborted === true) controller.abort();
+  externalSignal?.addEventListener('abort', abortFromExternal, { once: true });
+  const timer = setTimeout(() => controller.abort(), dependencies.timeoutMs ?? 15_000);
+  try {
+    return await operation(controller.signal);
+  } catch (error) {
+    if (error instanceof FigmaImportError) throw error;
+    if (controller.signal.aborted) {
+      if (externalSignal?.aborted === true) {
+        throw new FigmaImportError('FIGMA_CANCELLED', 'Figma 가져오기가 취소되었습니다.', 499);
+      }
+      throw new FigmaImportError(
+        'FIGMA_TIMEOUT',
+        'Figma 서버 응답 시간이 초과되었습니다. 네트워크를 확인하고 다시 시도하세요.',
+        504,
+      );
+    }
+    throw new FigmaImportError(
+      'FIGMA_NETWORK_ERROR',
+      'Figma 서버에 연결하지 못했습니다. 네트워크를 확인하고 다시 시도하세요.',
+      502,
+    );
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', abortFromExternal);
+  }
+}
+
+const allowedRenderHosts = new Set([
+  'figma-alpha-api.s3.us-west-2.amazonaws.com',
+  's3-alpha-sig.figma.com',
+  's3-alpha.figma.com',
+  'images.figma.com',
+  'cdn.figma.com',
+]);
+
+function isPrivateOrReservedIp(address: string): boolean {
+  const version = isIP(address);
+  if (version === 4) {
+    const [a = 0, b = 0, c = 0] = address.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+      (a === 198 && (b === 18 || b === 19 || b === 51)) ||
+      (a === 203 && b === 0 && c === 113);
+  }
+  if (version === 6) {
+    const lower = address.toLowerCase();
+    if (lower.startsWith('::ffff:')) return isPrivateOrReservedIp(lower.slice(7));
+    return lower === '::' || lower === '::1' || lower.startsWith('fc') ||
+      lower.startsWith('fd') || /^fe[89ab]/.test(lower) || lower.startsWith('ff') ||
+      lower.startsWith('2001:db8');
+  }
+  return true;
+}
+
+async function defaultResolveHost(hostname: string): Promise<string[]> {
+  return (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address);
+}
+
+async function assertSafeRenderUrl(
+  url: URL,
+  resolveHost: (hostname: string) => Promise<string[]>,
+): Promise<void> {
+  if (
+    url.protocol !== 'https:' || url.port !== '' || url.username !== '' || url.password !== '' ||
+    !allowedRenderHosts.has(url.hostname)
+  ) {
+    throw new FigmaImportError(
+      'FIGMA_RENDER_HOST_FORBIDDEN',
+      'Figma 공식 렌더 주소만 가져올 수 있습니다.',
+      502,
+    );
+  }
+  let addresses: string[];
+  try {
+    addresses = await resolveHost(url.hostname);
+  } catch {
+    throw new FigmaImportError(
+      'FIGMA_NETWORK_ERROR',
+      'Figma 렌더 주소를 확인하지 못했습니다. 네트워크를 확인하고 다시 시도하세요.',
+      502,
+    );
+  }
+  if (addresses.length === 0 || addresses.some(isPrivateOrReservedIp)) {
+    throw new FigmaImportError(
+      'FIGMA_RENDER_HOST_FORBIDDEN',
+      '사설 또는 예약 네트워크의 Figma 렌더는 가져올 수 없습니다.',
+      502,
+    );
+  }
+}
+
+async function downloadFigmaRender(
+  initialUrl: URL,
+  fetchImplementation: typeof fetch,
+  dependencies: ImportFigmaRenderDependencies,
+): Promise<Buffer> {
+  const resolveHost = dependencies.resolveHost ?? defaultResolveHost;
+  return withNetworkTimeout(async (signal) => {
+    let current = initialUrl;
+    for (let redirects = 0; redirects <= 3; redirects += 1) {
+      await assertSafeRenderUrl(current, resolveHost);
+      const response = await fetchImplementation(current, {
+        redirect: 'manual',
+        signal,
+        headers: { Accept: 'image/svg+xml' },
+      });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const location = response.headers.get('Location');
+        if (location === null || redirects === 3) {
+          throw new FigmaImportError(
+            'FIGMA_RENDER_REDIRECT_REJECTED',
+            'Figma 렌더가 허용된 리디렉션 횟수를 초과했습니다.',
+            502,
+          );
+        }
+        current = new URL(location, current);
+        continue;
+      }
+      if (!response.ok) {
+        throw new FigmaImportError(
+          'FIGMA_RENDER_UNAVAILABLE',
+          'Figma 렌더 자산을 다운로드하지 못했습니다.',
+          502,
+        );
+      }
+      return readLimitedBytes(response);
+    }
+    throw new FigmaImportError('FIGMA_RENDER_REDIRECT_REJECTED', 'Figma 렌더 리디렉션을 거부했습니다.', 502);
+  }, dependencies);
 }
 
 async function readLimitedBytes(response: Response): Promise<Buffer> {
-  const declaredLength = response.headers.get('Content-Length');
-  if (declaredLength !== null && Number(declaredLength) > MAX_ASSET_BYTES) {
-    throw new FigmaImportError(
+  return readBoundedResponse(
+    response,
+    MAX_ASSET_BYTES,
+    () => new FigmaImportError(
       'FIGMA_RENDER_TOO_LARGE',
       'Figma 렌더 자산이 10MB 제한을 초과했습니다.',
       413,
-    );
-  }
+    ),
+  );
+}
+
+async function readBoundedResponse(
+  response: Response,
+  maximumBytes: number,
+  tooLarge: () => FigmaImportError,
+): Promise<Buffer> {
+  const declaredLength = response.headers.get('Content-Length');
+  if (declaredLength !== null && Number(declaredLength) > maximumBytes) throw tooLarge();
   if (response.body === null) return Buffer.alloc(0);
 
   const reader = response.body.getReader();
@@ -240,13 +433,9 @@ async function readLimitedBytes(response: Response): Promise<Buffer> {
     const { done, value } = await reader.read();
     if (done) break;
     total += value.byteLength;
-    if (total > MAX_ASSET_BYTES) {
+    if (total > maximumBytes) {
       await reader.cancel();
-      throw new FigmaImportError(
-        'FIGMA_RENDER_TOO_LARGE',
-        'Figma 렌더 자산이 10MB 제한을 초과했습니다.',
-        413,
-      );
+      throw tooLarge();
     }
     chunks.push(value);
   }
@@ -258,6 +447,7 @@ export async function importFigmaRender(
   dependencies: ImportFigmaRenderDependencies,
 ): Promise<ImportFigmaRenderResult> {
   const parsed = parseFigmaUrl(input.url);
+  const pageId = dependencies.service.preflightImport(input.expectedRevision, input.pageId);
   if (input.token.trim() === '') {
     throw new FigmaImportError('FIGMA_AUTH_REQUIRED', 'Figma 개인 액세스 토큰을 입력하세요.', 401);
   }
@@ -279,6 +469,7 @@ export async function importFigmaRender(
     fetchImplementation,
     metadataUrl,
     input.token,
+    dependencies,
   );
   const nodeMetadata = metadata.nodes?.[parsed.nodeId]?.document;
   if (nodeMetadata === undefined) {
@@ -292,6 +483,7 @@ export async function importFigmaRender(
     fetchImplementation,
     imageApiUrl,
     input.token,
+    dependencies,
   );
   const renderUrlValue = imagePayload.images?.[parsed.nodeId];
   if (typeof renderUrlValue !== 'string') {
@@ -307,62 +499,52 @@ export async function importFigmaRender(
   } catch {
     throw new FigmaImportError('FIGMA_RENDER_UNAVAILABLE', 'Figma 렌더 주소가 올바르지 않습니다.', 502);
   }
-  if (renderUrl.protocol !== 'https:') {
-    throw new FigmaImportError('FIGMA_RENDER_UNAVAILABLE', 'Figma HTTPS 렌더만 가져올 수 있습니다.', 502);
-  }
-
-  const renderResponse = await fetchImplementation(renderUrl, {
-    headers: { Accept: 'image/svg+xml' },
-  });
-  if (!renderResponse.ok) {
-    throw new FigmaImportError(
-      'FIGMA_RENDER_UNAVAILABLE',
-      'Figma 렌더 자산을 다운로드하지 못했습니다.',
-      502,
+  const renderBytes = await downloadFigmaRender(renderUrl, fetchImplementation, dependencies);
+  const stage = await dependencies.assetStore.stage(renderBytes, 'image/svg+xml');
+  try {
+    const box = nodeMetadata.absoluteBoundingBox;
+    const asset: AssetMetadata = {
+      ...stage.metadata,
+      width: finiteDimension(box?.width, 100),
+      height: finiteDimension(box?.height, 100),
+    };
+    const lossWarnings = [
+      'Figma 노드를 편집 가능한 LocalFrame 객체가 아닌 단일 렌더 자산으로 가져왔습니다.',
+      ...stage.removals.map((removal) => removal.message),
+    ];
+    const provenance: ImportProvenance = {
+      source: 'figma-rest-render',
+      sourceUrl: provenanceSourceUrl(input.url),
+      fileKey: parsed.fileKey,
+      nodeId: parsed.nodeId,
+      ...(typeof metadata.version === 'string' && metadata.version !== ''
+        ? { version: metadata.version }
+        : {}),
+      fetchedAt: (dependencies.now ?? (() => new Date()))().toISOString(),
+      lossWarnings,
+    };
+    const nodeId = (dependencies.createId ?? (() => `import-${randomUUID()}`))();
+    await dependencies.assetStore.read(asset.id);
+    const response = await dependencies.service.execute(
+      createImportedAssetCommand({
+        asset,
+        pageId,
+        nodeId,
+        name: typeof nodeMetadata.name === 'string' && nodeMetadata.name !== ''
+          ? nodeMetadata.name
+          : 'Figma 렌더',
+        width: asset.width ?? 100,
+        height: asset.height ?? 100,
+        provenance,
+      }),
+      input.expectedRevision,
     );
+    return { ...response, nodeId, asset, provenance, lossWarnings };
+  } catch (error) {
+    await dependencies.assetStore.rollbackStage(
+      stage,
+      () => dependencies.service.getDocument().assets[stage.metadata.id] !== undefined,
+    );
+    throw error;
   }
-  const renderBytes = await readLimitedBytes(renderResponse);
-  const storedAsset = await dependencies.assetStore.put(renderBytes, 'image/svg+xml');
-  const box = nodeMetadata.absoluteBoundingBox;
-  const asset: AssetMetadata = {
-    ...storedAsset,
-    width: finiteDimension(box?.width, 100),
-    height: finiteDimension(box?.height, 100),
-  };
-  const lossWarnings = [
-    'Figma 노드를 편집 가능한 LocalFrame 객체가 아닌 단일 렌더 자산으로 가져왔습니다.',
-  ];
-  const provenance: ImportProvenance = {
-    source: 'figma-rest-render',
-    sourceUrl: provenanceSourceUrl(input.url),
-    fileKey: parsed.fileKey,
-    nodeId: parsed.nodeId,
-    ...(typeof metadata.version === 'string' && metadata.version !== ''
-      ? { version: metadata.version }
-      : {}),
-    fetchedAt: (dependencies.now ?? (() => new Date()))().toISOString(),
-    lossWarnings,
-  };
-  const nodeId = (dependencies.createId ?? (() => `import-${randomUUID()}`))();
-  const document = dependencies.service.getDocument();
-  const pageId = input.pageId ?? document.pageOrder[0];
-  if (pageId === undefined) {
-    throw new FigmaImportError('FIGMA_IMPORT_TARGET_MISSING', '가져올 페이지가 없습니다.', 400);
-  }
-  const response = await dependencies.service.execute(
-    createImportedAssetCommand({
-      asset,
-      pageId,
-      nodeId,
-      name: typeof nodeMetadata.name === 'string' && nodeMetadata.name !== ''
-        ? nodeMetadata.name
-        : 'Figma 렌더',
-      width: asset.width ?? 100,
-      height: asset.height ?? 100,
-      provenance,
-    }),
-    input.expectedRevision,
-  );
-
-  return { ...response, nodeId, asset, provenance, lossWarnings };
 }

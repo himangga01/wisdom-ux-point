@@ -296,6 +296,19 @@ describe('Local Document Service API', () => {
     expect(service.getDocument().revision).toBe(0);
   });
 
+  it.each([
+    { type: 'registerAsset', asset: { id: 'a'.repeat(64), mimeType: 'image/png', size: 8, relativePath: `assets/${'a'.repeat(64)}.png` } },
+    { type: 'batch', operations: [{ type: 'registerAsset', asset: { id: 'a'.repeat(64), mimeType: 'image/png', size: 8, relativePath: `assets/${'a'.repeat(64)}.png` } }] },
+  ])('rejects public registerAsset commands recursively', async (command) => {
+    const { app, service } = await createHarness();
+
+    const response = await request(app).post('/api/commands').send({ expectedRevision: 0, command });
+
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe('INVALID_REQUEST');
+    expect(service.getDocument().assets).toEqual({});
+  });
+
   it('rejects cyclic Auto Layout before committing document or history state', async () => {
     const { app, service } = await createHarness();
 
