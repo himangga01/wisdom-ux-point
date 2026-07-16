@@ -38,6 +38,17 @@ const prototypeInteractionSchema = z.discriminatedUnion('action', [
   }).strict(),
 ]);
 
+const importProvenanceSchema = z.object({
+  source: z.enum(['local-asset', 'figma-rest-render']),
+  sourceName: z.string().min(1).optional(),
+  sourceUrl: z.string().url().optional(),
+  fileKey: z.string().min(1).optional(),
+  nodeId: z.string().min(1).optional(),
+  version: z.string().min(1).optional(),
+  fetchedAt: z.string().datetime({ offset: true }),
+  lossWarnings: z.array(z.string().min(1)),
+}).strict();
+
 const baseNodeShape = {
   id: z.string().min(1),
   type: nodeTypeSchema,
@@ -59,6 +70,7 @@ const baseNodeShape = {
   horizontalSizing: sizingModeSchema,
   verticalSizing: sizingModeSchema,
   prototypeInteraction: prototypeInteractionSchema.nullable().optional(),
+  provenance: importProvenanceSchema.optional(),
 };
 
 const frameNodeSchema = z.object({
@@ -142,7 +154,7 @@ const documentPageSchema = z.object({
   flowStart: z.boolean().optional(),
 }).strict();
 
-const assetMetadataSchema = z.object({
+export const assetMetadataSchema = z.object({
   id: z.string().min(1),
   mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml']),
   size: z.number().int().nonnegative(),

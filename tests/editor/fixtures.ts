@@ -200,6 +200,9 @@ export interface FixtureApi extends ApiClient {
   execute: ReturnType<typeof vi.fn<ApiClient['execute']>>;
   undo: ReturnType<typeof vi.fn<ApiClient['undo']>>;
   redo: ReturnType<typeof vi.fn<ApiClient['redo']>>;
+  importAsset: ReturnType<typeof vi.fn<ApiClient['importAsset']>>;
+  importFigma: ReturnType<typeof vi.fn<ApiClient['importFigma']>>;
+  exportDocument: ReturnType<typeof vi.fn<ApiClient['exportDocument']>>;
   emitRevision(event?: RevisionEvent): void;
 }
 
@@ -225,6 +228,59 @@ export function fixtureApi(initial = rectDocument()): FixtureApi {
       revision: document.revision + 1,
       changedNodeIds: [],
       document: { ...structuredClone(document), revision: document.revision + 1 },
+    })),
+    importAsset: vi.fn(async (_file, expectedRevision) => {
+      document = { ...document, revision: expectedRevision + 1 };
+      return {
+        revision: document.revision,
+        changedNodeIds: [],
+        document: structuredClone(document),
+        nodeId: 'import-fixture',
+        asset: {
+          id: 'asset-fixture',
+          mimeType: 'image/png',
+          size: 4,
+          relativePath: 'assets/asset-fixture.png',
+        },
+        provenance: {
+          source: 'local-asset',
+          sourceName: 'fixture.png',
+          fetchedAt: '2026-07-16T00:00:00.000Z',
+          lossWarnings: [],
+        },
+        lossWarnings: [],
+      };
+    }),
+    importFigma: vi.fn(async (input) => {
+      document = { ...document, revision: input.expectedRevision + 1 };
+      return {
+        revision: document.revision,
+        changedNodeIds: [],
+        document: structuredClone(document),
+        nodeId: 'import-figma-fixture',
+        asset: {
+          id: 'asset-figma-fixture',
+          mimeType: 'image/svg+xml',
+          size: 4,
+          relativePath: 'assets/asset-figma-fixture.svg',
+        },
+        provenance: {
+          source: 'figma-rest-render',
+          sourceUrl: input.url,
+          fetchedAt: '2026-07-16T00:00:00.000Z',
+          lossWarnings: ['정적 렌더입니다.'],
+        },
+        lossWarnings: ['정적 렌더입니다.'],
+      };
+    }),
+    exportDocument: vi.fn(async (input) => ({
+      id: 'fixture-export-opaque-id-000000',
+      format: input.format,
+      mimeType: input.format === 'svg' ? 'image/svg+xml' : `image/${input.format === 'jpg' ? 'jpeg' : 'png'}`,
+      size: 100,
+      relativePath: `exports/fixture.${input.format}`,
+      url: '/api/exports/fixture-export-opaque-id-000000',
+      lossWarnings: [],
     })),
     subscribeRevisions: vi.fn((listener) => {
       listeners.add(listener);

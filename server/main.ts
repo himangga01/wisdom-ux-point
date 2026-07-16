@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { createApp, SseClientRegistry } from './app.js';
 import { AssetStore } from './assets.js';
 import { DocumentService } from './documentService.js';
+import { Exporter } from './exporter.js';
 import { JsonRepository } from './repository.js';
 
 export const LOOPBACK_HOST = '127.0.0.1';
@@ -51,10 +52,12 @@ export async function startLocalFrameServer(
   const repository = new JsonRepository(workspaceDirectory);
   const service = await DocumentService.open(repository);
   const assetStore = new AssetStore(workspaceDirectory);
+  const exporter = new Exporter(workspaceDirectory, assetStore);
   const sseClients = new SseClientRegistry();
   const app = createApp({
     service,
     assetStore,
+    exporter,
     sseClients,
     development: options.development ?? process.env.NODE_ENV !== 'production',
     editorOrigin: options.editorOrigin ?? 'http://127.0.0.1:5173',

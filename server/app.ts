@@ -1,19 +1,29 @@
+import { randomUUID } from 'node:crypto';
+
 import cors from 'cors';
 import express, { type ErrorRequestHandler, type RequestHandler } from 'express';
 import multer from 'multer';
+import sharp from 'sharp';
 import { z } from 'zod';
 
 import { CommandError } from '../src/model/reducer.js';
 import { LayoutError } from '../src/model/layout.js';
-import { sceneNodeSchema } from '../src/model/schema.js';
+import { assetMetadataSchema, sceneNodeSchema } from '../src/model/schema.js';
 import type { DocumentCommand } from '../src/model/types.js';
-import { AssetError, MAX_ASSET_BYTES, type AssetStore } from './assets.js';
+import { AssetError, MAX_ASSET_BYTES, sanitizeSvg, type AssetStore } from './assets.js';
 import {
   DocumentService,
   HistoryUnavailableError,
   RevisionConflictError,
   ServiceClosingError,
 } from './documentService.js';
+import {
+  createImportedAssetCommand,
+  FigmaImportError,
+  importFigmaRender,
+  ProprietaryFigmaFileError,
+} from './figma.js';
+import { ExportError, type Exporter } from './exporter.js';
 
 const nodePatchSchema = z.record(z.string(), z.unknown());
 
@@ -24,6 +34,12 @@ const atomicCommandSchema = z.discriminatedUnion('type', [
       pageId: z.string().min(1),
       node: sceneNodeSchema,
       index: z.number().int().nonnegative().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('registerAsset'),
+      asset: assetMetadataSchema,
     })
     .strict(),
   z
@@ -71,12 +87,33 @@ const historyRequestSchema = z
   .object({ expectedRevision: z.number().int().nonnegative() })
   .strict();
 
+const assetImportRequestSchema = z.object({
+  expectedRevision: z.coerce.number().int().nonnegative(),
+  pageId: z.string().min(1),
+}).strict();
+
+const figmaImportRequestSchema = z.object({
+  url: z.string().min(1).max(2048),
+  token: z.string().min(1).max(4096),
+  expectedRevision: z.number().int().nonnegative(),
+  pageId: z.string().min(1).optional(),
+}).strict();
+
+const exportRequestSchema = z.object({
+  expectedRevision: z.number().int().nonnegative(),
+  pageId: z.string().min(1),
+  nodeIds: z.array(z.string().min(1)).min(1).max(500).optional(),
+  format: z.enum(['svg', 'png', 'jpg']),
+}).strict();
+
 export interface CreateAppOptions {
   service: DocumentService;
   assetStore?: AssetStore;
   sseClients?: SseClientRegistry;
   development?: boolean;
   editorOrigin?: string;
+  figmaFetch?: typeof fetch;
+  exporter?: Exporter;
 }
 
 export class SseClientRegistry {
@@ -125,6 +162,24 @@ function isAllowedOrigin(request: express.Request, options: CreateAppOptions): b
   } catch {
     return false;
   }
+}
+
+function isLoopbackRequest(request: express.Request): boolean {
+  const address = request.socket.remoteAddress;
+  return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
+}
+
+function positiveDimension(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function importMimeType(file: Express.Multer.File): string {
+  const lowerName = file.originalname.toLowerCase();
+  if (lowerName.endsWith('.png')) return 'image/png';
+  if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) return 'image/jpeg';
+  if (lowerName.endsWith('.webp')) return 'image/webp';
+  if (lowerName.endsWith('.svg')) return 'image/svg+xml';
+  return file.mimetype;
 }
 
 export function createApp(options: CreateAppOptions): express.Express {
@@ -234,6 +289,99 @@ export function createApp(options: CreateAppOptions): express.Express {
       }),
     );
 
+    const importUpload = multer({
+      storage: multer.memoryStorage(),
+      limits: {
+        fileSize: MAX_ASSET_BYTES,
+        files: 1,
+        fields: 2,
+        parts: 4,
+      },
+    });
+
+    app.post(
+      '/api/import/assets',
+      importUpload.single('file'),
+      asyncRoute(async (request, response) => {
+        if (request.file === undefined) {
+          response.status(400).json({ error: 'ASSET_REQUIRED' });
+          return;
+        }
+        if (/\.(?:fig|jam|deck)$/i.test(request.file.originalname)) {
+          throw new ProprietaryFigmaFileError();
+        }
+        const input = assetImportRequestSchema.parse(request.body);
+        const mimeType = importMimeType(request.file);
+        const sanitizedSvg = mimeType === 'image/svg+xml'
+          ? sanitizeSvg(request.file.buffer.toString('utf8'))
+          : undefined;
+        let imageMetadata: sharp.Metadata;
+        try {
+          imageMetadata = await sharp(
+            sanitizedSvg === undefined ? request.file.buffer : Buffer.from(sanitizedSvg, 'utf8'),
+          ).metadata();
+        } catch {
+          throw new AssetError('INVALID_ASSET', '이미지 파일이 손상되었거나 올바르지 않습니다.');
+        }
+        const stored = await options.assetStore!.put(
+          request.file.buffer,
+          mimeType,
+        );
+        const asset = {
+          ...stored,
+          width: positiveDimension(imageMetadata.width, 100),
+          height: positiveDimension(imageMetadata.height, 100),
+        };
+        const lossWarnings = sanitizedSvg !== undefined &&
+          sanitizedSvg !== request.file.buffer.toString('utf8').trim()
+          ? ['SVG에서 실행 가능하거나 외부 참조된 콘텐츠를 제거했습니다.']
+          : [];
+        const provenance = {
+          source: 'local-asset' as const,
+          sourceName: request.file.originalname,
+          fetchedAt: new Date().toISOString(),
+          lossWarnings,
+        };
+        const nodeId = `import-${randomUUID()}`;
+        const result = await options.service.execute(
+          createImportedAssetCommand({
+            asset,
+            pageId: input.pageId,
+            nodeId,
+            name: request.file.originalname,
+            width: asset.width,
+            height: asset.height,
+            provenance,
+          }),
+          input.expectedRevision,
+        );
+        response.status(201).json({
+          ...result,
+          nodeId,
+          asset,
+          provenance,
+          lossWarnings: provenance.lossWarnings,
+        });
+      }),
+    );
+
+    app.post(
+      '/api/import/figma',
+      asyncRoute(async (request, response) => {
+        if (!isLoopbackRequest(request)) {
+          response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
+          return;
+        }
+        const input = figmaImportRequestSchema.parse(request.body);
+        const result = await importFigmaRender(input, {
+          assetStore: options.assetStore!,
+          service: options.service,
+          ...(options.figmaFetch === undefined ? {} : { fetch: options.figmaFetch }),
+        });
+        response.status(201).json(result);
+      }),
+    );
+
     app.get(
       '/api/assets/:assetId',
       asyncRoute(async (request, response) => {
@@ -248,6 +396,37 @@ export function createApp(options: CreateAppOptions): express.Express {
           'X-Content-Type-Options': 'nosniff',
         });
         response.send(asset.bytes);
+      }),
+    );
+  }
+
+  if (options.exporter !== undefined) {
+    app.post(
+      '/api/export',
+      asyncRoute(async (request, response) => {
+        const input = exportRequestSchema.parse(request.body);
+        const document = options.service.getDocumentAtRevision(input.expectedRevision);
+        const result = await options.exporter!.export(document, {
+          pageId: input.pageId,
+          ...(input.nodeIds === undefined ? {} : { nodeIds: input.nodeIds }),
+          format: input.format,
+        });
+        response.status(201).json(result);
+      }),
+    );
+
+    app.get(
+      '/api/exports/:exportId',
+      asyncRoute(async (request, response) => {
+        const exportId = request.params.exportId;
+        const stored = await options.exporter!.read(typeof exportId === 'string' ? exportId : '');
+        response.set({
+          'Cache-Control': 'private, no-store',
+          'Content-Disposition': `attachment; filename="LocalFrame-${stored.metadata.id}.${stored.metadata.format}"`,
+          'Content-Type': stored.metadata.mimeType,
+          'X-Content-Type-Options': 'nosniff',
+        });
+        response.send(stored.bytes);
       }),
     );
   }
@@ -290,6 +469,25 @@ export function createApp(options: CreateAppOptions): express.Express {
             ? 404
             : 415;
       response.status(status).json({ error: error.code, message: error.message });
+      return;
+    }
+    if (error instanceof ProprietaryFigmaFileError) {
+      response.status(error.status).json({ error: error.code, message: error.message });
+      return;
+    }
+    if (error instanceof FigmaImportError) {
+      if (error.retryAfter !== undefined) {
+        response.set('Retry-After', error.retryAfter);
+      }
+      response.status(error.status).json({
+        error: error.code,
+        message: error.message,
+        ...(error.retryAfter === undefined ? {} : { retryAfter: error.retryAfter }),
+      });
+      return;
+    }
+    if (error instanceof ExportError) {
+      response.status(error.status).json({ error: error.code, message: error.message });
       return;
     }
     if (error instanceof multer.MulterError) {

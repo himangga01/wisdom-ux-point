@@ -274,6 +274,20 @@ function applyReorder(
   changedNodeIds.add(node.id);
 }
 
+function applyRegisterAsset(
+  document: ProjectDocument,
+  command: Extract<AtomicDocumentCommand, { type: 'registerAsset' }>,
+): void {
+  const current = document.assets[command.asset.id];
+  if (current !== undefined && JSON.stringify(current) !== JSON.stringify(command.asset)) {
+    throw new CommandError(
+      'INVALID_COMMAND',
+      `Asset ${command.asset.id} is already registered with different metadata`,
+    );
+  }
+  document.assets[command.asset.id] = structuredClone(command.asset);
+}
+
 function applyAtomicCommand(
   document: ProjectDocument,
   command: AtomicDocumentCommand,
@@ -291,6 +305,9 @@ function applyAtomicCommand(
       break;
     case 'reorderNode':
       applyReorder(document, command, changedNodeIds);
+      break;
+    case 'registerAsset':
+      applyRegisterAsset(document, command);
       break;
     default:
       assertNever(command);

@@ -130,6 +130,11 @@ export class DocumentService {
     return cloneDocument(this.document);
   }
 
+  getDocumentAtRevision(expectedRevision: number): ProjectDocument {
+    this.assertRevision(expectedRevision);
+    return cloneDocument(this.document);
+  }
+
   canUndo(): boolean {
     return this.past.length > 0;
   }

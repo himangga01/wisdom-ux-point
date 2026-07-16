@@ -103,6 +103,8 @@ const svgTags = [
   'clipPath',
   'mask',
   'pattern',
+  'image',
+  'use',
 ];
 
 const svgAttributes = [
@@ -150,7 +152,19 @@ const svgAttributes = [
   'text-anchor',
   'dominant-baseline',
   'preserveAspectRatio',
+  'href',
+  'xlink:href',
+  'xmlns:xlink',
 ];
+
+function safeSvgReference(value: string): string | null {
+  const trimmed = value.trim();
+  if (/^#[A-Za-z_][A-Za-z0-9_.:-]*$/.test(trimmed)) return trimmed;
+  if (/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
+    return trimmed.replace(/\s+/g, '');
+  }
+  return null;
+}
 
 function canonicalizeCssValue(value: string): string | null {
   const withoutComments = value.replace(/\/\*[\s\S]*?\*\//g, '');
@@ -184,15 +198,16 @@ function canonicalizeCssValue(value: string): string | null {
   return canonical;
 }
 
-function sanitizeSvg(bytes: Buffer): Buffer {
-  const source = bytes
-    .toString('utf8')
+export function sanitizeSvg(source: string): string {
+  const clean = sanitizeHtml(
+    source
     .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
     .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '')
-    .replace(/<foreignObject\b[^>]*>[\s\S]*?<\/foreignObject\s*>/gi, '');
-  const clean = sanitizeHtml(source, {
+    .replace(/<foreignObject\b[^>]*>[\s\S]*?<\/foreignObject\s*>/gi, ''),
+    {
     allowedTags: svgTags,
     allowedAttributes: { '*': svgAttributes },
+    allowedSchemesByTag: { image: ['data'] },
     disallowedTagsMode: 'discard',
     parser: {
       lowerCaseAttributeNames: false,
@@ -210,6 +225,11 @@ function sanitizeSvg(bytes: Buffer): Buffer {
           if (lowerName.startsWith('on') || lowerName === 'style') {
             continue;
           }
+          if (lowerName === 'href' || lowerName === 'xlink:href') {
+            const safeReference = safeSvgReference(value);
+            if (safeReference !== null) safeAttributes[name] = safeReference;
+            continue;
+          }
           const canonicalValue = canonicalizeCssValue(value);
           if (canonicalValue === null) {
             continue;
@@ -219,12 +239,21 @@ function sanitizeSvg(bytes: Buffer): Buffer {
         return { tagName, attribs: safeAttributes };
       },
     },
-  }).trim();
+    exclusiveFilter: (frame) =>
+      (frame.tag === 'image' || frame.tag === 'use') &&
+      frame.attribs.href === undefined &&
+      frame.attribs['xlink:href'] === undefined,
+    },
+  ).trim();
 
   if (!/^<svg(?:\s|>)/i.test(clean)) {
     throw new AssetError('INVALID_ASSET', 'SVG content does not contain a safe root element');
   }
-  return Buffer.from(clean, 'utf8');
+  return clean;
+}
+
+function sanitizeSvgBytes(bytes: Buffer): Buffer {
+  return Buffer.from(sanitizeSvg(bytes.toString('utf8')), 'utf8');
 }
 
 function assertSupportedMimeType(mimeType: string): asserts mimeType is SupportedMimeType {
@@ -258,7 +287,7 @@ export class AssetStore {
       );
     }
 
-    const storedBytes = mimeType === 'image/svg+xml' ? sanitizeSvg(bytes) : bytes;
+    const storedBytes = mimeType === 'image/svg+xml' ? sanitizeSvgBytes(bytes) : bytes;
     const id = sha256(storedBytes);
     const extension = extensionByMimeType[mimeType];
     const fileName = `${id}.${extension}`;

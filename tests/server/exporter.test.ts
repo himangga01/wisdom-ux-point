@@ -1,0 +1,217 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import request from 'supertest';
+import sharp from 'sharp';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { createApp } from '../../server/app.js';
+import { AssetStore } from '../../server/assets.js';
+import { DocumentService } from '../../server/documentService.js';
+import { Exporter, serializeSvg } from '../../server/exporter.js';
+import { JsonRepository } from '../../server/repository.js';
+import { createDefaultDocument } from '../../src/model/factory.js';
+import type { ProjectDocument, RectNode, TextNode } from '../../src/model/types.js';
+
+const temporaryDirectories: string[] = [];
+
+async function temporaryDirectory(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), 'localframe-export-'));
+  temporaryDirectories.push(directory);
+  return directory;
+}
+
+afterEach(async () => {
+  await Promise.all(
+    temporaryDirectories.splice(0).map((directory) =>
+      rm(directory, { recursive: true, force: true }),
+    ),
+  );
+});
+
+function baseNode(id: string, parentId: string | null) {
+  return {
+    id,
+    name: id,
+    parentId,
+    children: [] as string[],
+    x: 0,
+    y: 0,
+    width: 100,
+    height: 40,
+    rotation: 0,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    fill: '#ffffff',
+    stroke: 'transparent',
+    strokeWidth: 0,
+    cornerRadius: 0,
+    horizontalSizing: 'fixed' as const,
+    verticalSizing: 'fixed' as const,
+  };
+}
+
+function exportFixture(): ProjectDocument {
+  const document = createDefaultDocument('Export fixture');
+  const frame = {
+    ...document.nodes['frame-product']!,
+    id: 'frame-1',
+    name: 'Frame',
+    children: ['rect-1', 'text-1'],
+    width: 390,
+    height: 844,
+  };
+  const rect: RectNode = {
+    ...baseNode('rect-1', frame.id),
+    type: 'rect',
+    x: 24,
+    y: 32,
+    width: 120,
+    height: 72,
+    cornerRadius: 12,
+    fill: '#7c5cff',
+  };
+  const text: TextNode = {
+    ...baseNode('text-1', frame.id),
+    type: 'text',
+    x: 24,
+    y: 120,
+    width: 200,
+    height: 48,
+    fill: '#111827',
+    text: '<Export & safe>',
+    fontFamily: 'Inter',
+    fontSize: 18,
+    fontWeight: 600,
+    lineHeight: 24,
+    textAlign: 'left',
+  };
+  document.pages['page-product']!.rootIds = [frame.id];
+  document.nodes = {
+    [frame.id]: frame,
+    [rect.id]: rect,
+    [text.id]: text,
+    'frame-complete': document.nodes['frame-complete']!,
+  };
+  return document;
+}
+
+describe('serializeSvg', () => {
+  it('serializes canonical geometry without editor overlays', () => {
+    const svg = serializeSvg(exportFixture(), { pageId: 'page-product' });
+
+    expect(svg).toContain('viewBox="0 0 390 844"');
+    expect(svg).toContain('data-node-id="frame-1"');
+    expect(svg).toContain('&lt;Export &amp; safe&gt;');
+    expect(svg).not.toContain('selection-handle');
+  });
+
+  it('does not emit remote paint values from the canonical model', () => {
+    const document = exportFixture();
+    document.nodes['rect-1']!.fill = 'url(https://evil.test/paint.svg)';
+
+    const svg = serializeSvg(document, { pageId: 'page-product' });
+
+    expect(svg).not.toMatch(/https:|evil\.test/);
+    expect(svg).toContain('fill="none"');
+  });
+});
+
+describe('Exporter', () => {
+  it.each(['svg', 'png', 'jpg'] as const)('stores a bounded opaque %s export', async (format) => {
+    const workspace = await temporaryDirectory();
+    const assetStore = new AssetStore(workspace);
+    const exporter = new Exporter(workspace, assetStore);
+
+    const result = await exporter.export(exportFixture(), {
+      pageId: 'page-product',
+      format,
+    });
+
+    expect(result).toMatchObject({
+      id: expect.stringMatching(/^[a-f0-9]{32}$/),
+      format,
+      relativePath: expect.stringMatching(new RegExp(`^exports/[a-f0-9]{32}\\.${format}$`)),
+      url: expect.stringMatching(/^\/api\/exports\/[a-f0-9]{32}$/),
+      lossWarnings: [],
+    });
+    const stored = await exporter.read(result.id);
+    expect(stored.bytes.length).toBeGreaterThan(20);
+    expect(await readFile(join(workspace, result.relativePath))).toEqual(stored.bytes);
+    if (format === 'png') expect(stored.bytes.subarray(1, 4).toString('ascii')).toBe('PNG');
+    if (format === 'jpg') expect(stored.bytes.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+  });
+
+  it('inlines registered assets into SVG instead of exporting service URLs', async () => {
+    const workspace = await temporaryDirectory();
+    const assetStore = new AssetStore(workspace);
+    const bytes = await sharp({
+      create: { width: 2, height: 2, channels: 4, background: '#ff0000' },
+    }).png().toBuffer();
+    const asset = await assetStore.put(bytes, 'image/png');
+    const document = exportFixture();
+    document.assets[asset.id] = asset;
+    document.nodes['image-1'] = {
+      ...baseNode('image-1', 'frame-1'),
+      type: 'image',
+      x: 200,
+      y: 32,
+      assetId: asset.id,
+      fit: 'fit',
+    };
+    document.nodes['frame-1']!.children.push('image-1');
+    const exporter = new Exporter(workspace, assetStore);
+
+    const result = await exporter.export(document, { pageId: 'page-product', format: 'svg' });
+    const svg = (await exporter.read(result.id)).bytes.toString('utf8');
+
+    expect(svg).toContain('href="data:image/png;base64,');
+    expect(svg).not.toContain('/api/assets/');
+  });
+
+  it('rejects traversal-like export IDs before reading the filesystem', async () => {
+    const workspace = await temporaryDirectory();
+    const exporter = new Exporter(workspace, new AssetStore(workspace));
+
+    await expect(exporter.read('../document')).rejects.toMatchObject({
+      code: 'EXPORT_NOT_FOUND',
+    });
+  });
+});
+
+describe('export API', () => {
+  it('honors the canonical revision and serves downloads by opaque ID', async () => {
+    const workspace = await temporaryDirectory();
+    const service = new DocumentService(new JsonRepository(workspace), exportFixture());
+    const assetStore = new AssetStore(workspace);
+    const app = createApp({
+      service,
+      assetStore,
+      exporter: new Exporter(workspace, assetStore),
+    });
+
+    const stale = await request(app).post('/api/export').send({
+      expectedRevision: 4,
+      pageId: 'page-product',
+      format: 'svg',
+    });
+    expect(stale.status).toBe(409);
+    expect(stale.body).toMatchObject({ error: 'REVISION_CONFLICT', currentRevision: 0 });
+
+    const created = await request(app).post('/api/export').send({
+      expectedRevision: 0,
+      pageId: 'page-product',
+      format: 'svg',
+    });
+    expect(created.status).toBe(201);
+    const download = await request(app).get(created.body.url);
+    expect(download.status).toBe(200);
+    expect(download.headers['content-type']).toMatch(/^image\/svg\+xml/);
+    expect(download.headers['content-disposition']).toMatch(/attachment/);
+    expect(Buffer.from(download.body as Uint8Array).toString('utf8')).toContain(
+      'data-node-id="frame-1"',
+    );
+  });
+});

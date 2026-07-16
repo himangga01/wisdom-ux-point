@@ -1,4 +1,10 @@
-import type { DocumentCommand, ProjectDocument } from '../model/types.js';
+import type {
+  AssetMetadata,
+  DocumentCommand,
+  ImportProvenance,
+  ProjectDocument,
+} from '../model/types.js';
+import type { ExportFormat, ExportResult } from './export.js';
 
 export interface RevisionEvent {
   revision: number;
@@ -9,11 +15,31 @@ export interface MutationResult extends RevisionEvent {
   document: ProjectDocument;
 }
 
+export interface ImportResult extends MutationResult {
+  nodeId: string;
+  asset: AssetMetadata;
+  provenance: ImportProvenance;
+  lossWarnings: string[];
+}
+
 export interface ApiClient {
   getDocument(): Promise<ProjectDocument>;
   execute(command: DocumentCommand, expectedRevision: number): Promise<MutationResult>;
   undo(expectedRevision: number): Promise<MutationResult>;
   redo(expectedRevision: number): Promise<MutationResult>;
+  importAsset(file: File, expectedRevision: number, pageId: string): Promise<ImportResult>;
+  importFigma(input: {
+    url: string;
+    token: string;
+    expectedRevision: number;
+    pageId: string;
+  }): Promise<ImportResult>;
+  exportDocument(input: {
+    expectedRevision: number;
+    pageId: string;
+    nodeIds?: string[];
+    format: ExportFormat;
+  }): Promise<ExportResult>;
   subscribeRevisions(listener: (event: RevisionEvent) => void): () => void;
 }
 
@@ -63,6 +89,39 @@ export class HttpApiClient implements ApiClient {
     return this.post('/api/history/redo', { expectedRevision });
   }
 
+  async importAsset(
+    file: File,
+    expectedRevision: number,
+    pageId: string,
+  ): Promise<ImportResult> {
+    const body = new FormData();
+    body.append('expectedRevision', String(expectedRevision));
+    body.append('pageId', pageId);
+    body.append('file', file, file.name);
+    return readJson<ImportResult>(await fetch(`${this.baseUrl}/api/import/assets`, {
+      method: 'POST',
+      body,
+    }));
+  }
+
+  async importFigma(input: {
+    url: string;
+    token: string;
+    expectedRevision: number;
+    pageId: string;
+  }): Promise<ImportResult> {
+    return this.post('/api/import/figma', input);
+  }
+
+  async exportDocument(input: {
+    expectedRevision: number;
+    pageId: string;
+    nodeIds?: string[];
+    format: ExportFormat;
+  }): Promise<ExportResult> {
+    return this.post('/api/export', input);
+  }
+
   subscribeRevisions(listener: (event: RevisionEvent) => void): () => void {
     const source = new EventSource(`${this.baseUrl}/api/events`);
     const handleRevision = (event: MessageEvent<string>): void => {
@@ -83,12 +142,12 @@ export class HttpApiClient implements ApiClient {
     return () => source.close();
   }
 
-  private async post(path: string, body: unknown): Promise<MutationResult> {
+  private async post<T>(path: string, body: unknown): Promise<T> {
     const response = await fetch(`${this.baseUrl}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    return readJson<MutationResult>(response);
+    return readJson<T>(response);
   }
 }

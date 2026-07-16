@@ -1,4 +1,5 @@
 import { useEditorStore } from './store.js';
+import { exportFormatLabel, type ExportFormat } from './export.js';
 
 interface ToolbarProps {
   revision: number;
@@ -6,9 +7,19 @@ interface ToolbarProps {
   onUndo(): void;
   onRedo(): void;
   onOpenPreview(): void;
+  onOpenImport(): void;
+  onExport(format: ExportFormat): void;
 }
 
-export function Toolbar({ revision, mutationDisabled, onUndo, onRedo, onOpenPreview }: ToolbarProps) {
+export function Toolbar({
+  revision,
+  mutationDisabled,
+  onUndo,
+  onRedo,
+  onOpenPreview,
+  onOpenImport,
+  onExport,
+}: ToolbarProps) {
   const activeTool = useEditorStore((state) => state.activeTool);
   const setActiveTool = useEditorStore((state) => state.setActiveTool);
   const viewport = useEditorStore((state) => state.viewport);
@@ -44,6 +55,20 @@ export function Toolbar({ revision, mutationDisabled, onUndo, onRedo, onOpenPrev
         </button>
       </div>
       <div className="toolbar-spacer" />
+      <div className="toolbar-group interchange-controls" aria-label="가져오기와 내보내기">
+        <button type="button" disabled={mutationDisabled} onClick={onOpenImport}>가져오기</button>
+        {(['svg', 'png', 'jpg'] as const).map((format) => (
+          <button
+            key={format}
+            type="button"
+            disabled={mutationDisabled}
+            aria-label={`${exportFormatLabel[format]} 내보내기`}
+            onClick={() => onExport(format)}
+          >
+            {exportFormatLabel[format]}
+          </button>
+        ))}
+      </div>
       <div className="toolbar-group preview-control">
         <button type="button" aria-label="프로토타입 미리보기" onClick={onOpenPreview}>
           <span aria-hidden="true">▶</span> 미리보기

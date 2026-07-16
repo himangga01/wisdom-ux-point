@@ -35,6 +35,17 @@ export type PrototypeInteraction =
       action: 'back';
     };
 
+export interface ImportProvenance {
+  source: 'local-asset' | 'figma-rest-render';
+  sourceName?: string;
+  sourceUrl?: string;
+  fileKey?: string;
+  nodeId?: string;
+  version?: string;
+  fetchedAt: string;
+  lossWarnings: string[];
+}
+
 export interface BaseNode {
   id: string;
   type: NodeType;
@@ -56,6 +67,7 @@ export interface BaseNode {
   horizontalSizing: SizingMode;
   verticalSizing: SizingMode;
   prototypeInteraction?: PrototypeInteraction | null;
+  provenance?: ImportProvenance;
 }
 
 export interface FrameNode extends BaseNode {
@@ -186,7 +198,7 @@ export interface ProjectDocument {
 }
 
 export type NodePatch = Partial<
-  Omit<BaseNode, 'id' | 'type' | 'parentId' | 'children'> & {
+  Omit<BaseNode, 'id' | 'type' | 'parentId' | 'children' | 'provenance'> & {
     autoLayout: AutoLayout | null;
     clipContent: boolean;
     text: string;
@@ -229,11 +241,17 @@ export interface ReorderNodeCommand {
   index: number;
 }
 
+export interface RegisterAssetCommand {
+  type: 'registerAsset';
+  asset: AssetMetadata;
+}
+
 export type AtomicDocumentCommand =
   | CreateNodeCommand
   | UpdateNodeCommand
   | DeleteNodeCommand
-  | ReorderNodeCommand;
+  | ReorderNodeCommand
+  | RegisterAssetCommand;
 
 export interface BatchCommand {
   type: 'batch';
