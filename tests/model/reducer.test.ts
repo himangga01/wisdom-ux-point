@@ -94,6 +94,91 @@ function updateNode(nodeId: string, patch: UpdateNodeCommand['patch']): UpdateNo
 }
 
 describe('applyCommand', () => {
+  it('creates, renames, selects a flow start, and deletes pages through canonical commands', () => {
+    const document = createDefaultDocument('Page commands');
+
+    const created = applyCommand(document, {
+      type: 'createPage',
+      page: { id: 'page-new', name: '새 페이지', rootIds: [] },
+    }).document;
+    expect(created.pageOrder).toEqual(['page-product', 'page-complete', 'page-new']);
+
+    const renamed = applyCommand(created, {
+      type: 'updatePage',
+      pageId: 'page-new',
+      patch: { name: '결제 완료', flowStart: true },
+    }).document;
+    expect(renamed.pages['page-new']).toMatchObject({ name: '결제 완료', flowStart: true });
+    expect(renamed.pages['page-product']?.flowStart).toBe(false);
+
+    const deleted = applyCommand(renamed, { type: 'deletePage', pageId: 'page-new' }).document;
+    expect(deleted.pages['page-new']).toBeUndefined();
+    expect(deleted.pageOrder).not.toContain('page-new');
+    expect(deleted.revision).toBe(3);
+  });
+
+  it('deletes page descendants and clears prototype links while preserving another page', () => {
+    const document = createDefaultDocument('Page deletion');
+    document.nodes['frame-product']!.prototypeInteraction = {
+      trigger: 'click',
+      action: 'navigate',
+      destinationPageId: 'page-complete',
+    };
+
+    const result = applyCommand(document, { type: 'deletePage', pageId: 'page-complete' });
+
+    expect(result.document.nodes['frame-complete']).toBeUndefined();
+    expect(result.document.nodes['frame-product']?.prototypeInteraction).toBeNull();
+    expect(result.changedNodeIds).toEqual(expect.arrayContaining(['frame-complete', 'frame-product']));
+  });
+
+  it('never deletes the final page and rejects pages with preattached roots', () => {
+    const document = createDefaultDocument('Last page');
+    const onePage = applyCommand(document, { type: 'deletePage', pageId: 'page-complete' }).document;
+
+    expect(() => applyCommand(onePage, { type: 'deletePage', pageId: 'page-product' }))
+      .toThrow(/last page|마지막/i);
+    expect(() => applyCommand(document, {
+      type: 'createPage',
+      page: { id: 'page-bad', name: 'Bad', rootIds: ['frame-product'] },
+    })).toThrow(/empty|root/i);
+  });
+
+  it('reparents a node without changing its page and rejects non-container parents', () => {
+    const document = createDefaultDocument('Reparent');
+    const withNodes = applyCommand(document, {
+      type: 'batch',
+      operations: [
+        createRect('root-rect', null),
+        createRect('leaf-parent', null),
+      ],
+    }).document;
+
+    const nested = applyCommand(withNodes, {
+      type: 'reparentNode',
+      nodeId: 'root-rect',
+      pageId: 'page-product',
+      parentId: 'frame-product',
+      index: 0,
+    }).document;
+    expect(nested.nodes['root-rect']?.parentId).toBe('frame-product');
+    expect(() => applyCommand(nested, {
+      type: 'reparentNode',
+      nodeId: 'root-rect',
+      pageId: 'page-product',
+      parentId: 'leaf-parent',
+      index: 0,
+    })).toThrow(/container|parent/i);
+
+    expect(() => applyCommand(nested, {
+      type: 'reparentNode',
+      nodeId: 'root-rect',
+      pageId: 'page-complete',
+      parentId: null,
+      index: 0,
+    })).toThrow(/does not belong|page/i);
+  });
+
   it('applies a batch as one revision and reports changed nodes', () => {
     const document = createDefaultDocument('Reducer fixture');
 

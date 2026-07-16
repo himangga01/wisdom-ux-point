@@ -13,10 +13,12 @@ export function NumberField({
   label,
   value,
   onChange,
+  disabled = false,
 }: {
   label: string;
   value: string;
   onChange(value: string): void;
+  disabled?: boolean;
 }) {
   return (
     <Field label={label}>
@@ -24,6 +26,7 @@ export function NumberField({
         aria-label={label}
         inputMode="decimal"
         value={value}
+        disabled={disabled}
         onChange={(event) => onChange(event.target.value)}
       />
     </Field>

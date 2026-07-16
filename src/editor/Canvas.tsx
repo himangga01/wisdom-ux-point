@@ -2,6 +2,7 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
@@ -42,9 +43,21 @@ interface Point {
 type Gesture =
   | {
       kind: 'drag';
-      nodeId: string;
+      nodeIds: string[];
       start: Point;
-      origin: TransformPreview;
+      origins: TransformPreview[];
+      zoom: number;
+      pointerId: number;
+      capturedRevision: number;
+      captureTarget: SVGSVGElement | null;
+    }
+  | {
+      kind: 'create';
+      tool: 'frame' | 'rect' | 'ellipse' | 'text';
+      pageId: string;
+      parentId: string | null;
+      start: Point;
+      current: Point;
       zoom: number;
       pointerId: number;
       capturedRevision: number;
@@ -82,11 +95,11 @@ function previewFor(node: SceneNode): TransformPreview {
 function worldGeometry(
   document: ProjectDocument,
   nodeId: string,
-  preview: TransformPreview | null,
+  previews: TransformPreview[],
 ): SelectionGeometry | null {
   const node = document.nodes[nodeId];
   if (node === undefined) return null;
-  const geometry = preview?.nodeId === nodeId ? preview : node;
+  const geometry = previews.find((candidate) => candidate.nodeId === nodeId) ?? node;
   let x = geometry.x;
   let y = geometry.y;
   let parentId = node.parentId;
@@ -95,11 +108,113 @@ function worldGeometry(
     visited.add(parentId);
     const parent = document.nodes[parentId];
     if (parent === undefined) break;
-    x += parent.x;
-    y += parent.y;
+    const parentPreview = previews.find((candidate) => candidate.nodeId === parent.id);
+    x += parentPreview?.x ?? parent.x;
+    y += parentPreview?.y ?? parent.y;
     parentId = parent.parentId;
   }
   return { x, y, width: geometry.width, height: geometry.height };
+}
+
+function groupGeometry(
+  document: ProjectDocument,
+  nodeIds: string[],
+  previews: TransformPreview[],
+): SelectionGeometry | null {
+  const geometries = nodeIds.flatMap((nodeId) => {
+    const geometry = worldGeometry(document, nodeId, previews);
+    return geometry === null ? [] : [geometry];
+  });
+  if (geometries.length === 0) return null;
+  const left = Math.min(...geometries.map((geometry) => geometry.x));
+  const top = Math.min(...geometries.map((geometry) => geometry.y));
+  const right = Math.max(...geometries.map((geometry) => geometry.x + geometry.width));
+  const bottom = Math.max(...geometries.map((geometry) => geometry.y + geometry.height));
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+function isAutoLayoutChild(document: ProjectDocument, node: SceneNode): boolean {
+  if (node.parentId === null) return false;
+  const parent = document.nodes[node.parentId];
+  return (parent?.type === 'frame' || parent?.type === 'component') && parent.autoLayout !== null;
+}
+
+function isContainer(node: SceneNode | undefined): boolean {
+  return node?.type === 'frame' || node?.type === 'component';
+}
+
+function topLevelSelection(document: ProjectDocument, nodeIds: string[]): string[] {
+  const selected = new Set(nodeIds);
+  return nodeIds.filter((nodeId) => {
+    let parentId = document.nodes[nodeId]?.parentId ?? null;
+    while (parentId !== null) {
+      if (selected.has(parentId)) return false;
+      parentId = document.nodes[parentId]?.parentId ?? null;
+    }
+    return true;
+  });
+}
+
+function parentWorldOffset(document: ProjectDocument, parentId: string | null): Point {
+  let x = 0;
+  let y = 0;
+  let currentId = parentId;
+  const visited = new Set<string>();
+  while (currentId !== null && !visited.has(currentId)) {
+    visited.add(currentId);
+    const node = document.nodes[currentId];
+    if (node === undefined) break;
+    x += node.x;
+    y += node.y;
+    currentId = node.parentId;
+  }
+  return { x, y };
+}
+
+let createdNodeSequence = 0;
+
+function createNodeForTool(
+  tool: 'frame' | 'rect' | 'ellipse' | 'text',
+  parentId: string | null,
+  geometry: SelectionGeometry,
+): SceneNode {
+  createdNodeSequence += 1;
+  const id = `local-${tool}-${Date.now().toString(36)}-${createdNodeSequence.toString(36)}`;
+  const base = {
+    id,
+    type: tool,
+    name: tool === 'frame' ? 'Frame' : tool === 'rect' ? 'Rectangle' : tool === 'ellipse' ? 'Ellipse' : 'Text',
+    parentId,
+    children: [] as string[],
+    x: geometry.x,
+    y: geometry.y,
+    width: geometry.width,
+    height: geometry.height,
+    rotation: 0,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    fill: tool === 'text' ? '#1f2937' : tool === 'frame' ? '#ffffff' : '#7c5cff',
+    stroke: tool === 'frame' ? '#d7d9e0' : '',
+    strokeWidth: tool === 'frame' ? 1 : 0,
+    cornerRadius: tool === 'frame' || tool === 'rect' ? 8 : 0,
+    horizontalSizing: 'fixed' as const,
+    verticalSizing: 'fixed' as const,
+  };
+  if (tool === 'frame') return { ...base, type: 'frame', autoLayout: null, clipContent: true };
+  if (tool === 'text') {
+    return {
+      ...base,
+      type: 'text',
+      text: '텍스트',
+      fontFamily: 'Inter, Pretendard, sans-serif',
+      fontSize: 16,
+      fontWeight: 400,
+      lineHeight: 24,
+      textAlign: 'left',
+    };
+  }
+  return tool === 'ellipse' ? { ...base, type: 'ellipse' } : { ...base, type: 'rect' };
 }
 
 function resizedPreview(
@@ -179,12 +294,17 @@ export function Canvas({
   const activeTool = useEditorStore((state) => state.activeTool);
   const viewport = useEditorStore((state) => state.viewport);
   const transformPreview = useEditorStore((state) => state.transformPreview);
+  const transformPreviews = useEditorStore((state) => state.transformPreviews);
+  const fitRequest = useEditorStore((state) => state.fitRequest);
   const setSelectedIds = useEditorStore((state) => state.setSelectedIds);
   const setViewport = useEditorStore((state) => state.setViewport);
   const setTransformPreview = useEditorStore((state) => state.setTransformPreview);
+  const setTransformPreviews = useEditorStore((state) => state.setTransformPreviews);
+  const setActiveTool = useEditorStore((state) => state.setActiveTool);
   const gesture = useRef<Gesture | null>(null);
   const canvasRef = useRef<SVGSVGElement>(null);
   const spacePressed = useRef(false);
+  const [creationPreview, setCreationPreview] = useState<SelectionGeometry | null>(null);
 
   const page = document.pages[pageId];
   const roots = useMemo(
@@ -195,11 +315,43 @@ export function Canvas({
   const selectedNode = selectedId !== undefined && isNodeEffectivelyInteractive(document, selectedId)
     ? document.nodes[selectedId]
     : undefined;
-  const hasUnsupportedRotation = selectedNode !== undefined &&
-    hasRotatedCoordinateSystem(document, selectedNode.id);
-  const selectionGeometry = selectedNode === undefined || hasUnsupportedRotation
+  const selectedNodes = selectedIds.flatMap((nodeId) => {
+    const node = document.nodes[nodeId];
+    return node === undefined || !isNodeEffectivelyInteractive(document, nodeId) ? [] : [node];
+  });
+  const transformNodeIds = topLevelSelection(document, selectedNodes.map((node) => node.id));
+  const transformNodes = transformNodeIds.flatMap((nodeId) => {
+    const node = document.nodes[nodeId];
+    return node === undefined ? [] : [node];
+  });
+  const hasUnsupportedRotation = transformNodes.some((node) =>
+    hasRotatedCoordinateSystem(document, node.id));
+  const hasAutoLayoutSelection = transformNodes.some((node) => isAutoLayoutChild(document, node));
+  const selectionGeometry = hasUnsupportedRotation
     ? null
-    : worldGeometry(document, selectedNode.id, transformPreview);
+    : groupGeometry(document, transformNodeIds, transformPreviews);
+
+  useEffect(() => {
+    if (fitRequest === 0 || selectionGeometry === null) return;
+    const bounds = canvasRef.current?.getBoundingClientRect();
+    const width = bounds?.width && bounds.width > 0 ? bounds.width : 800;
+    const height = bounds?.height && bounds.height > 0 ? bounds.height : 600;
+    const padding = 64;
+    const zoom = Math.min(
+      8,
+      Math.max(0.1, Math.min(
+        (width - padding * 2) / Math.max(1, selectionGeometry.width),
+        (height - padding * 2) / Math.max(1, selectionGeometry.height),
+      )),
+    );
+    setViewport({
+      x: width / 2 - (selectionGeometry.x + selectionGeometry.width / 2) * zoom,
+      y: height / 2 - (selectionGeometry.y + selectionGeometry.height / 2) * zoom,
+      zoom,
+    });
+  // A monotonically increasing request deliberately triggers this calculation.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fitRequest]);
 
   useEffect(() => {
     const keyDown = (event: KeyboardEvent): void => {
@@ -226,6 +378,7 @@ export function Canvas({
     gesture.current = null;
     if (current !== null) releasePointer(current);
     useEditorStore.getState().setTransformPreview(null);
+    setCreationPreview(null);
   }, []);
 
   useEffect(() => {
@@ -235,11 +388,59 @@ export function Canvas({
     if (validSelection.length !== selectedIds.length) setSelectedIds(validSelection);
   }, [document, selectedIds, setSelectedIds]);
 
+  const canvasPoint = (event: ReactPointerEvent<SVGElement>): Point => {
+    const bounds = canvasRef.current?.getBoundingClientRect();
+    return {
+      x: (event.clientX - (bounds?.left ?? 0) - viewport.x) / viewport.zoom,
+      y: (event.clientY - (bounds?.top ?? 0) - viewport.y) / viewport.zoom,
+    };
+  };
+
+  const beginCreation = (
+    event: ReactPointerEvent<SVGElement>,
+    targetNodeId?: string,
+  ): void => {
+    if (
+      activeTool !== 'frame' && activeTool !== 'rect' &&
+      activeTool !== 'ellipse' && activeTool !== 'text'
+    ) return;
+    if (event.button !== 0 || mutationDisabled || gesture.current !== null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const target = targetNodeId === undefined ? undefined : document.nodes[targetNodeId];
+    const parentId = isContainer(target)
+      ? target!.id
+      : isContainer(target?.parentId === null || target?.parentId === undefined
+        ? undefined
+        : document.nodes[target.parentId])
+        ? target!.parentId
+        : null;
+    const start = canvasPoint(event);
+    const captureTarget = capturePointer(event.currentTarget, event.pointerId);
+    gesture.current = {
+      kind: 'create',
+      tool: activeTool,
+      pageId,
+      parentId,
+      start,
+      current: start,
+      zoom: viewport.zoom,
+      pointerId: event.pointerId,
+      capturedRevision: document.revision,
+      captureTarget,
+    };
+    setCreationPreview({ x: start.x, y: start.y, width: 0, height: 0 });
+  };
+
   const beginNodeGesture = (
     nodeId: string,
     event: ReactPointerEvent<SVGGElement>,
   ): void => {
     if (gesture.current !== null) return;
+    if (activeTool !== 'select' && activeTool !== 'hand') {
+      beginCreation(event, nodeId);
+      return;
+    }
     if (event.button !== 0 || activeTool === 'hand' || spacePressed.current) return;
     event.stopPropagation();
     const node = document.nodes[nodeId];
@@ -253,18 +454,29 @@ export function Canvas({
       return;
     }
 
-    setSelectedIds([nodeId]);
+    const nextSelection = isSelected && selectedIds.length > 1 ? selectedIds : [nodeId];
+    const movingIds = topLevelSelection(document, nextSelection);
+    setSelectedIds(nextSelection);
     canvasRef.current?.focus();
     if (mutationDisabled) return;
-    if (hasRotatedCoordinateSystem(document, nodeId)) return;
-    const origin = previewFor(node);
-    setTransformPreview(origin);
+    const movingNodes = movingIds.flatMap((movingId) => {
+      const movingNode = document.nodes[movingId];
+      return movingNode === undefined ? [] : [movingNode];
+    });
+    if (
+      movingNodes.some((movingNode) =>
+        !isNodeEffectivelyInteractive(document, movingNode.id) ||
+        hasRotatedCoordinateSystem(document, movingNode.id) ||
+        isAutoLayoutChild(document, movingNode))
+    ) return;
+    const origins = movingNodes.map(previewFor);
+    setTransformPreviews(origins);
     const captureTarget = capturePointer(event.currentTarget, event.pointerId);
     gesture.current = {
       kind: 'drag',
-      nodeId,
+      nodeIds: movingIds,
       start: { x: event.clientX, y: event.clientY },
-      origin,
+      origins,
       zoom: viewport.zoom,
       pointerId: event.pointerId,
       capturedRevision: document.revision,
@@ -299,6 +511,15 @@ export function Canvas({
 
   const handlePointerDown = (event: ReactPointerEvent<SVGSVGElement>): void => {
     if (gesture.current !== null) return;
+    if (
+      event.button === 0 &&
+      activeTool !== 'select' &&
+      activeTool !== 'hand' &&
+      isCanvasBackground(event.target, event.currentTarget)
+    ) {
+      beginCreation(event);
+      return;
+    }
     const shouldPan = event.button === 1 || (
       event.button === 0 && (activeTool === 'hand' || spacePressed.current)
     );
@@ -332,14 +553,25 @@ export function Canvas({
       });
       return;
     }
+    if (current.kind === 'create') {
+      const point = canvasPoint(event);
+      current.current = point;
+      setCreationPreview({
+        x: Math.min(current.start.x, point.x),
+        y: Math.min(current.start.y, point.y),
+        width: Math.abs(point.x - current.start.x),
+        height: Math.abs(point.y - current.start.y),
+      });
+      return;
+    }
     const worldDx = dx / current.zoom;
     const worldDy = dy / current.zoom;
     if (current.kind === 'drag') {
-      setTransformPreview({
-        ...current.origin,
-        x: current.origin.x + worldDx,
-        y: current.origin.y + worldDy,
-      });
+      setTransformPreviews(current.origins.map((origin) => ({
+        ...origin,
+        x: origin.x + worldDx,
+        y: origin.y + worldDy,
+      })));
       return;
     }
     setTransformPreview(resizedPreview(current.origin, current.handle, worldDx, worldDy));
@@ -351,15 +583,67 @@ export function Canvas({
     gesture.current = null;
     releasePointer(current);
     if (current.kind === 'pan') return;
-    const preview = useEditorStore.getState().transformPreview;
-    setTransformPreview(null);
-    if (preview === null || !hasTransformChanged(current.origin, preview)) return;
-    const patch = current.kind === 'drag'
-      ? { x: preview.x, y: preview.y }
-      : { x: preview.x, y: preview.y, width: preview.width, height: preview.height };
-    const command: DocumentCommand = {
-      type: 'updateNode', nodeId: current.nodeId, patch,
-    };
+    if (current.kind === 'create') {
+      const draggedWidth = Math.abs(current.current.x - current.start.x);
+      const draggedHeight = Math.abs(current.current.y - current.start.y);
+      const wasDragged = draggedWidth >= 3 || draggedHeight >= 3;
+      const defaults = current.tool === 'frame'
+        ? { width: 320, height: 240 }
+        : current.tool === 'text'
+          ? { width: 160, height: 32 }
+          : { width: 120, height: 80 };
+      const worldGeometry = wasDragged
+        ? {
+            x: Math.min(current.start.x, current.current.x),
+            y: Math.min(current.start.y, current.current.y),
+            width: Math.max(1, draggedWidth),
+            height: Math.max(1, draggedHeight),
+          }
+        : { x: current.start.x, y: current.start.y, ...defaults };
+      const parentOffset = parentWorldOffset(document, current.parentId);
+      const node = createNodeForTool(current.tool, current.parentId, {
+        ...worldGeometry,
+        x: worldGeometry.x - parentOffset.x,
+        y: worldGeometry.y - parentOffset.y,
+      });
+      setCreationPreview(null);
+      setSelectedIds([node.id]);
+      setActiveTool('select');
+      const command: DocumentCommand = {
+        type: 'createNode',
+        pageId: current.pageId,
+        node,
+      };
+      if (executeCommand !== undefined) {
+        executeCommand(command, current.capturedRevision);
+      } else {
+        void api.execute(command, current.capturedRevision).catch(onMutationError);
+      }
+      return;
+    }
+    const previews = useEditorStore.getState().transformPreviews;
+    setTransformPreviews([]);
+    let command: DocumentCommand;
+    if (current.kind === 'drag') {
+      const operations = current.origins.flatMap((origin) => {
+        const preview = previews.find((candidate) => candidate.nodeId === origin.nodeId);
+        return preview === undefined || !hasTransformChanged(origin, preview) ? [] : [{
+          type: 'updateNode' as const,
+          nodeId: origin.nodeId,
+          patch: { x: preview.x, y: preview.y },
+        }];
+      });
+      if (operations.length === 0) return;
+      command = operations.length === 1 ? operations[0]! : { type: 'batch', operations };
+    } else {
+      const preview = previews.find((candidate) => candidate.nodeId === current.nodeId);
+      if (preview === undefined || !hasTransformChanged(current.origin, preview)) return;
+      command = {
+        type: 'updateNode',
+        nodeId: current.nodeId,
+        patch: { x: preview.x, y: preview.y, width: preview.width, height: preview.height },
+      };
+    }
     if (executeCommand !== undefined) {
       executeCommand(command, current.capturedRevision);
     } else {
@@ -377,26 +661,103 @@ export function Canvas({
     const offset = offsets[event.key];
     if (
       offset === undefined ||
-      selectedNode === undefined ||
+      transformNodes.length === 0 ||
       hasUnsupportedRotation ||
+      hasAutoLayoutSelection ||
       mutationDisabled ||
       gesture.current !== null
     ) return;
     event.preventDefault();
     const multiplier = event.shiftKey ? 10 : 1;
-    const command: DocumentCommand = {
-      type: 'updateNode',
-      nodeId: selectedNode.id,
+    const operations = transformNodes.map((node) => ({
+      type: 'updateNode' as const,
+      nodeId: node.id,
       patch: {
-        x: selectedNode.x + offset.x * multiplier,
-        y: selectedNode.y + offset.y * multiplier,
+        x: node.x + offset.x * multiplier,
+        y: node.y + offset.y * multiplier,
       },
-    };
+    }));
+    const command: DocumentCommand = operations.length === 1
+      ? operations[0]!
+      : { type: 'batch', operations };
     if (executeCommand !== undefined) {
       executeCommand(command, document.revision);
     } else {
       void api.execute(command, document.revision).catch(onMutationError);
     }
+  };
+
+  const deleteSelection = (event: ReactKeyboardEvent<SVGSVGElement>): void => {
+    if (
+      (event.key !== 'Delete' && event.key !== 'Backspace') ||
+      mutationDisabled ||
+      gesture.current !== null
+    ) return;
+    const editableIds = selectedNodes
+      .filter((node) => !hasRotatedCoordinateSystem(document, node.id))
+      .filter((node) => !selectedIds.some((candidateId) => {
+        if (candidateId === node.id) return false;
+        let parentId = node.parentId;
+        while (parentId !== null) {
+          if (parentId === candidateId) return true;
+          parentId = document.nodes[parentId]?.parentId ?? null;
+        }
+        return false;
+      }))
+      .map((node) => node.id);
+    if (editableIds.length === 0) return;
+    event.preventDefault();
+    const operations = editableIds.map((nodeId) => ({
+      type: 'deleteNode' as const,
+      nodeId,
+    }));
+    const command: DocumentCommand = operations.length === 1
+      ? operations[0]!
+      : { type: 'batch', operations };
+    setSelectedIds([]);
+    if (executeCommand !== undefined) executeCommand(command, document.revision);
+    else void api.execute(command, document.revision).catch(onMutationError);
+  };
+
+  const handleCanvasKeyDown = (event: ReactKeyboardEvent<SVGSVGElement>): void => {
+    deleteSelection(event);
+    if (!event.defaultPrevented) sendKeyboardMove(event);
+  };
+
+  const resizeByKeyboard = (
+    handle: ResizeHandle,
+    event: ReactKeyboardEvent<SVGRectElement>,
+  ): void => {
+    if (selectedNode === undefined || mutationDisabled || hasUnsupportedRotation) return;
+    const offset: Partial<Record<string, Point>> = {
+      ArrowLeft: { x: -1, y: 0 },
+      ArrowRight: { x: 1, y: 0 },
+      ArrowUp: { x: 0, y: -1 },
+      ArrowDown: { x: 0, y: 1 },
+    };
+    const delta = offset[event.key];
+    if (delta === undefined) return;
+    event.preventDefault();
+    const multiplier = event.shiftKey ? 10 : 1;
+    const origin = previewFor(selectedNode);
+    const preview = resizedPreview(
+      origin,
+      handle,
+      delta.x * multiplier,
+      delta.y * multiplier,
+    );
+    const command: DocumentCommand = {
+      type: 'updateNode',
+      nodeId: selectedNode.id,
+      patch: {
+        x: preview.x,
+        y: preview.y,
+        width: preview.width,
+        height: preview.height,
+      },
+    };
+    if (executeCommand !== undefined) executeCommand(command, document.revision);
+    else void api.execute(command, document.revision).catch(onMutationError);
   };
 
   const cancelGesture = (event: ReactPointerEvent<SVGSVGElement>): void => {
@@ -405,6 +766,7 @@ export function Canvas({
     releasePointer(current);
     gesture.current = null;
     setTransformPreview(null);
+    setCreationPreview(null);
   };
 
   const handleWheel = (event: ReactWheelEvent<SVGSVGElement>): void => {
@@ -435,7 +797,7 @@ export function Canvas({
         onPointerUp={finishGesture}
         onPointerCancel={cancelGesture}
         onLostPointerCapture={cancelGesture}
-        onKeyDown={sendKeyboardMove}
+        onKeyDown={handleCanvasKeyDown}
         onWheel={handleWheel}
       >
         <defs>
@@ -459,15 +821,28 @@ export function Canvas({
               document={document}
               node={root}
               preview={transformPreview}
+              previews={transformPreviews}
               renderPath={`root-${index}`}
               onNodePointerDown={beginNodeGesture}
             />
           ))}
-          {selectionGeometry !== null && selectedNode !== undefined && (
+          {selectionGeometry !== null && selectedNodes.length > 0 && (
             <SelectionOverlay
               geometry={selectionGeometry}
               zoom={viewport.zoom}
               onHandlePointerDown={beginResize}
+              onHandleKeyDown={resizeByKeyboard}
+              selectionCount={selectedNodes.length}
+            />
+          )}
+          {creationPreview !== null && (
+            <rect
+              className="creation-preview"
+              x={creationPreview.x}
+              y={creationPreview.y}
+              width={creationPreview.width}
+              height={creationPreview.height}
+              pointerEvents="none"
             />
           )}
         </g>
@@ -482,6 +857,11 @@ export function Canvas({
       {hasUnsupportedRotation && (
         <div className="canvas-warning" role="status">
           회전된 레이어의 이동과 크기 조절은 지원하지 않습니다.
+        </div>
+      )}
+      {!hasUnsupportedRotation && hasAutoLayoutSelection && (
+        <div className="canvas-warning" role="status">
+          Auto layout 자식은 캔버스에서 직접 이동할 수 없습니다. 레이어 순서 또는 Auto layout 설정을 사용하세요.
         </div>
       )}
     </main>

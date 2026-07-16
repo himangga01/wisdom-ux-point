@@ -134,6 +134,32 @@ export const publicAtomicCommandSchema = z.discriminatedUnion('type', [
     parentId: identifierSchema.nullable(),
     index: z.number().int().nonnegative().max(500),
   }).strict(),
+  z.object({
+    type: z.literal('reparentNode'),
+    nodeId: identifierSchema,
+    pageId: identifierSchema,
+    parentId: identifierSchema.nullable(),
+    index: z.number().int().nonnegative().max(500),
+  }).strict(),
+  z.object({
+    type: z.literal('createPage'),
+    page: z.object({
+      id: identifierSchema,
+      name: z.string().max(1_024),
+      rootIds: z.array(identifierSchema).max(0),
+      flowStart: z.boolean().optional(),
+    }).strict(),
+    index: z.number().int().nonnegative().max(500).optional(),
+  }).strict(),
+  z.object({
+    type: z.literal('updatePage'),
+    pageId: identifierSchema,
+    patch: z.object({
+      name: z.string().max(1_024).optional(),
+      flowStart: z.boolean().optional(),
+    }).strict().refine((patch) => Object.keys(patch).length > 0, 'Page patch cannot be empty'),
+  }).strict(),
+  z.object({ type: z.literal('deletePage'), pageId: identifierSchema }).strict(),
 ]);
 
 export const publicDocumentCommandSchema = z.union([

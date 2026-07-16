@@ -26,21 +26,23 @@ import {
   type PrototypeAction,
 } from './propertyCommands.js';
 import { Field, Group, NumberField } from './PropertyControls.js';
+import { koreanErrorMessage } from './errors.js';
 import { usePropertyDraft } from './usePropertyDraft.js';
 
 export interface PropertiesPanelProps {
   document: ProjectDocument;
   selectedId?: string;
+  selectedCount?: number;
   mutationDisabled: boolean;
   execute(command: DocumentCommand, expectedRevision: number): void | Promise<unknown>;
+  drawerOpen?: boolean;
+  onCloseDrawer?(): void;
 }
 
 type Notice = { kind: 'error' | 'success'; text: string } | null;
 
 function errorText(error: unknown): string {
-  return error instanceof Error && error.message.trim() !== ''
-    ? error.message
-    : '서비스가 요청을 거부했습니다.';
+  return koreanErrorMessage(error, '서비스가 요청을 거부했습니다.');
 }
 
 
@@ -49,6 +51,8 @@ function SelectedProperties({
   node,
   mutationDisabled,
   execute,
+  drawerOpen = false,
+  onCloseDrawer,
 }: Omit<PropertiesPanelProps, 'selectedId'> & { node: SceneNode }) {
   const [notice, setNotice] = useState<Notice>(null);
   const [isSubmitting, setSubmitting] = useState(false);
@@ -134,6 +138,9 @@ function SelectedProperties({
   };
   const inspection = useMemo(() => inspectNode(document, node.id), [document, node.id]);
   const disabled = mutationDisabled || isSubmitting || node.locked;
+  const parent = node.parentId === null ? undefined : document.nodes[node.parentId];
+  const isAutoLayoutChild =
+    (parent?.type === 'frame' || parent?.type === 'component') && parent.autoLayout !== null;
 
   useEffect(() => {
     if (
@@ -181,7 +188,7 @@ function SelectedProperties({
 
   const applyGeometry = (): void => {
     void submit(
-      () => buildGeometryCommand(node.id, geometry),
+      () => buildGeometryCommand(node.id, geometry, { includePosition: !isAutoLayoutChild }),
       () => resetGeometry(draftSources.current.geometry),
     );
   };
@@ -241,13 +248,14 @@ function SelectedProperties({
   };
 
   return (
-    <aside className="properties-panel" aria-label="속성 패널">
+    <aside className={`properties-panel${drawerOpen ? ' is-drawer-open' : ''}`} aria-label="속성 패널">
       <div className="panel-heading properties-heading">
         <div>
           <h2>속성</h2>
           <span className="properties-selection-name">{node.name}</span>
         </div>
         <span className="live-dot" title="서비스 문서와 동기화됨" />
+        <button className="properties-drawer-close" type="button" aria-label="속성 패널 닫기" disabled={mutationDisabled || isSubmitting} onClick={onCloseDrawer}>×</button>
       </div>
       <div className="properties-scroll">
         {node.locked && <p className="property-lock-note">잠긴 레이어는 속성을 변경할 수 없습니다.</p>}
@@ -260,13 +268,14 @@ function SelectedProperties({
         <fieldset className="property-controls" disabled={mutationDisabled || isSubmitting}>
         <Group title="기하">
           <div className="property-grid two-columns">
-            <NumberField label="X" value={geometry.x} onChange={(x) => setGeometry({ ...geometry, x })} />
-            <NumberField label="Y" value={geometry.y} onChange={(y) => setGeometry({ ...geometry, y })} />
+            <NumberField label="X" value={geometry.x} disabled={isAutoLayoutChild} onChange={(x) => setGeometry({ ...geometry, x })} />
+            <NumberField label="Y" value={geometry.y} disabled={isAutoLayoutChild} onChange={(y) => setGeometry({ ...geometry, y })} />
             <NumberField label="너비" value={geometry.width} onChange={(width) => setGeometry({ ...geometry, width })} />
             <NumberField label="높이" value={geometry.height} onChange={(height) => setGeometry({ ...geometry, height })} />
             <NumberField label="회전" value={geometry.rotation} onChange={(rotation) => setGeometry({ ...geometry, rotation })} />
           </div>
           <button className="property-apply" type="button" disabled={disabled} onClick={applyGeometry}>기하 적용</button>
+          {isAutoLayoutChild && <p className="property-hint">Auto layout 자식의 X/Y 위치는 부모 레이아웃이 결정합니다.</p>}
         </Group>
 
         <Group title="스타일">
@@ -570,19 +579,28 @@ function InstanceOverrideEditor({
   );
 }
 
-export function PropertiesPanel({ document, selectedId, mutationDisabled, execute }: PropertiesPanelProps) {
+export function PropertiesPanel({
+  document,
+  selectedId,
+  selectedCount = selectedId === undefined ? 0 : 1,
+  mutationDisabled,
+  execute,
+  drawerOpen = false,
+  onCloseDrawer,
+}: PropertiesPanelProps) {
   const node = selectedId === undefined ? undefined : document.nodes[selectedId];
   if (node === undefined) {
     return (
-      <aside className="properties-panel" aria-label="속성 패널">
+      <aside className={`properties-panel${drawerOpen ? ' is-drawer-open' : ''}`} aria-label="속성 패널">
         <div className="panel-heading properties-heading">
           <h2>속성</h2>
           <span className="live-dot" title="서비스 문서와 동기화됨" />
+          <button className="properties-drawer-close" type="button" aria-label="속성 패널 닫기" disabled={mutationDisabled} onClick={onCloseDrawer}>×</button>
         </div>
         <div className="properties-empty">
           <span className="properties-icon" aria-hidden="true">◇</span>
-          <strong>레이어를 선택하세요</strong>
-          <p>레이어 하나를 선택하면 편집할 수 있습니다.</p>
+          <strong>{selectedCount > 1 ? `${selectedCount}개 레이어를 선택했습니다.` : '레이어를 선택하세요'}</strong>
+          <p>{selectedCount > 1 ? '여러 레이어는 캔버스에서 함께 이동하거나 삭제할 수 있습니다.' : '레이어 하나를 선택하면 편집할 수 있습니다.'}</p>
         </div>
       </aside>
     );
@@ -594,6 +612,8 @@ export function PropertiesPanel({ document, selectedId, mutationDisabled, execut
       node={node}
       mutationDisabled={mutationDisabled}
       execute={execute}
+      drawerOpen={drawerOpen}
+      onCloseDrawer={onCloseDrawer}
     />
   );
 }

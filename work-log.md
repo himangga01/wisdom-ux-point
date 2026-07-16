@@ -8,6 +8,8 @@
 
 ## 2026-07-16
 
+- 1차 비판 검토의 작성 흐름 보강으로 Frame/Rectangle/Ellipse/Text 캔버스 생성, Shift 다중 선택과 그룹 이동·삭제, 레이어 이름·부모·삭제, 페이지 CRUD와 Prototype 시작 페이지, 반응형 속성 drawer를 구현했다. Auto layout text hug에 결정적 측정 fallback을 추가하고 child 자유 이동은 안내와 함께 차단했다.
+- `.localframe.json` v1 strict import/export 경계, 안전한 상대 asset 경로 검증, revision 기반 문서 원자 교체와 undo 복구, 한국어 오류·손실 경고를 추가했다. 실제 툴바 CRUD 골든 테스트와 모델·서버·편집기 회귀 테스트를 테스트 우선으로 보강했다.
 - Task 1 문서 모델, 명령 리듀서, 불변식 검사, 100개 제한 undo/redo 기록을 테스트 우선으로 구현하고 모델 테스트 16개와 앱/서버 TypeScript 검사를 통과했다.
 - Figma 공식 기능·export·REST·MCP 문서를 조사했다.
 - 세 에이전트가 핵심 기능, 파일 호환성, 로컬 아키텍처를 독립 조사하고 두 차례 교차 비판했다.

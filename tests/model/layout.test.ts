@@ -9,6 +9,7 @@ import type {
   RectNode,
   SceneNode,
   SizingMode,
+  TextNode,
 } from '../../src/model/types.js';
 
 function baseRect(
@@ -98,6 +99,34 @@ function node(document: ProjectDocument, nodeId: string): SceneNode {
 }
 
 describe('layoutDocument', () => {
+  it('measures leaf text hug sizing with a deterministic sans-serif fallback', () => {
+    const root = frame(
+      'root',
+      null,
+      ['label'],
+      autoLayout('horizontal', { paddingLeft: 8, paddingRight: 8 }),
+      { horizontalSizing: 'hug', verticalSizing: 'hug' },
+    );
+    const label: TextNode = {
+      ...baseRect('label', 'root', {
+        horizontalSizing: 'hug',
+        verticalSizing: 'hug',
+      }),
+      type: 'text',
+      text: 'LocalFrame',
+      fontFamily: 'Missing Font',
+      fontSize: 20,
+      fontWeight: 400,
+      lineHeight: 28,
+      textAlign: 'left',
+    };
+
+    const output = layoutDocument(documentWith(root, [label]));
+
+    expect(node(output, 'label')).toMatchObject({ width: 120, height: 28 });
+    expect(node(output, 'root')).toMatchObject({ width: 136, height: 28 });
+  });
+
   it('lays out horizontal fixed, hug, and fill children deterministically', () => {
     const root = frame(
       'root',

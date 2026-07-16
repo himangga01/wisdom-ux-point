@@ -1,4 +1,7 @@
-import type { PointerEvent as ReactPointerEvent } from 'react';
+import type {
+  KeyboardEvent as ReactKeyboardEvent,
+  PointerEvent as ReactPointerEvent,
+} from 'react';
 
 export type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
@@ -16,6 +19,11 @@ interface SelectionOverlayProps {
     handle: ResizeHandle,
     event: ReactPointerEvent<SVGRectElement>,
   ): void;
+  onHandleKeyDown?(
+    handle: ResizeHandle,
+    event: ReactKeyboardEvent<SVGRectElement>,
+  ): void;
+  selectionCount?: number;
 }
 
 const handleLabels: Record<ResizeHandle, string> = {
@@ -44,6 +52,8 @@ export function SelectionOverlay({
   geometry,
   zoom,
   onHandlePointerDown,
+  onHandleKeyDown,
+  selectionCount = 1,
 }: SelectionOverlayProps) {
   const size = 8 / zoom;
   const half = size / 2;
@@ -61,7 +71,11 @@ export function SelectionOverlay({
   };
 
   return (
-    <g className="selection-overlay" data-testid="selection-overlay">
+    <g
+      className="selection-overlay"
+      data-testid="selection-overlay"
+      data-selection-count={selectionCount}
+    >
       <rect
         className="selection-outline"
         x={geometry.x}
@@ -72,13 +86,15 @@ export function SelectionOverlay({
         strokeWidth={1.5 / zoom}
         pointerEvents="none"
       />
-      {(Object.keys(points) as ResizeHandle[]).map((handle) => {
+      {selectionCount === 1 && (Object.keys(points) as ResizeHandle[]).map((handle) => {
         const point = points[handle];
         return (
           <rect
             key={handle}
             data-testid={`resize-handle-${handle}`}
             aria-label={handleLabels[handle]}
+            role="button"
+            tabIndex={0}
             className="resize-handle"
             x={point[0] - half}
             y={point[1] - half}
@@ -89,6 +105,7 @@ export function SelectionOverlay({
             pointerEvents="all"
             style={{ cursor: handleCursors[handle] }}
             onPointerDown={(event) => onHandlePointerDown(handle, event)}
+            onKeyDown={(event) => onHandleKeyDown?.(handle, event)}
           />
         );
       })}

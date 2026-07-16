@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 
 import { createDefaultDocument } from '../src/model/factory.js';
 import { validateInvariants } from '../src/model/invariants.js';
+import {
+  localFrameImportWarnings,
+  parseLocalFrameDocument,
+} from '../src/model/interchange.js';
 import { layoutDocument } from '../src/model/layout.js';
 import { applyCommand, CommandError } from '../src/model/reducer.js';
 import { isWellFormedUnicode, parseDocument } from '../src/model/schema.js';
@@ -24,6 +28,10 @@ export interface CommandResponse {
   revision: number;
   changedNodeIds: string[];
   document: ProjectDocument;
+}
+
+export interface DocumentReplaceResponse extends CommandResponse {
+  lossWarnings: string[];
 }
 
 export interface CommandValidationResponse {
@@ -498,6 +506,33 @@ export class DocumentService {
       }
       this.future.splice(0);
       return this.commit(projection.document, projection.changedNodeIds);
+    });
+  }
+
+  replaceDocument(
+    input: unknown,
+    expectedRevision: number,
+  ): Promise<DocumentReplaceResponse> {
+    return this.serializeMutation(async () => {
+      this.assertRevision(expectedRevision);
+      const imported = parseLocalFrameDocument(input);
+      const candidate = this.validateAndLayout({
+        ...imported,
+        revision: this.document.revision + 1,
+      });
+      const changedNodeIds = [
+        ...new Set([...Object.keys(this.document.nodes), ...Object.keys(candidate.nodes)]),
+      ];
+      this.past.push({
+        document: cloneDocument(this.document),
+        changedNodeIds: [...changedNodeIds],
+      });
+      if (this.past.length > MAX_HISTORY_ENTRIES) this.past.shift();
+      this.future.splice(0);
+      return {
+        ...this.commit(candidate, changedNodeIds),
+        lossWarnings: localFrameImportWarnings(candidate),
+      };
     });
   }
 

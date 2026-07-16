@@ -241,6 +241,34 @@ export interface ReorderNodeCommand {
   index: number;
 }
 
+export interface ReparentNodeCommand {
+  type: 'reparentNode';
+  nodeId: string;
+  pageId: string;
+  parentId: string | null;
+  index: number;
+}
+
+export interface CreatePageCommand {
+  type: 'createPage';
+  page: DocumentPage;
+  index?: number;
+}
+
+export interface UpdatePageCommand {
+  type: 'updatePage';
+  pageId: string;
+  patch: {
+    name?: string;
+    flowStart?: boolean;
+  };
+}
+
+export interface DeletePageCommand {
+  type: 'deletePage';
+  pageId: string;
+}
+
 export interface RegisterAssetCommand {
   type: 'registerAsset';
   asset: AssetMetadata;
@@ -251,6 +279,10 @@ export type AtomicDocumentCommand =
   | UpdateNodeCommand
   | DeleteNodeCommand
   | ReorderNodeCommand
+  | ReparentNodeCommand
+  | CreatePageCommand
+  | UpdatePageCommand
+  | DeletePageCommand
   | RegisterAssetCommand;
 
 export interface BatchCommand {

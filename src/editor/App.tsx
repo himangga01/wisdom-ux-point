@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { DocumentCommand, ProjectDocument } from '../model/types.js';
-import { ApiError, type ApiClient, type ImportResult } from './api.js';
+import {
+  ApiError,
+  type ApiClient,
+  type DocumentImportResult,
+  type ImportResult,
+} from './api.js';
 import { Canvas } from './Canvas.js';
 import { exportFormatLabel, type ExportFormat, type ExportResult } from './export.js';
+import { koreanErrorMessage } from './errors.js';
 import { ImportDialog } from './ImportDialog.js';
 import { LayersPanel } from './LayersPanel.js';
 import { Preview } from './Preview.js';
@@ -16,7 +22,7 @@ export interface AppProps {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : '서비스와 연결하지 못했습니다.';
+  return koreanErrorMessage(error, '서비스와 연결하지 못했습니다.');
 }
 
 function isCancelled(error: unknown): boolean {
@@ -30,6 +36,7 @@ export function App({ api }: AppProps) {
   const [isMutationPending, setMutationPending] = useState(false);
   const [isImportOpen, setImportOpen] = useState(false);
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
+  const [isPropertiesOpen, setPropertiesOpen] = useState(false);
   const activePageId = useEditorStore((state) => state.activePageId);
   const selectedIds = useEditorStore((state) => state.selectedIds);
   const isPreviewOpen = useEditorStore((state) => state.isPreviewOpen);
@@ -150,11 +157,17 @@ export function App({ api }: AppProps) {
     return handled;
   }, [reload]);
   const execute = useCallback((command: DocumentCommand, capturedRevision?: number): void => {
+    const createdNodeId = command.type === 'createNode' ? command.node.id : undefined;
     void enqueueMutation(
       (expectedRevision) => api.execute(command, expectedRevision),
       capturedRevision,
-    );
-  }, [api, enqueueMutation]);
+    ).then(() => {
+      if (
+        createdNodeId !== undefined &&
+        documentRef.current?.nodes[createdNodeId] !== undefined
+      ) setSelectedIds([createdNodeId]);
+    });
+  }, [api, enqueueMutation, setSelectedIds]);
   const executeProperties = useCallback((
     command: DocumentCommand,
     capturedRevision: number,
@@ -212,6 +225,37 @@ export function App({ api }: AppProps) {
     }, signal)),
   [api, pageId, runImport]);
 
+  const importDocument = useCallback(async (
+    input: unknown,
+    signal: AbortSignal,
+  ): Promise<DocumentImportResult> => {
+    if (mutationPendingRef.current) {
+      throw new Error('다른 변경을 저장하는 중입니다. 잠시 후 다시 시도하세요.');
+    }
+    mutationPendingRef.current = true;
+    setMutationPending(true);
+    try {
+      let currentDocument = documentRef.current;
+      if (currentDocument === null) currentDocument = await reload();
+      if (currentDocument === null) throw new Error('최신 문서를 불러오지 못했습니다.');
+      const result = await api.importDocument(input, currentDocument.revision, signal);
+      acceptDocument(result.document);
+      setSelectedIds([]);
+      setActivePageId(result.document.pageOrder[0] ?? null);
+      setError(null);
+      return result;
+    } catch (nextError) {
+      if (!isCancelled(nextError)) {
+        setError(errorMessage(nextError));
+        await reload();
+      }
+      throw nextError;
+    } finally {
+      mutationPendingRef.current = false;
+      setMutationPending(false);
+    }
+  }, [acceptDocument, api, reload, setActivePageId, setSelectedIds]);
+
   const exportDocument = useCallback(async (format: ExportFormat): Promise<void> => {
     if (mutationPendingRef.current || pageId === '') return;
     mutationPendingRef.current = true;
@@ -241,6 +285,9 @@ export function App({ api }: AppProps) {
       <div className="loading-screen" role="status">
         <span className="loading-mark">L</span>
         <span>{error ?? '문서를 불러오는 중…'}</span>
+        {error !== null && (
+          <button type="button" onClick={() => void reload()}>문서 다시 불러오기</button>
+        )}
       </div>
     );
   }
@@ -261,6 +308,8 @@ export function App({ api }: AppProps) {
         onOpenPreview={() => setPreviewOpen(true)}
         onOpenImport={() => setImportOpen(true)}
         onExport={(format) => void exportDocument(format)}
+        propertiesOpen={isPropertiesOpen}
+        onToggleProperties={() => setPropertiesOpen((open) => !open)}
       />
       {error !== null && <div className="error-banner" role="alert">{error}</div>}
       {exportResult !== null && (
@@ -298,8 +347,11 @@ export function App({ api }: AppProps) {
         <PropertiesPanel
           document={document}
           selectedId={selectedIds.length === 1 ? selectedIds[0] : undefined}
+          selectedCount={selectedIds.length}
           mutationDisabled={isMutationPending}
           execute={executeProperties}
+          drawerOpen={isPropertiesOpen}
+          onCloseDrawer={() => setPropertiesOpen(false)}
         />
       </div>
       </div>
@@ -309,6 +361,7 @@ export function App({ api }: AppProps) {
           onClose={() => setImportOpen(false)}
           onImportAsset={importAsset}
           onImportFigma={importFigma}
+          onImportDocument={importDocument}
         />
       )}
       {isPreviewOpen && (

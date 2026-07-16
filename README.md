@@ -4,8 +4,9 @@ LocalFrame은 Figma Design의 핵심 UI 설계 흐름을 로컬에서 제공하�
 
 ## 구현된 핵심 기능
 
-- 두 개 이상의 페이지, 무한형 pan/zoom 캔버스, 레이어 선택·순서·숨김·잠금
-- Frame, Rectangle, Ellipse, Text, Image, SVG와 이동·8방향 크기 조절·undo/redo
+- 페이지 생성·선택·이름 변경·삭제와 Prototype 시작 페이지 지정
+- 무한형 pan/zoom 캔버스, Shift 다중 선택, 그룹 이동·삭제, 레이어 선택·이름·부모·순서·숨김·잠금
+- 툴바에서 Frame, Rectangle, Ellipse, Text를 클릭/드래그 생성하고 Image, SVG와 함께 이동·8방향 크기 조절·undo/redo
 - 수평/수직 Auto layout, padding·gap·정렬, fixed/hug/fill과 중첩 layout
 - 로컬 Component master, Instance override, detach
 - click navigate/back Prototype preview와 Inspect/CSS 복사
@@ -55,9 +56,11 @@ workspace-data/
 - 로컬 import: SVG, PNG, JPG/JPEG, WebP
 - 로컬 export: SVG, PNG, JPG
 - Figma link import: `figma.com/design`, `figma.com/file`, `figma.com/board`의 node URL
-- LocalFrame JSON: 서비스의 versioned canonical document
+- LocalFrame JSON: 엄격한 `localframe-document` v1 canonical 문서의 가져오기·내보내기와 revision 기반 원자적 교체
 
 Figma link import의 Personal Access Token은 요청 메모리에서만 사용하고 문서, 브라우저 저장소, 로그, MCP 응답에 저장하지 않습니다. 가져온 Figma 노드는 편집 가능한 원본 tree가 아니라 공식 REST API가 반환한 안전한 렌더 asset이며, provenance와 손실 경고를 함께 기록합니다.
+
+툴바의 JSON 내보내기와 가져오기 대화상자로 `.localframe.json` 프로젝트를 교환할 수 있습니다. 문서가 로컬 asset을 참조하면 함께 복사해야 할 `workspace-data/assets` 경로를 경고로 안내하며, 절대 경로나 상위 경로를 포함한 안전하지 않은 asset 참조는 거부합니다.
 
 `.fig`, `.jam`, `.deck`은 Figma의 비공개 파일 형식이므로 직접 파싱하지 않습니다. 해당 파일은 Figma에서 연 뒤 SVG/PNG/JPG로 export하거나, node URL과 일회성 PAT로 가져오세요.
 

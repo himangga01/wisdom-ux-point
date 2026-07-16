@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 
-import type { ImportResult } from './api.js';
+import type { DocumentImportResult, ImportResult } from './api.js';
 
 const PROPRIETARY_RECOVERY =
   'Figma의 .fig, .jam, .deck 파일은 직접 가져올 수 없습니다. Figma에서 SVG/PNG/JPG로 내보내거나 파일/노드 링크를 붙여넣어 주세요.';
@@ -10,6 +10,7 @@ interface ImportDialogProps {
   onClose(): void;
   onImportAsset(file: File, signal: AbortSignal): Promise<ImportResult>;
   onImportFigma(url: string, token: string, signal: AbortSignal): Promise<ImportResult>;
+  onImportDocument?(document: unknown, signal: AbortSignal): Promise<DocumentImportResult>;
   onImported?(result: ImportResult): void;
 }
 
@@ -22,12 +23,13 @@ export function ImportDialog({
   onClose,
   onImportAsset,
   onImportFigma,
+  onImportDocument,
   onImported,
 }: ImportDialogProps) {
   const [url, setUrl] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<ImportResult | null>(null);
+  const [result, setResult] = useState<{ sourceLabel?: string; lossWarnings: string[] } | null>(null);
   const tokenRef = useRef<HTMLInputElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLElement>(null);
@@ -80,9 +82,44 @@ export function ImportDialog({
   };
 
   const complete = (nextResult: ImportResult): void => {
-    setResult(nextResult);
+    setResult({
+      sourceLabel: nextResult.provenance.sourceUrl ?? nextResult.provenance.sourceName,
+      lossWarnings: nextResult.lossWarnings,
+    });
     setError(null);
     onImported?.(nextResult);
+  };
+
+  const chooseDocument = async (file: File | undefined): Promise<void> => {
+    if (file === undefined || onImportDocument === undefined) return;
+    const controller = new AbortController();
+    activeControllerRef.current = controller;
+    setPending(true);
+    setError(null);
+    try {
+      const source = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('LocalFrame JSON 파일을 읽지 못했습니다.'));
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.readAsText(file);
+      });
+      let input: unknown;
+      try {
+        input = JSON.parse(source) as unknown;
+      } catch {
+        throw new Error('LocalFrame JSON 문법이 올바르지 않습니다. 원본 파일을 확인하세요.');
+      }
+      const nextResult = await onImportDocument(input, controller.signal);
+      if (mountedRef.current) {
+        setResult({ sourceLabel: file.name, lossWarnings: nextResult.lossWarnings });
+        setError(null);
+      }
+    } catch (nextError) {
+      if (mountedRef.current && !controller.signal.aborted) setError(messageFor(nextError));
+    } finally {
+      if (activeControllerRef.current === controller) activeControllerRef.current = null;
+      if (mountedRef.current) setPending(false);
+    }
   };
 
   const submitFigma = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
@@ -131,7 +168,7 @@ export function ImportDialog({
     }
   };
 
-  const sourceLabel = result?.provenance.sourceUrl ?? result?.provenance.sourceName;
+  const sourceLabel = result?.sourceLabel;
 
   return (
     <div className="modal-backdrop">
@@ -167,12 +204,34 @@ export function ImportDialog({
             </form>
           </section>
 
+          {onImportDocument !== undefined && (
+            <section className="import-section">
+              <h3>LocalFrame 문서 열기</h3>
+              <p>version 1 canonical JSON을 검증한 뒤 현재 문서를 한 번의 undo 가능한 변경으로 교체합니다.</p>
+              <label className="file-picker">
+                <span>LocalFrame JSON 파일</span>
+                <input
+                  className="file-input"
+                  type="file"
+                  accept=".localframe.json,.json,application/json"
+                  disabled={disabled}
+                  onChange={(event) => {
+                    const file = event.currentTarget.files?.[0];
+                    event.currentTarget.value = '';
+                    void chooseDocument(file);
+                  }}
+                />
+              </label>
+            </section>
+          )}
+
           <section className="import-section">
             <h3>Figma에서 내보낸 자산 가져오기</h3>
             <p>PNG, JPG, WebP 또는 SVG를 선택하세요. SVG의 실행 코드와 외부 참조는 제거됩니다.</p>
             <label className="file-picker">
               <span>SVG, PNG, JPG 또는 WebP 파일</span>
               <input
+                className="file-input"
                 type="file"
                 accept=".svg,.png,.jpg,.jpeg,.webp,image/svg+xml,image/png,image/jpeg,image/webp"
                 disabled={disabled}
@@ -187,7 +246,7 @@ export function ImportDialog({
 
           {error !== null && <p className="import-message error" role="alert">{error}</p>}
           {result !== null && (
-            <section className="import-result" aria-label="가져오기 정보">
+            <section className="import-result" aria-label="가져오기 정보" role="status" aria-live="polite">
               <strong>가져오기 완료</strong>
               {sourceLabel !== undefined && <p>{sourceLabel}</p>}
               {result.lossWarnings.length > 0 && (
@@ -198,7 +257,9 @@ export function ImportDialog({
               )}
             </section>
           )}
-          <button className="import-cancel" type="button" onClick={cancelAndClose}>가져오기 취소</button>
+          <button className="import-cancel" type="button" onClick={cancelAndClose}>
+            {result === null ? '가져오기 취소' : '닫기'}
+          </button>
         </div>
       </section>
     </div>

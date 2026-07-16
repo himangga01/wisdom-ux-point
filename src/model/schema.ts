@@ -188,7 +188,7 @@ export const projectDocumentSchema = z
     id: documentIdentifierSchema,
     name: z.string(),
     revision: z.number().int().nonnegative(),
-    pageOrder: z.array(documentIdentifierSchema),
+    pageOrder: z.array(documentIdentifierSchema).min(1),
     pages: z.record(documentIdentifierSchema, documentPageSchema),
     nodes: z.record(documentIdentifierSchema, sceneNodeSchema),
     assets: z.record(documentIdentifierSchema, assetMetadataSchema),

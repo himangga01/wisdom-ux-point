@@ -106,6 +106,59 @@ describe('ImportDialog', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(/직접 가져올 수 없습니다.*SVG\/PNG\/JPG.*링크/);
   });
 
+  it('announces successful imports and changes the final action to close', async () => {
+    const user = userEvent.setup({ applyAccept: false });
+    render(
+      <ImportDialog
+        mutationDisabled={false}
+        onClose={() => undefined}
+        onImportAsset={vi.fn(async () => importedResult())}
+        onImportFigma={vi.fn()}
+      />,
+    );
+
+    await user.upload(
+      screen.getByLabelText('SVG, PNG, JPG 또는 WebP 파일'),
+      new File(['svg'], 'screen.svg', { type: 'image/svg+xml' }),
+    );
+
+    expect(await screen.findByRole('status')).toHaveTextContent('가져오기 완료');
+    expect(screen.getByRole('button', { name: '닫기' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '가져오기 취소' })).not.toBeInTheDocument();
+  });
+
+  it('opens a canonical .localframe.json document and reports migration warnings', async () => {
+    const user = userEvent.setup({ applyAccept: false });
+    const onImportDocument = vi.fn(async () => ({
+      revision: 1,
+      changedNodeIds: [],
+      document: rectDocument(),
+      lossWarnings: ['자산 폴더를 함께 복사하세요.'],
+    }));
+    render(
+      <ImportDialog
+        mutationDisabled={false}
+        onClose={() => undefined}
+        onImportAsset={vi.fn()}
+        onImportFigma={vi.fn()}
+        onImportDocument={onImportDocument}
+      />,
+    );
+
+    await user.upload(
+      screen.getByLabelText('LocalFrame JSON 파일'),
+      new File([JSON.stringify(rectDocument())], 'design.localframe.json', {
+        type: 'application/json',
+      }),
+    );
+
+    expect(onImportDocument).toHaveBeenCalledWith(
+      expect.objectContaining({ schemaVersion: 1 }),
+      expect.any(AbortSignal),
+    );
+    expect(await screen.findByText('자산 폴더를 함께 복사하세요.')).toBeInTheDocument();
+  });
+
   it('traps focus, restores the opener, and closes with Escape', async () => {
     const user = userEvent.setup();
     function Harness() {

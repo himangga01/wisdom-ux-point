@@ -202,6 +202,7 @@ export interface FixtureApi extends ApiClient {
   redo: ReturnType<typeof vi.fn<ApiClient['redo']>>;
   importAsset: ReturnType<typeof vi.fn<ApiClient['importAsset']>>;
   importFigma: ReturnType<typeof vi.fn<ApiClient['importFigma']>>;
+  importDocument: ReturnType<typeof vi.fn<ApiClient['importDocument']>>;
   exportDocument: ReturnType<typeof vi.fn<ApiClient['exportDocument']>>;
   emitRevision(event?: RevisionEvent): void;
 }
@@ -271,6 +272,18 @@ export function fixtureApi(initial = rectDocument()): FixtureApi {
           lossWarnings: ['정적 렌더입니다.'],
         },
         lossWarnings: ['정적 렌더입니다.'],
+      };
+    }),
+    importDocument: vi.fn(async (nextDocument, expectedRevision) => {
+      document = {
+        ...(structuredClone(nextDocument) as ProjectDocument),
+        revision: expectedRevision + 1,
+      };
+      return {
+        revision: document.revision,
+        changedNodeIds: Object.keys(document.nodes),
+        document: structuredClone(document),
+        lossWarnings: [],
       };
     }),
     exportDocument: vi.fn(async (input) => ({

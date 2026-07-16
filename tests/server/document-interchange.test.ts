@@ -1,0 +1,132 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import request from 'supertest';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { createApp } from '../../server/app.js';
+import { DocumentService } from '../../server/documentService.js';
+import { JsonRepository } from '../../server/repository.js';
+import { createDefaultDocument } from '../../src/model/factory.js';
+import { parseLocalFrameDocument } from '../../src/model/interchange.js';
+
+const directories: string[] = [];
+const services: DocumentService[] = [];
+
+async function harness() {
+  const directory = await mkdtemp(join(tmpdir(), 'localframe-document-interchange-'));
+  directories.push(directory);
+  const service = new DocumentService(
+    new JsonRepository(directory),
+    createDefaultDocument('원본 문서'),
+    { persistenceDelayMs: 0 },
+  );
+  services.push(service);
+  return {
+    service,
+    app: createApp({
+      service,
+      development: true,
+      editorOrigin: 'http://127.0.0.1:5173',
+    }),
+  };
+}
+
+afterEach(async () => {
+  await Promise.all(services.splice(0).map((service) => service.close()));
+  await Promise.all(directories.splice(0).map((directory) =>
+    rm(directory, { recursive: true, force: true })));
+});
+
+describe('LocalFrame canonical document interchange', () => {
+  it('accepts schema version 1 and rejects future versions or unsafe asset paths', () => {
+    const document = createDefaultDocument('가져온 문서');
+    expect(parseLocalFrameDocument(document)).toMatchObject({ schemaVersion: 1 });
+    expect(() => parseLocalFrameDocument({ ...document, schemaVersion: 2 }))
+      .toThrow(/버전 1|version 1/i);
+
+    const assetId = 'a'.repeat(64);
+    document.assets[assetId] = {
+      id: assetId,
+      mimeType: 'image/png',
+      size: 4,
+      relativePath: '../outside.png',
+    };
+    expect(() => parseLocalFrameDocument(document)).toThrow(/자산 경로|asset path/i);
+  });
+
+  it('atomically replaces a document as one undoable revision', async () => {
+    const { service } = await harness();
+    const replacement = createDefaultDocument('가져온 문서');
+    replacement.revision = 99;
+
+    const result = await service.replaceDocument(replacement, 0);
+
+    expect(result).toMatchObject({ revision: 1, document: { name: '가져온 문서' } });
+    await expect(service.undo(1)).resolves.toMatchObject({
+      revision: 2,
+      document: { name: '원본 문서' },
+    });
+  });
+
+  it('exports and imports .localframe.json through strict service endpoints', async () => {
+    const { app, service } = await harness();
+    const exported = await request(app).get('/api/document/export');
+    expect(exported.status).toBe(200);
+    expect(exported.headers['content-disposition']).toMatch(/\.localframe\.json/);
+    expect(exported.body).toMatchObject({ schemaVersion: 1, name: '원본 문서' });
+
+    const replacement = createDefaultDocument('API로 가져온 문서');
+    replacement.revision = 42;
+    const imported = await request(app)
+      .post('/api/document/import')
+      .send({ expectedRevision: 0, document: replacement });
+
+    expect(imported.status).toBe(200);
+    expect(imported.body).toMatchObject({
+      revision: 1,
+      document: { name: 'API로 가져온 문서' },
+      lossWarnings: [],
+    });
+    expect(service.getDocument()).toMatchObject({ revision: 1, name: 'API로 가져온 문서' });
+  });
+
+  it('accepts page lifecycle and reparent commands through the public REST boundary', async () => {
+    const { app } = await harness();
+    const created = await request(app).post('/api/commands').send({
+      expectedRevision: 0,
+      command: {
+        type: 'createPage',
+        page: { id: 'page-api', name: 'API page', rootIds: [] },
+      },
+    });
+    expect(created.status).toBe(200);
+
+    const renamed = await request(app).post('/api/commands').send({
+      expectedRevision: 1,
+      command: {
+        type: 'updatePage',
+        pageId: 'page-api',
+        patch: { name: '검증된 페이지', flowStart: true },
+      },
+    });
+    expect(renamed.status).toBe(200);
+    expect(renamed.body.document.pages['page-api']).toMatchObject({
+      name: '검증된 페이지',
+      flowStart: true,
+    });
+
+    const reparented = await request(app).post('/api/commands').send({
+      expectedRevision: 2,
+      command: {
+        type: 'reparentNode',
+        nodeId: 'frame-product',
+        pageId: 'page-product',
+        parentId: null,
+        index: 0,
+      },
+    });
+    expect(reparented.status).toBe(200);
+  });
+});

@@ -13,6 +13,19 @@ interface Size {
   height: number;
 }
 
+/**
+ * Server-side layout cannot access browser font metrics. Text hug sizing therefore uses
+ * a deterministic system-sans fallback: 0.6em per character and the canonical line height.
+ */
+export function measureTextIntrinsic(node: Extract<SceneNode, { type: 'text' }>): Size {
+  const lines = node.text.split('\n');
+  const longestLine = lines.reduce((maximum, line) => Math.max(maximum, [...line].length), 0);
+  return {
+    width: longestLine * node.fontSize * 0.6,
+    height: Math.max(1, lines.length) * node.lineHeight,
+  };
+}
+
 export type LayoutErrorCode =
   | 'NODE_MISSING'
   | 'LAYOUT_CYCLE'
@@ -112,6 +125,12 @@ function measureDocument(document: ProjectDocument): Map<string, Size> {
 
     let width = node.width;
     let height = node.height;
+
+    if (node.type === 'text') {
+      const intrinsic = measureTextIntrinsic(node);
+      if (node.horizontalSizing === 'hug') width = intrinsic.width;
+      if (node.verticalSizing === 'hug') height = intrinsic.height;
+    }
 
     if (isLayoutContainer(node)) {
       const layout = node.autoLayout;

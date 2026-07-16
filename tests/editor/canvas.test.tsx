@@ -76,6 +76,149 @@ describe('SVG canvas', () => {
     expect(useEditorStore.getState().selectedIds).toEqual(['image-1']);
   });
 
+  it('moves a multi-selection as one batch with a group selection outline', () => {
+    const document = rectDocument();
+    const second = structuredClone(document.nodes['rect-1']!);
+    second.id = 'rect-2';
+    second.name = 'Second';
+    second.x = 200;
+    document.nodes['rect-2'] = second;
+    document.nodes['frame-1']!.children.push(second.id);
+    useEditorStore.setState({ selectedIds: ['rect-1', 'rect-2'] });
+    const api = renderCanvas(document);
+    const canvas = screen.getByLabelText('디자인 캔버스');
+
+    expect(screen.getByTestId('selection-overlay')).toHaveAttribute('data-selection-count', '2');
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), {
+      clientX: 10,
+      clientY: 10,
+      pointerId: 41,
+    });
+    fireEvent.pointerMove(canvas, { clientX: 40, clientY: 30, pointerId: 41 });
+    fireEvent.pointerUp(canvas, { clientX: 40, clientY: 30, pointerId: 41 });
+
+    expect(api.execute).toHaveBeenCalledWith({
+      type: 'batch',
+      operations: [
+        { type: 'updateNode', nodeId: 'rect-1', patch: { x: 30, y: 20 } },
+        { type: 'updateNode', nodeId: 'rect-2', patch: { x: 230, y: 20 } },
+      ],
+    }, 0);
+  });
+
+  it('deletes the editable top-level multi-selection with one batch command', () => {
+    const document = rectDocument();
+    const second = structuredClone(document.nodes['rect-1']!);
+    second.id = 'rect-2';
+    second.name = 'Second';
+    document.nodes['rect-2'] = second;
+    document.nodes['frame-1']!.children.push(second.id);
+    useEditorStore.setState({ selectedIds: ['rect-1', 'rect-2'] });
+    const api = renderCanvas(document);
+
+    fireEvent.keyDown(screen.getByLabelText('디자인 캔버스'), { key: 'Delete' });
+
+    expect(api.execute).toHaveBeenCalledWith({
+      type: 'batch',
+      operations: [
+        { type: 'deleteNode', nodeId: 'rect-1' },
+        { type: 'deleteNode', nodeId: 'rect-2' },
+      ],
+    }, 0);
+    expect(useEditorStore.getState().selectedIds).toEqual([]);
+  });
+
+  it('creates a rectangle by dragging the canvas with the rectangle tool', () => {
+    useEditorStore.setState({ activeTool: 'rect' });
+    const api = renderCanvas();
+    const canvas = screen.getByLabelText('디자인 캔버스');
+
+    fireEvent.pointerDown(canvas, { clientX: 200, clientY: 200, pointerId: 51 });
+    fireEvent.pointerMove(canvas, { clientX: 320, clientY: 260, pointerId: 51 });
+    fireEvent.pointerUp(canvas, { clientX: 320, clientY: 260, pointerId: 51 });
+
+    expect(api.execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'createNode',
+        pageId: 'page-1',
+        node: expect.objectContaining({
+          type: 'rect',
+          parentId: null,
+          x: 104,
+          y: 128,
+          width: 120,
+          height: 60,
+        }),
+      }),
+      0,
+    );
+    expect(useEditorStore.getState().activeTool).toBe('select');
+  });
+
+  it.each([
+    ['frame', 'frame', { width: 320, height: 240 }],
+    ['ellipse', 'ellipse', { width: 120, height: 80 }],
+    ['text', 'text', { width: 160, height: 32, text: '텍스트' }],
+  ] as const)('creates a default %s on canvas click', (tool, type, expected) => {
+    useEditorStore.setState({ activeTool: tool });
+    const api = renderCanvas();
+    const canvas = screen.getByLabelText('디자인 캔버스');
+
+    fireEvent.pointerDown(canvas, { clientX: 240, clientY: 220, pointerId: 52 });
+    fireEvent.pointerUp(canvas, { clientX: 240, clientY: 220, pointerId: 52 });
+
+    expect(api.execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'createNode',
+        node: expect.objectContaining({ type, ...expected }),
+      }),
+      0,
+    );
+  });
+
+  it('disables free dragging for Auto layout children and explains the constraint', () => {
+    const document = rectDocument();
+    const frame = document.nodes['frame-1'];
+    if (frame?.type !== 'frame') throw new Error('fixture frame missing');
+    frame.autoLayout = {
+      direction: 'horizontal',
+      paddingTop: 0,
+      paddingRight: 0,
+      paddingBottom: 0,
+      paddingLeft: 0,
+      gap: 8,
+      mainAxisAlignment: 'start',
+      crossAxisAlignment: 'start',
+    };
+    const api = renderCanvas(document);
+    const canvas = screen.getByLabelText('디자인 캔버스');
+
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), { clientX: 10, clientY: 10 });
+    fireEvent.pointerMove(canvas, { clientX: 60, clientY: 40 });
+    fireEvent.pointerUp(canvas, { clientX: 60, clientY: 40 });
+
+    expect(api.execute).not.toHaveBeenCalled();
+    expect(screen.getByText(/Auto layout 자식.*직접 이동할 수 없습니다/)).toBeInTheDocument();
+  });
+
+  it('offers a keyboard equivalent for resize handles', () => {
+    const api = renderCanvas();
+    const canvas = screen.getByLabelText('디자인 캔버스');
+    fireEvent.pointerDown(screen.getByTestId('node-rect-1'), { clientX: 0, clientY: 0 });
+    fireEvent.pointerUp(canvas, { clientX: 0, clientY: 0 });
+
+    fireEvent.keyDown(screen.getByLabelText('오른쪽 크기 조절'), {
+      key: 'ArrowRight',
+      shiftKey: true,
+    });
+
+    expect(api.execute).toHaveBeenCalledWith({
+      type: 'updateNode',
+      nodeId: 'rect-1',
+      patch: { x: 0, y: 0, width: 130, height: 80 },
+    }, 0);
+  });
+
   it('does not render hidden nodes or interact with locked nodes', () => {
     const api = renderCanvas(rendererDocument());
     const canvas = screen.getByLabelText('디자인 캔버스');

@@ -2,7 +2,7 @@ import { create } from 'zustand';
 
 import type { ProjectDocument, SceneNode } from '../model/types.js';
 
-export type ActiveTool = 'select' | 'hand';
+export type ActiveTool = 'select' | 'hand' | 'frame' | 'rect' | 'ellipse' | 'text';
 
 export interface Viewport {
   x: number;
@@ -25,12 +25,16 @@ interface EditorState {
   viewport: Viewport;
   isPreviewOpen: boolean;
   transformPreview: TransformPreview | null;
+  transformPreviews: TransformPreview[];
+  fitRequest: number;
   setSelectedIds(selectedIds: string[]): void;
   setActivePageId(activePageId: string | null): void;
   setActiveTool(activeTool: ActiveTool): void;
   setViewport(viewport: Viewport): void;
   setPreviewOpen(isPreviewOpen: boolean): void;
   setTransformPreview(transformPreview: TransformPreview | null): void;
+  setTransformPreviews(transformPreviews: TransformPreview[]): void;
+  requestFitToSelection(): void;
 }
 
 export const initialEditorState = {
@@ -40,6 +44,8 @@ export const initialEditorState = {
   viewport: { x: 96, y: 72, zoom: 1 },
   isPreviewOpen: false,
   transformPreview: null,
+  transformPreviews: [] as TransformPreview[],
+  fitRequest: 0,
 };
 
 export const useEditorStore = create<EditorState>((set) => ({
@@ -49,7 +55,15 @@ export const useEditorStore = create<EditorState>((set) => ({
   setActiveTool: (activeTool) => set({ activeTool }),
   setViewport: (viewport) => set({ viewport }),
   setPreviewOpen: (isPreviewOpen) => set({ isPreviewOpen }),
-  setTransformPreview: (transformPreview) => set({ transformPreview }),
+  setTransformPreview: (transformPreview) => set({
+    transformPreview,
+    transformPreviews: transformPreview === null ? [] : [transformPreview],
+  }),
+  setTransformPreviews: (transformPreviews) => set({
+    transformPreviews,
+    transformPreview: transformPreviews[0] ?? null,
+  }),
+  requestFitToSelection: () => set((state) => ({ fitRequest: state.fitRequest + 1 })),
 }));
 
 export function resetEditorStore(): void {

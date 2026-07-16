@@ -22,6 +22,10 @@ export interface ImportResult extends MutationResult {
   lossWarnings: string[];
 }
 
+export interface DocumentImportResult extends MutationResult {
+  lossWarnings: string[];
+}
+
 export interface ApiClient {
   getDocument(): Promise<ProjectDocument>;
   execute(command: DocumentCommand, expectedRevision: number): Promise<MutationResult>;
@@ -39,6 +43,11 @@ export interface ApiClient {
     expectedRevision: number;
     pageId: string;
   }, signal?: AbortSignal): Promise<ImportResult>;
+  importDocument(
+    document: unknown,
+    expectedRevision: number,
+    signal?: AbortSignal,
+  ): Promise<DocumentImportResult>;
   exportDocument(input: {
     expectedRevision: number;
     pageId: string;
@@ -142,6 +151,14 @@ export class HttpApiClient implements ApiClient {
     pageId: string;
   }, signal?: AbortSignal): Promise<ImportResult> {
     return this.post('/api/import/figma', input, signal);
+  }
+
+  async importDocument(
+    document: unknown,
+    expectedRevision: number,
+    signal?: AbortSignal,
+  ): Promise<DocumentImportResult> {
+    return this.post('/api/document/import', { document, expectedRevision }, signal);
   }
 
   async exportDocument(input: {

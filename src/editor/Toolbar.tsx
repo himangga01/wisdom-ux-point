@@ -11,6 +11,8 @@ interface ToolbarProps {
   onOpenPreview(): void;
   onOpenImport(): void;
   onExport(format: ExportFormat): void;
+  propertiesOpen: boolean;
+  onToggleProperties(): void;
 }
 
 export function Toolbar({
@@ -21,6 +23,8 @@ export function Toolbar({
   onOpenPreview,
   onOpenImport,
   onExport,
+  propertiesOpen,
+  onToggleProperties,
 }: ToolbarProps) {
   const [isExportMenuOpen, setExportMenuOpen] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement>(null);
@@ -29,6 +33,7 @@ export function Toolbar({
   const setActiveTool = useEditorStore((state) => state.setActiveTool);
   const viewport = useEditorStore((state) => state.viewport);
   const setViewport = useEditorStore((state) => state.setViewport);
+  const requestFitToSelection = useEditorStore((state) => state.requestFitToSelection);
 
   const setZoom = (zoom: number): void => {
     setViewport({ ...viewport, zoom: Math.min(8, Math.max(0.1, zoom)) });
@@ -93,6 +98,23 @@ export function Toolbar({
         >
           <span aria-hidden="true">↖</span> 선택
         </button>
+        {([
+          ['frame', '⌗', 'Frame'],
+          ['rect', '▭', '사각형'],
+          ['ellipse', '○', '타원'],
+          ['text', 'T', '텍스트'],
+        ] as const).map(([tool, glyph, label]) => (
+          <button
+            key={tool}
+            type="button"
+            className={activeTool === tool ? 'is-active' : ''}
+            aria-label={`${label} 도구`}
+            aria-pressed={activeTool === tool}
+            onClick={() => setActiveTool(tool)}
+          >
+            <span aria-hidden="true">{glyph}</span> {label}
+          </button>
+        ))}
         <button
           type="button"
           className={activeTool === 'hand' ? 'is-active' : ''}
@@ -105,6 +127,7 @@ export function Toolbar({
       <div className="toolbar-spacer" />
       <div className="toolbar-group interchange-controls" aria-label="가져오기와 내보내기">
         <button type="button" disabled={mutationDisabled} onClick={onOpenImport}>가져오기</button>
+        <a href="/api/document/export" download="LocalFrame.localframe.json">문서 JSON</a>
         <div ref={exportMenuRef} className="export-menu-wrap">
           <button
             ref={exportTriggerRef}
@@ -162,11 +185,20 @@ export function Toolbar({
         <button type="button" aria-label="다시 실행" disabled={mutationDisabled} onClick={onRedo}>↷</button>
       </div>
       <div className="toolbar-group zoom-controls" aria-label="확대 및 축소">
+        <button type="button" aria-label="선택 영역에 맞추기" onClick={requestFitToSelection}>⌖</button>
         <button type="button" aria-label="축소" onClick={() => setZoom(viewport.zoom / 1.2)}>−</button>
         <button type="button" className="zoom-value" onClick={() => setZoom(1)}>
           {Math.round(viewport.zoom * 100)}%
         </button>
         <button type="button" aria-label="확대" onClick={() => setZoom(viewport.zoom * 1.2)}>＋</button>
+      </div>
+      <div className="toolbar-group properties-control">
+        <button
+          type="button"
+          aria-label={propertiesOpen ? '속성 패널 닫기' : '속성 패널 열기'}
+          aria-expanded={propertiesOpen}
+          onClick={onToggleProperties}
+        >속성</button>
       </div>
       <div className="revision-pill" title="서비스 문서 리비전">r{revision}</div>
     </header>

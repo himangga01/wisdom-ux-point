@@ -7,6 +7,7 @@ interface NodeViewProps {
   document: ProjectDocument;
   node: ResolvedNode;
   preview: TransformPreview | null;
+  previews?: TransformPreview[];
   renderPath: string;
   interactive?: boolean;
   instanceOwnerId?: string;
@@ -98,6 +99,7 @@ export function NodeView({
   document,
   node,
   preview,
+  previews = preview === null ? [] : [preview],
   renderPath,
   interactive = true,
   instanceOwnerId,
@@ -105,7 +107,7 @@ export function NodeView({
 }: NodeViewProps) {
   if (!node.visible) return null;
 
-  const geometry = preview?.nodeId === node.id ? preview : node;
+  const geometry = previews.find((candidate) => candidate.nodeId === node.id) ?? node;
   const canInteract = interactive && !node.locked;
   const ownerId = instanceOwnerId ?? (node.type === 'instance' ? node.id : undefined);
   const selectionId = ownerId ?? node.id;
@@ -126,6 +128,7 @@ export function NodeView({
       document={document}
       node={child}
       preview={preview}
+      previews={previews}
       renderPath={`${renderPath}-${index}`}
       interactive={canInteract}
       instanceOwnerId={ownerId}

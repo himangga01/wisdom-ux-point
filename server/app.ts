@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { CommandError } from '../src/model/reducer.js';
 import { LayoutError } from '../src/model/layout.js';
 import { documentIdentifierSchema } from '../src/model/schema.js';
+import { LocalFrameDocumentError } from '../src/model/interchange.js';
 import type { DocumentCommand } from '../src/model/types.js';
 import { AssetError, MAX_ASSET_BYTES, sanitizeSvgDetailed, type AssetStore } from './assets.js';
 import {
@@ -232,6 +233,27 @@ export function createApp(options: CreateAppOptions): express.Express {
   app.get('/api/document', (_request, response) => {
     response.json(options.service.getDocument());
   });
+
+  app.get('/api/document/export', (_request, response) => {
+    response.set({
+      'Content-Disposition': 'attachment; filename="LocalFrame.localframe.json"',
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    response.send(`${JSON.stringify(options.service.getDocument(), null, 2)}\n`);
+  });
+
+  app.post(
+    '/api/document/import',
+    asyncRoute(async (request, response) => {
+      const input = z.object({
+        expectedRevision: z.number().int().nonnegative(),
+        document: z.unknown(),
+      }).strict().parse(request.body);
+      response.json(await options.service.replaceDocument(input.document, input.expectedRevision));
+    }),
+  );
 
   app.get('/api/mcp/document', (request, response) => {
     if (!isLoopbackRequest(request)) {
@@ -640,7 +662,8 @@ export function createApp(options: CreateAppOptions): express.Express {
     if (
       error instanceof z.ZodError ||
       error instanceof CommandError ||
-      error instanceof LayoutError
+      error instanceof LayoutError ||
+      error instanceof LocalFrameDocumentError
     ) {
       response.status(400).json({
         error: 'INVALID_REQUEST',

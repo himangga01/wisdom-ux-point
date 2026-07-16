@@ -24,6 +24,31 @@ afterEach(() => {
 });
 
 describe('editor shell', () => {
+  it('offers an explicit retry after the first document load fails', async () => {
+    const user = userEvent.setup();
+    const api = fixtureApi();
+    api.getDocument.mockRejectedValueOnce(new Error('연결 실패')).mockResolvedValue(rectDocument());
+    render(<App api={api} />);
+
+    expect(await screen.findByText('연결 실패')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '문서 다시 불러오기' }));
+
+    expect(await screen.findByText('Rectangle')).toBeInTheDocument();
+    expect(api.getDocument).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows multi-selection state in properties and toggles the responsive drawer', async () => {
+    const user = userEvent.setup();
+    render(<App api={fixtureApi(twoPageDocument())} />);
+    await screen.findByText('Rectangle');
+    useEditorStore.setState({ selectedIds: ['frame-1', 'rect-1'] });
+
+    expect(await screen.findByText('2개 레이어를 선택했습니다.')).toBeInTheDocument();
+    const toggle = screen.getByRole('button', { name: '속성 패널 열기' });
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByLabelText('속성 패널')).toHaveClass('is-drawer-open');
+  });
   it('renders pages, layers, canvas, and inspect panel from the service document', async () => {
     render(<App api={fixtureApi()} />);
 

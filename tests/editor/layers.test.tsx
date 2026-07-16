@@ -23,6 +23,75 @@ afterEach(() => {
 });
 
 describe('layers panel', () => {
+  it('renames and reparents a layer through explicit controls', async () => {
+    const user = userEvent.setup();
+    const api = fixtureApi();
+    render(<App api={api} />);
+    await screen.findByText('Rectangle');
+
+    await user.click(screen.getByLabelText('Rectangle 이름 바꾸기'));
+    const name = screen.getByLabelText('Rectangle 레이어 이름');
+    await user.clear(name);
+    await user.type(name, 'CTA');
+    await user.keyboard('{Enter}');
+
+    expect(api.execute).toHaveBeenCalledWith(
+      { type: 'updateNode', nodeId: 'rect-1', patch: { name: 'CTA' } },
+      0,
+    );
+
+    await user.selectOptions(screen.getByLabelText('Rectangle 상위 레이어'), '__root__');
+    expect(api.execute).toHaveBeenLastCalledWith({
+      type: 'reparentNode',
+      nodeId: 'rect-1',
+      pageId: 'page-1',
+      parentId: null,
+      index: 1,
+    }, 1);
+  });
+
+  it('deletes an ordinary layer from the explicit layer action', async () => {
+    const user = userEvent.setup();
+    const api = fixtureApi();
+    render(<App api={api} />);
+
+    await user.click(await screen.findByLabelText('Rectangle 삭제'));
+
+    expect(api.execute).toHaveBeenCalledWith(
+      { type: 'deleteNode', nodeId: 'rect-1' },
+      0,
+    );
+  });
+
+  it('creates, renames, marks flow start, selects, and deletes pages', async () => {
+    const user = userEvent.setup();
+    const api = fixtureApi();
+    render(<App api={api} />);
+    await screen.findByText('Rectangle');
+
+    await user.click(screen.getByRole('button', { name: '페이지 추가' }));
+    expect(api.execute).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'createPage',
+      page: expect.objectContaining({ name: '새 페이지', rootIds: [] }),
+    }), 0);
+
+    await user.click(screen.getByLabelText('모바일 앱 페이지 이름 바꾸기'));
+    const input = screen.getByLabelText('모바일 앱 페이지 이름');
+    await user.clear(input);
+    await user.type(input, '홈');
+    await user.keyboard('{Enter}');
+    expect(api.execute).toHaveBeenCalledWith(
+      { type: 'updatePage', pageId: 'page-1', patch: { name: '홈' } },
+      1,
+    );
+
+    await user.click(screen.getByLabelText('모바일 앱 프로토타입 시작으로 설정'));
+    expect(api.execute).toHaveBeenCalledWith(
+      { type: 'updatePage', pageId: 'page-1', patch: { flowStart: true } },
+      2,
+    );
+    expect(screen.getByLabelText('모바일 앱 페이지 삭제')).toBeDisabled();
+  });
   it('sends one reorder command from the layer control', async () => {
     const user = userEvent.setup();
     const api = fixtureApi();

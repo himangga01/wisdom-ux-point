@@ -11,6 +11,8 @@ import type {
 export type CommandErrorCode =
   | 'NODE_NOT_FOUND'
   | 'PAGE_NOT_FOUND'
+  | 'PAGE_ALREADY_EXISTS'
+  | 'LAST_PAGE_REQUIRED'
   | 'NODE_ALREADY_EXISTS'
   | 'NODE_LOCKED'
   | 'INVALID_COMMAND'
@@ -236,7 +238,7 @@ function containsNode(document: ProjectDocument, ancestorId: string, targetId: s
 
 function applyReorder(
   document: ProjectDocument,
-  command: Extract<AtomicDocumentCommand, { type: 'reorderNode' }>,
+  command: Extract<AtomicDocumentCommand, { type: 'reorderNode' | 'reparentNode' }>,
   changedNodeIds: Set<string>,
 ): void {
   const node = nodeOrThrow(document, command.nodeId);
@@ -246,11 +248,21 @@ function applyReorder(
   if (page === undefined) {
     throw new CommandError('PAGE_NOT_FOUND', `Page ${command.pageId} is missing`);
   }
+  const sourcePageId = findPageIdForNode(document, node.id);
+  if (sourcePageId !== page.id) {
+    throw new CommandError(
+      'INVALID_COMMAND',
+      `Node ${node.id} does not belong to page ${page.id}`,
+    );
+  }
 
   let nextParent: SceneNode | undefined;
   if (command.parentId !== null) {
     nextParent = nodeOrThrow(document, command.parentId);
     assertUnlocked(nextParent);
+    if (nextParent.type !== 'frame' && nextParent.type !== 'component') {
+      throw new CommandError('INVALID_COMMAND', `Parent ${nextParent.id} is not a container`);
+    }
     if (containsNode(document, node.id, nextParent.id)) {
       throw new CommandError('INVALID_COMMAND', 'A node cannot be moved inside its descendant');
     }
@@ -272,6 +284,88 @@ function applyReorder(
   }
 
   changedNodeIds.add(node.id);
+}
+
+function applyCreatePage(
+  document: ProjectDocument,
+  command: Extract<AtomicDocumentCommand, { type: 'createPage' }>,
+): void {
+  if (document.pages[command.page.id] !== undefined) {
+    throw new CommandError('PAGE_ALREADY_EXISTS', `Page ${command.page.id} already exists`);
+  }
+  if (command.page.rootIds.length !== 0) {
+    throw new CommandError('INVALID_COMMAND', 'New pages must start with an empty root list');
+  }
+  const page = structuredClone(command.page);
+  if (page.flowStart === true) {
+    for (const current of Object.values(document.pages)) current.flowStart = false;
+  }
+  document.pages[page.id] = page;
+  insertAt(document.pageOrder, page.id, command.index);
+}
+
+function applyUpdatePage(
+  document: ProjectDocument,
+  command: Extract<AtomicDocumentCommand, { type: 'updatePage' }>,
+): void {
+  const page = document.pages[command.pageId];
+  if (page === undefined) {
+    throw new CommandError('PAGE_NOT_FOUND', `Page ${command.pageId} is missing`);
+  }
+  if (Object.keys(command.patch).length === 0) {
+    throw new CommandError('INVALID_COMMAND', 'Page patch must include a change');
+  }
+  if (command.patch.flowStart === true) {
+    for (const current of Object.values(document.pages)) current.flowStart = false;
+  }
+  Object.assign(page, structuredClone(command.patch));
+}
+
+function applyDeletePage(
+  document: ProjectDocument,
+  command: Extract<AtomicDocumentCommand, { type: 'deletePage' }>,
+  changedNodeIds: Set<string>,
+): void {
+  const page = document.pages[command.pageId];
+  if (page === undefined) {
+    throw new CommandError('PAGE_NOT_FOUND', `Page ${command.pageId} is missing`);
+  }
+  if (document.pageOrder.length <= 1) {
+    throw new CommandError('LAST_PAGE_REQUIRED', 'The last page cannot be deleted');
+  }
+
+  const deletedIds = new Set<string>();
+  for (const rootId of page.rootIds) {
+    for (const nodeId of descendantsOf(document, rootId)) deletedIds.add(nodeId);
+  }
+  for (const nodeId of deletedIds) assertUnlocked(nodeOrThrow(document, nodeId));
+  for (const node of Object.values(document.nodes)) {
+    if (
+      node.type === 'instance' &&
+      !deletedIds.has(node.id) &&
+      deletedIds.has(node.componentId)
+    ) {
+      throw new CommandError(
+        'INVALID_COMMAND',
+        `Page ${page.id} contains component ${node.componentId} used outside the page`,
+      );
+    }
+  }
+
+  for (const nodeId of deletedIds) {
+    delete document.nodes[nodeId];
+    changedNodeIds.add(nodeId);
+  }
+  delete document.pages[page.id];
+  document.pageOrder = document.pageOrder.filter((pageId) => pageId !== page.id);
+
+  for (const node of Object.values(document.nodes)) {
+    if (node.prototypeInteraction?.action === 'navigate' &&
+      node.prototypeInteraction.destinationPageId === page.id) {
+      node.prototypeInteraction = null;
+      changedNodeIds.add(node.id);
+    }
+  }
 }
 
 function applyRegisterAsset(
@@ -321,6 +415,18 @@ function applyAtomicCommand(
       break;
     case 'reorderNode':
       applyReorder(document, command, changedNodeIds);
+      break;
+    case 'reparentNode':
+      applyReorder(document, command, changedNodeIds);
+      break;
+    case 'createPage':
+      applyCreatePage(document, command);
+      break;
+    case 'updatePage':
+      applyUpdatePage(document, command);
+      break;
+    case 'deletePage':
+      applyDeletePage(document, command, changedNodeIds);
       break;
     case 'registerAsset':
       applyRegisterAsset(document, command);

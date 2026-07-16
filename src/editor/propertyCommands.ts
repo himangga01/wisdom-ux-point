@@ -90,13 +90,20 @@ export function finiteNumber(value: string, label: string, rule: NumericRule = {
   return parsed;
 }
 
-export function buildGeometryCommand(nodeId: string, draft: GeometryDraft): DocumentCommand {
+export function buildGeometryCommand(
+  nodeId: string,
+  draft: GeometryDraft,
+  options: { includePosition?: boolean } = {},
+): DocumentCommand {
+  const includePosition = options.includePosition !== false;
   return {
     type: 'updateNode',
     nodeId,
     patch: {
-      x: finiteNumber(draft.x, 'X'),
-      y: finiteNumber(draft.y, 'Y'),
+      ...(includePosition ? {
+        x: finiteNumber(draft.x, 'X'),
+        y: finiteNumber(draft.y, 'Y'),
+      } : {}),
       width: finiteNumber(draft.width, '너비', { minimum: 0 }),
       height: finiteNumber(draft.height, '높이', { minimum: 0 }),
       rotation: finiteNumber(draft.rotation, '회전'),

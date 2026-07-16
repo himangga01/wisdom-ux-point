@@ -394,7 +394,7 @@ describe('properties panel', () => {
     await user.type(screen.getByLabelText('불투명도'), '0.9');
     await user.click(screen.getByRole('button', { name: '스타일 적용' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('변경을 저장하지 못했습니다');
-    expect(screen.getByRole('alert')).toHaveTextContent('opacity must be at most 1');
+    expect(screen.getByRole('alert')).toHaveTextContent('불투명도는 1 이하여야 합니다');
   });
 
   it('creates a component and an instance with model-valid atomic commands', async () => {
