@@ -137,6 +137,71 @@ describe('document schema', () => {
 
     expect(() => parseDocument(document)).toThrow(/record key.*embedded id/i);
   });
+
+  it.each(['image', 'svg'] as const)(
+    'rejects a %s node whose asset does not exist',
+    (nodeType) => {
+      const document = createDefaultDocument('상품 화면');
+      const nodeId = `${nodeType}-missing-asset`;
+      document.nodes[nodeId] =
+        nodeType === 'image'
+          ? {
+              ...baseNode(nodeId, null),
+              type: 'image',
+              assetId: 'asset-missing',
+              fit: 'fill',
+            }
+          : {
+              ...baseNode(nodeId, null),
+              type: 'svg',
+              assetId: 'asset-missing',
+            };
+      document.pages['page-product']!.rootIds.push(nodeId);
+
+      expect(() => parseDocument(document)).toThrow(/asset.*does not exist/i);
+    },
+  );
+
+  it('rejects an instance override whose asset does not exist', () => {
+    const document = createDefaultDocument('상품 화면');
+    document.nodes['component-1'] = {
+      ...baseNode('component-1', null),
+      type: 'component',
+      componentKey: 'component-key-1',
+      autoLayout: null,
+    };
+    document.nodes['instance-1'] = {
+      ...baseNode('instance-1', null),
+      type: 'instance',
+      componentId: 'component-1',
+      overrides: {
+        'master-image': { assetId: 'asset-missing' },
+      },
+    };
+    document.pages['page-product']!.rootIds.push('component-1', 'instance-1');
+
+    expect(() => parseDocument(document)).toThrow(/asset.*does not exist/i);
+  });
+
+  it('rejects wrong-variant fields instead of silently stripping them', () => {
+    const document = createDefaultDocument('상품 화면');
+    document.nodes['rect-with-text'] = {
+      ...baseNode('rect-with-text', null),
+      text: 'not valid on a rect',
+    } as never;
+    document.pages['page-product']!.rootIds.push('rect-with-text');
+
+    expect(() => parseDocument(document)).toThrow(/unrecognized key|text/i);
+  });
+
+  it('rejects unknown document fields instead of silently stripping them', () => {
+    const document = {
+      ...createDefaultDocument('상품 화면'),
+      unknownDocumentField: true,
+    };
+
+    expect(() => parseDocument(document)).toThrow(/unrecognized key|unknownDocumentField/i);
+  });
 });
 
 describe('document invariants', () => {
@@ -184,6 +249,61 @@ describe('document invariants', () => {
 
     expect(validateInvariants(document)).toContainEqual(
       expect.objectContaining({ code: 'DUPLICATE_ROOT', nodeId: 'frame-product' }),
+    );
+  });
+
+  it('reports missing assets used by nodes and instance overrides', () => {
+    const document = createDefaultDocument('상품 화면');
+    document.nodes['image-1'] = {
+      ...baseNode('image-1', null),
+      type: 'image',
+      assetId: 'missing-image-asset',
+      fit: 'fill',
+    };
+    document.nodes['svg-1'] = {
+      ...baseNode('svg-1', null),
+      type: 'svg',
+      assetId: 'missing-svg-asset',
+    };
+    document.nodes['component-1'] = {
+      ...baseNode('component-1', null),
+      type: 'component',
+      componentKey: 'component-key-1',
+      autoLayout: null,
+    };
+    document.nodes['instance-1'] = {
+      ...baseNode('instance-1', null),
+      type: 'instance',
+      componentId: 'component-1',
+      overrides: {
+        'master-image': { assetId: 'missing-override-asset' },
+      },
+    };
+    document.pages['page-product']!.rootIds.push(
+      'image-1',
+      'svg-1',
+      'component-1',
+      'instance-1',
+    );
+
+    expect(validateInvariants(document)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'INVALID_ASSET_REFERENCE',
+          nodeId: 'image-1',
+          assetId: 'missing-image-asset',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_ASSET_REFERENCE',
+          nodeId: 'svg-1',
+          assetId: 'missing-svg-asset',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_ASSET_REFERENCE',
+          nodeId: 'instance-1',
+          assetId: 'missing-override-asset',
+        }),
+      ]),
     );
   });
 });

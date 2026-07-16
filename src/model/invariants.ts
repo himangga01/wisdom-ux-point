@@ -14,7 +14,8 @@ export type InvariantCode =
   | 'INVALID_COMPONENT_REFERENCE'
   | 'INVALID_PROTOTYPE_DESTINATION'
   | 'RECORD_ID_MISMATCH'
-  | 'DUPLICATE_ROOT';
+  | 'DUPLICATE_ROOT'
+  | 'INVALID_ASSET_REFERENCE';
 
 export interface InvariantIssue {
   code: InvariantCode;
@@ -179,6 +180,29 @@ export function validateInvariants(document: ProjectDocument): InvariantIssue[] 
           nodeId: node.id,
         });
       }
+
+      for (const override of Object.values(node.overrides)) {
+        if (override.assetId !== undefined && document.assets[override.assetId] === undefined) {
+          issues.push({
+            code: 'INVALID_ASSET_REFERENCE',
+            message: `Instance ${node.id} references missing asset ${override.assetId}`,
+            nodeId: node.id,
+            assetId: override.assetId,
+          });
+        }
+      }
+    }
+
+    if (
+      (node.type === 'image' || node.type === 'svg') &&
+      document.assets[node.assetId] === undefined
+    ) {
+      issues.push({
+        code: 'INVALID_ASSET_REFERENCE',
+        message: `Node ${node.id} references missing asset ${node.assetId}`,
+        nodeId: node.id,
+        assetId: node.assetId,
+      });
     }
 
     const interaction = node.prototypeInteraction;

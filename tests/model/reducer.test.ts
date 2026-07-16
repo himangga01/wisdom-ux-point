@@ -3,8 +3,11 @@ import { describe, expect, it } from 'vitest';
 import { createDefaultDocument } from '../../src/model/factory.js';
 import { applyCommand } from '../../src/model/reducer.js';
 import type {
+  ComponentNode,
   CreateNodeCommand,
   FrameNode,
+  ImageNode,
+  InstanceNode,
   ProjectDocument,
   RectNode,
   TextNode,
@@ -53,6 +56,32 @@ function text(id: string, parentId: string | null = 'frame-product'): TextNode {
     fontWeight: 400,
     lineHeight: 24,
     textAlign: 'left',
+  };
+}
+
+function image(id: string, assetId: string): ImageNode {
+  return {
+    ...rect(id),
+    type: 'image',
+    assetId,
+    fit: 'fill',
+  };
+}
+
+function component(id: string): ComponentNode {
+  return {
+    ...frame(id),
+    type: 'component',
+    componentKey: `${id}-key`,
+  };
+}
+
+function instance(id: string, componentId: string): InstanceNode {
+  return {
+    ...rect(id),
+    type: 'instance',
+    componentId,
+    overrides: {},
   };
 }
 
@@ -185,5 +214,67 @@ describe('applyCommand', () => {
     expect(atLimit.nodes['rect-over-limit']).toBeUndefined();
     expect(atLimit.nodes['frame-product']?.children).toHaveLength(499);
     expect(atLimit.revision).toBe(1);
+  });
+
+  it('atomically rejects creation of an image with a missing asset', () => {
+    const document = createDefaultDocument('Reducer fixture');
+
+    expect(() =>
+      applyCommand(document, {
+        type: 'createNode',
+        pageId: 'page-product',
+        node: image('image-1', 'asset-missing'),
+      }),
+    ).toThrow(/asset.*does not exist/i);
+    expect(document.nodes['image-1']).toBeUndefined();
+    expect(document.revision).toBe(0);
+  });
+
+  it('atomically rejects an instance override with a missing asset', () => {
+    const withInstance = applyCommand(createDefaultDocument('Reducer fixture'), {
+      type: 'batch',
+      operations: [
+        { type: 'createNode', pageId: 'page-product', node: component('component-1') },
+        { type: 'createNode', pageId: 'page-product', node: instance('instance-1', 'component-1') },
+      ],
+    }).document;
+
+    expect(() =>
+      applyCommand(
+        withInstance,
+        updateNode('instance-1', {
+          overrides: { 'master-image': { assetId: 'asset-missing' } },
+        }),
+      ),
+    ).toThrow(/asset.*does not exist/i);
+    expect((withInstance.nodes['instance-1'] as InstanceNode).overrides).toEqual({});
+    expect(withInstance.revision).toBe(1);
+  });
+
+  it('rejects wrong-variant fields on a created node instead of preserving them', () => {
+    const document = createDefaultDocument('Reducer fixture');
+    const malformedRect = {
+      ...rect('rect-with-text'),
+      text: 'not valid on a rect',
+    } as never;
+
+    expect(() =>
+      applyCommand(document, {
+        type: 'createNode',
+        pageId: 'page-product',
+        node: malformedRect,
+      }),
+    ).toThrow(/unrecognized key|text/i);
+    expect(document.nodes['rect-with-text']).toBeUndefined();
+    expect(document.revision).toBe(0);
+  });
+
+  it('rejects unknown command types instead of incrementing revision', () => {
+    const document = createDefaultDocument('Reducer fixture');
+
+    expect(() => applyCommand(document, { type: 'futureCommand' } as never)).toThrow(
+      /unsupported command type|invalid command/i,
+    );
+    expect(document.revision).toBe(0);
   });
 });

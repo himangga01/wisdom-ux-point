@@ -66,17 +66,17 @@ const frameNodeSchema = z.object({
   type: z.literal('frame'),
   autoLayout: autoLayoutSchema.nullable(),
   clipContent: z.boolean().optional(),
-});
+}).strict();
 
 const rectNodeSchema = z.object({
   ...baseNodeShape,
   type: z.literal('rect'),
-});
+}).strict();
 
 const ellipseNodeSchema = z.object({
   ...baseNodeShape,
   type: z.literal('ellipse'),
-});
+}).strict();
 
 const textNodeSchema = z.object({
   ...baseNodeShape,
@@ -87,20 +87,20 @@ const textNodeSchema = z.object({
   fontWeight: z.number().finite().positive(),
   lineHeight: z.number().finite().positive(),
   textAlign: z.enum(['left', 'center', 'right']),
-});
+}).strict();
 
 const imageNodeSchema = z.object({
   ...baseNodeShape,
   type: z.literal('image'),
   assetId: z.string().min(1),
   fit: z.enum(['fill', 'fit', 'crop']),
-});
+}).strict();
 
 const svgNodeSchema = z.object({
   ...baseNodeShape,
   type: z.literal('svg'),
   assetId: z.string().min(1),
-});
+}).strict();
 
 const componentNodeSchema = z.object({
   ...baseNodeShape,
@@ -108,7 +108,7 @@ const componentNodeSchema = z.object({
   componentKey: z.string().min(1),
   autoLayout: autoLayoutSchema.nullable(),
   clipContent: z.boolean().optional(),
-});
+}).strict();
 
 const instanceOverrideSchema = z.object({
   text: z.string().optional(),
@@ -122,7 +122,7 @@ const instanceNodeSchema = z.object({
   type: z.literal('instance'),
   componentId: z.string().min(1),
   overrides: z.record(z.string(), instanceOverrideSchema),
-});
+}).strict();
 
 export const sceneNodeSchema = z.discriminatedUnion('type', [
   frameNodeSchema,
@@ -162,6 +162,7 @@ export const projectDocumentSchema = z
     nodes: z.record(z.string(), sceneNodeSchema),
     assets: z.record(z.string(), assetMetadataSchema),
   })
+  .strict()
   .superRefine((document, context) => {
     for (const [pageKey, page] of Object.entries(document.pages)) {
       if (page.id !== pageKey) {
@@ -212,6 +213,29 @@ export const projectDocumentSchema = z
           message: `Node record key ${nodeKey} must match embedded id ${node.id}`,
           path: ['nodes', nodeKey, 'id'],
         });
+      }
+
+      if (
+        (node.type === 'image' || node.type === 'svg') &&
+        document.assets[node.assetId] === undefined
+      ) {
+        context.addIssue({
+          code: 'custom',
+          message: `Asset ${node.assetId} does not exist`,
+          path: ['nodes', nodeKey, 'assetId'],
+        });
+      }
+
+      if (node.type === 'instance') {
+        for (const [masterNodeId, override] of Object.entries(node.overrides)) {
+          if (override.assetId !== undefined && document.assets[override.assetId] === undefined) {
+            context.addIssue({
+              code: 'custom',
+              message: `Asset ${override.assetId} does not exist`,
+              path: ['nodes', nodeKey, 'overrides', masterNodeId, 'assetId'],
+            });
+          }
+        }
       }
     }
 

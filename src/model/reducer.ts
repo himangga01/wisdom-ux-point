@@ -292,7 +292,17 @@ function applyAtomicCommand(
     case 'reorderNode':
       applyReorder(document, command, changedNodeIds);
       break;
+    default:
+      assertNever(command);
   }
+}
+
+function assertNever(command: never): never {
+  const commandType =
+    typeof command === 'object' && command !== null && 'type' in command
+      ? String((command as { type: unknown }).type)
+      : 'unknown';
+  throw new CommandError('INVALID_COMMAND', `Unsupported command type: ${commandType}`);
 }
 
 export function applyCommand(
