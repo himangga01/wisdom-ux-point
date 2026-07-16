@@ -168,6 +168,15 @@ export class JsonRepository {
     return structuredClone(this.recoveryStatus);
   }
 
+  async loadBackupForRetention(): Promise<ProjectDocument | null> {
+    try {
+      return await readValidDocument(this.backupPath, this.validator);
+    } catch (error) {
+      if (isMissing(error) || error instanceof DocumentCorruptionError) return null;
+      throw error;
+    }
+  }
+
   async load(): Promise<ProjectDocument | null> {
     try {
       const document = await readValidDocument(this.documentPath, this.validator);

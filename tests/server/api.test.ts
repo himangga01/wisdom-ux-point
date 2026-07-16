@@ -1,5 +1,7 @@
 import { get } from 'node:http';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, rm, stat, truncate, utimes, writeFile } from 'node:fs/promises';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -7,12 +9,15 @@ import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../../server/app.js';
+import { AssetStore } from '../../server/assets.js';
 import { DocumentService } from '../../server/documentService.js';
 import { Exporter } from '../../server/exporter.js';
 import { startLocalFrameServer } from '../../server/main.js';
 import { JsonRepository } from '../../server/repository.js';
+import { WorkspaceStorageCoordinator } from '../../server/storageQuota.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
 import type {
+  AssetMetadata,
   ProjectDocument,
   RectNode,
   UpdateNodeCommand,
@@ -64,6 +69,34 @@ function rect(id: string): RectNode {
     horizontalSizing: 'fixed',
     verticalSizing: 'fixed',
   };
+}
+
+function addAssetImage(document: ProjectDocument, asset: AssetMetadata, nodeId: string): void {
+  document.assets[asset.id] = asset;
+  document.nodes[nodeId] = {
+    id: nodeId,
+    type: 'image',
+    name: nodeId,
+    parentId: 'frame-product',
+    children: [],
+    x: 0,
+    y: 0,
+    width: 10,
+    height: 10,
+    rotation: 0,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    fill: 'transparent',
+    stroke: 'transparent',
+    strokeWidth: 0,
+    cornerRadius: 0,
+    horizontalSizing: 'fixed',
+    verticalSizing: 'fixed',
+    assetId: asset.id,
+    fit: 'fit',
+  };
+  document.nodes['frame-product']!.children.push(nodeId);
 }
 
 afterEach(async () => {
@@ -821,6 +854,263 @@ describe('Local Document Service API', () => {
       await running.close();
     }
   });
+
+  it('drains an active export lease before closing the service and leaves exact restart quota usable', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const seededStore = new AssetStore(workspaceDirectory);
+    const asset = await seededStore.put(pngBytes, 'image/png');
+    const document = createDefaultDocument('Shutdown export lease');
+    addAssetImage(document, asset, 'shutdown-image');
+    await new JsonRepository(workspaceDirectory).save(document);
+    const running = await startLocalFrameServer({ workspaceDirectory, port: 0 });
+    const address = running.server.address();
+    if (address === null || typeof address === 'string') {
+      await running.close();
+      throw new Error('Expected a TCP test server address');
+    }
+    const originalRead = running.assetStore.read.bind(running.assetStore);
+    let markReadStarted!: () => void;
+    let releaseRead!: () => void;
+    const readStarted = new Promise<void>((resolve) => { markReadStarted = resolve; });
+    const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+    vi.spyOn(running.assetStore, 'read').mockImplementation(async (assetId) => {
+      markReadStarted();
+      await readGate;
+      return originalRead(assetId);
+    });
+    const exporting = fetch(`http://127.0.0.1:${address.port}/api/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedRevision: 0,
+        pageId: 'page-product',
+        format: 'svg',
+      }),
+    });
+    await readStarted;
+
+    await running.service.execute({ type: 'deleteNode', nodeId: 'shutdown-image' }, 0);
+    for (let index = 0; index < 100; index += 1) {
+      await running.service.execute({
+        type: 'updateNode',
+        nodeId: 'frame-product',
+        patch: { x: index + 1 },
+      }, index + 1);
+    }
+    expect(running.service.retainsAsset(asset.id)).toBe(false);
+
+    const closing = running.close();
+    releaseRead();
+    const exportResponse = await exporting;
+    expect(exportResponse.status).toBe(201);
+    await closing;
+    await expect(originalRead(asset.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+
+    const restarted = await startLocalFrameServer({ workspaceDirectory, port: 0 });
+    try {
+      const secondBytes = Buffer.concat([pngBytes, Buffer.from([1])]);
+      const exactStore = new AssetStore(
+        workspaceDirectory,
+        new WorkspaceStorageCoordinator(workspaceDirectory, {
+          workspaceBytes: 1024 * 1024,
+          assetBytes: secondBytes.length,
+          exportBytes: 1024 * 1024,
+          exportFiles: 10,
+        }),
+      );
+      await expect(exactStore.put(secondBytes, 'image/png')).resolves.toMatchObject({
+        id: expect.any(String),
+      });
+    } finally {
+      await restarted.close();
+    }
+  }, 20_000);
+
+  it('collects a clean-restart orphan before accepting quota-facing requests', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const seededStore = new AssetStore(workspaceDirectory);
+    const orphan = await seededStore.put(pngBytes, 'image/png');
+    await new JsonRepository(workspaceDirectory).save(createDefaultDocument('No asset references'));
+
+    const running = await startLocalFrameServer({ workspaceDirectory, port: 0 });
+    try {
+      await expect(running.assetStore.read(orphan.id)).rejects.toMatchObject({
+        code: 'ASSET_NOT_FOUND',
+      });
+    } finally {
+      await running.close();
+    }
+  });
+
+  it('loads a valid persisted backup into startup retention before garbage collection', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const seededStore = new AssetStore(workspaceDirectory);
+    const asset = await seededStore.put(pngBytes, 'image/png');
+    const backup = createDefaultDocument('Referenced backup');
+    addAssetImage(backup, asset, 'backup-image');
+    const current = createDefaultDocument('Unreferenced current');
+    current.revision = 1;
+    const repository = new JsonRepository(workspaceDirectory);
+    await repository.save(backup);
+    await repository.save(current);
+
+    const running = await startLocalFrameServer({ workspaceDirectory, port: 0 });
+    try {
+      expect(running.service.retainsAsset(asset.id)).toBe(true);
+      await expect(running.assetStore.read(asset.id)).resolves.toMatchObject({
+        metadata: { id: asset.id },
+      });
+    } finally {
+      await running.close();
+    }
+  });
+
+  it('fails startup explicitly when initial asset garbage collection fails', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const failure = new Error('injected startup GC failure');
+    const collect = vi.spyOn(AssetStore.prototype, 'collectGarbage').mockRejectedValueOnce(failure);
+
+    try {
+      const result = await startLocalFrameServer({ workspaceDirectory, port: 0 }).then(
+        (running) => ({ running }),
+        (error: unknown) => ({ error }),
+      );
+      if ('running' in result) await result.running.close();
+
+      expect(result).toMatchObject({ error: failure });
+      expect(collect).toHaveBeenCalledTimes(1);
+    } finally {
+      collect.mockRestore();
+    }
+  });
+
+  it('returns the same bounded shutdown promise for repeated close calls', async () => {
+    const running = await startLocalFrameServer({
+      workspaceDirectory: await temporaryDirectory(),
+      port: 0,
+    });
+
+    const closing = running.close();
+    expect(running.close()).toBe(closing);
+    await expect(closing).resolves.toBeUndefined();
+    await expect(running.close()).resolves.toBeUndefined();
+    expect(running.server.listening).toBe(false);
+  });
+
+  it('bounds shutdown and reports when an incomplete active HTTP request must be forced closed', async () => {
+    const running = await startLocalFrameServer({
+      workspaceDirectory: await temporaryDirectory(),
+      port: 0,
+      shutdownTimeoutMs: 50,
+    });
+    const address = running.server.address();
+    if (address === null || typeof address === 'string') {
+      await running.close();
+      throw new Error('Expected a TCP test server address');
+    }
+    const socket = connect(address.port, '127.0.0.1');
+    socket.on('error', () => undefined);
+    await once(socket, 'connect');
+    socket.write([
+      'POST /api/export HTTP/1.1',
+      `Host: 127.0.0.1:${address.port}`,
+      'Content-Type: application/json',
+      'Content-Length: 1000',
+      '',
+      '{',
+    ].join('\r\n'));
+
+    const closing = running.close();
+    const outcome = await Promise.race([
+      closing.then(
+        () => ({ state: 'resolved' as const }),
+        (error: unknown) => ({ state: 'rejected' as const, error }),
+      ),
+      new Promise<{ state: 'hung' }>((resolve) =>
+        setTimeout(() => resolve({ state: 'hung' }), 500)),
+    ]);
+    try {
+      expect(outcome).toMatchObject({
+        state: 'rejected',
+        error: { code: 'SERVER_SHUTDOWN_TIMEOUT' },
+      });
+      expect(running.close()).toBe(closing);
+    } finally {
+      socket.destroy();
+      await closing.catch(() => undefined);
+    }
+  });
+
+  it('aborts a forced active export handler, releases its lease, and drains cleanup before service close', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const seededStore = new AssetStore(workspaceDirectory);
+    const asset = await seededStore.put(pngBytes, 'image/png');
+    const document = createDefaultDocument('Forced export lease');
+    addAssetImage(document, asset, 'forced-image');
+    await new JsonRepository(workspaceDirectory).save(document);
+    const running = await startLocalFrameServer({
+      workspaceDirectory,
+      port: 0,
+      shutdownTimeoutMs: 50,
+    });
+    const address = running.server.address();
+    if (address === null || typeof address === 'string') {
+      await running.close();
+      throw new Error('Expected a TCP test server address');
+    }
+    const originalRead = running.assetStore.read.bind(running.assetStore);
+    let markReadStarted!: () => void;
+    let releaseRead!: () => void;
+    const readStarted = new Promise<void>((resolve) => { markReadStarted = resolve; });
+    const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+    vi.spyOn(running.assetStore, 'read').mockImplementation(async (assetId) => {
+      markReadStarted();
+      await readGate;
+      return originalRead(assetId);
+    });
+    const exporting = fetch(`http://127.0.0.1:${address.port}/api/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedRevision: 0,
+        pageId: 'page-product',
+        format: 'svg',
+      }),
+    }).then(
+      (response) => ({ response }),
+      (error: unknown) => ({ error }),
+    );
+    await readStarted;
+    await running.service.execute({ type: 'deleteNode', nodeId: 'forced-image' }, 0);
+    for (let index = 0; index < 100; index += 1) {
+      await running.service.execute({
+        type: 'updateNode',
+        nodeId: 'frame-product',
+        patch: { x: index + 1 },
+      }, index + 1);
+    }
+    expect(running.service.retainsAsset(asset.id)).toBe(false);
+
+    const closing = running.close();
+    await expect(closing).rejects.toMatchObject({ code: 'SERVER_SHUTDOWN_TIMEOUT' });
+    await expect(originalRead(asset.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+
+    releaseRead();
+    await exporting;
+    expect(running.close()).toBe(closing);
+  }, 20_000);
 
   it('serves the production editor and never falls back over unknown API routes', async () => {
     const { service } = await createHarness();

@@ -232,6 +232,53 @@ describe('AssetStore', () => {
     await expect(store.read(asset.id)).resolves.toMatchObject({ metadata: { id: asset.id } });
   });
 
+  it('coalesces concurrent last-lease releases while cleanup is already running', async () => {
+    const store = new AssetStore(await temporaryDirectory());
+    const assets = await Promise.all([0, 1, 2].map((suffix) =>
+      store.put(Buffer.concat([pngBytes, Buffer.from([suffix])]), 'image/png')));
+    const releases = await Promise.all(assets.map((asset) => store.leaseAssets([asset.id])));
+    let cleanupCalls = 0;
+    let markFirstCleanup!: () => void;
+    let releaseFirstCleanup!: () => void;
+    const firstCleanup = new Promise<void>((resolve) => { markFirstCleanup = resolve; });
+    const firstCleanupGate = new Promise<void>((resolve) => { releaseFirstCleanup = resolve; });
+    store.setLeaseCleanupWakeup(async () => {
+      cleanupCalls += 1;
+      if (cleanupCalls === 1) {
+        markFirstCleanup();
+        await firstCleanupGate;
+      }
+    });
+
+    await releases[0]!();
+    await firstCleanup;
+    await Promise.all([releases[1]!(), releases[2]!()]);
+    releaseFirstCleanup();
+    await store.waitForLeaseCleanup();
+
+    expect(cleanupCalls).toBe(2);
+  });
+
+  it('schedules cleanup after rolling back a partially acquired asset lease set', async () => {
+    const workspace = await temporaryDirectory();
+    const store = new AssetStore(workspace);
+    const asset = await store.put(pngBytes, 'image/png');
+    const service = new DocumentService(
+      new JsonRepository(workspace),
+      createDefaultDocument('Partial lease cleanup'),
+      { historyEntries: 0 },
+    );
+    createApp({ service, assetStore: store });
+
+    await expect(store.leaseAssets([asset.id, 'f'.repeat(64)])).rejects.toMatchObject({
+      code: 'ASSET_NOT_FOUND',
+    });
+    await store.waitForLeaseCleanup();
+
+    await expect(store.read(asset.id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+    await service.close();
+  });
+
   it('protects an active staged asset from unrelated garbage collection', async () => {
     const workspace = await temporaryDirectory();
     const store = new AssetStore(workspace);

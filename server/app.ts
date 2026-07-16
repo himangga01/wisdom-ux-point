@@ -119,6 +119,39 @@ export interface CreateAppOptions {
   figmaTimeoutMs?: number;
   exporter?: Exporter;
   staticDirectory?: string;
+  requestRegistry?: AsyncRequestRegistry;
+}
+
+export class AsyncRequestRegistry {
+  private active = 0;
+  private readonly idleWaiters = new Set<() => void>();
+
+  run<T>(operation: () => Promise<T>): Promise<T> {
+    this.active += 1;
+    return operation().finally(() => {
+      this.active -= 1;
+      if (this.active !== 0) return;
+      for (const resolve of this.idleWaiters) resolve();
+      this.idleWaiters.clear();
+    });
+  }
+
+  async waitForIdle(timeoutMs: number): Promise<boolean> {
+    if (this.active === 0) return true;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (idle: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.idleWaiters.delete(onIdle);
+        resolve(idle);
+      };
+      const onIdle = (): void => finish(true);
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      this.idleWaiters.add(onIdle);
+    });
+  }
 }
 
 export class SseClientRegistry {
@@ -141,9 +174,11 @@ export class SseClientRegistry {
 
 function asyncRoute(
   handler: (request: express.Request, response: express.Response) => Promise<void>,
+  registry?: AsyncRequestRegistry,
 ): RequestHandler {
   return (request, response, next) => {
-    void handler(request, response).catch(next);
+    const operation = (): Promise<void> => handler(request, response);
+    void (registry === undefined ? operation() : registry.run(operation)).catch(next);
   };
 }
 
@@ -216,6 +251,9 @@ function importMimeType(file: Express.Multer.File): string {
 
 export function createApp(options: CreateAppOptions): express.Express {
   const app = express();
+  const trackedAsyncRoute = (
+    handler: (request: express.Request, response: express.Response) => Promise<void>,
+  ): RequestHandler => asyncRoute(handler, options.requestRegistry);
   if (options.assetStore !== undefined) {
     options.service.setAssetGarbageCollector(async (retainedAssetIds) => {
       await options.assetStore!.collectGarbage(retainedAssetIds);
@@ -305,7 +343,7 @@ export function createApp(options: CreateAppOptions): express.Express {
 
   app.post(
     '/api/document/import',
-    asyncRoute(async (request, response) => {
+    trackedAsyncRoute(async (request, response) => {
       const requestAbort = observeRequestAbort(request, response);
       try {
         const input = z.object({
@@ -367,7 +405,7 @@ export function createApp(options: CreateAppOptions): express.Express {
 
   app.post(
     '/api/commands',
-    asyncRoute(async (request, response) => {
+    trackedAsyncRoute(async (request, response) => {
       const input = parseCommandPayload(commandRequestSchema, request.body);
       const result = await options.service.execute(
         input.command as DocumentCommand,
@@ -379,7 +417,7 @@ export function createApp(options: CreateAppOptions): express.Express {
 
   app.post(
     '/api/mcp/commands',
-    asyncRoute(async (request, response) => {
+    trackedAsyncRoute(async (request, response) => {
       if (!isLoopbackRequest(request)) {
         response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
         return;
@@ -395,7 +433,7 @@ export function createApp(options: CreateAppOptions): express.Express {
 
   app.post(
     '/api/commands/validate',
-    asyncRoute(async (request, response) => {
+    trackedAsyncRoute(async (request, response) => {
       const input = parseCommandPayload(commandRequestSchema, request.body);
       response.json(await options.service.validateCommand(
         input.command as DocumentCommand,
@@ -406,7 +444,7 @@ export function createApp(options: CreateAppOptions): express.Express {
 
   app.post(
     '/api/mcp/commands/validate',
-    asyncRoute(async (request, response) => {
+    trackedAsyncRoute(async (request, response) => {
       if (!isLoopbackRequest(request)) {
         response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
         return;
@@ -421,7 +459,7 @@ export function createApp(options: CreateAppOptions): express.Express {
 
   app.post(
     '/api/history/undo',
-    asyncRoute(async (request, response) => {
+    trackedAsyncRoute(async (request, response) => {
       const input = historyRequestSchema.parse(request.body);
       response.json(await options.service.undo(input.expectedRevision));
     }),
@@ -429,7 +467,7 @@ export function createApp(options: CreateAppOptions): express.Express {
 
   app.post(
     '/api/history/redo',
-    asyncRoute(async (request, response) => {
+    trackedAsyncRoute(async (request, response) => {
       const input = historyRequestSchema.parse(request.body);
       response.json(await options.service.redo(input.expectedRevision));
     }),
@@ -493,7 +531,7 @@ export function createApp(options: CreateAppOptions): express.Express {
     app.post(
       '/api/import/assets',
       importUpload.single('file'),
-      asyncRoute(async (request, response) => {
+      trackedAsyncRoute(async (request, response) => {
         const requestAbort = observeRequestAbort(request, response);
         try {
         if (request.file === undefined) {
@@ -579,7 +617,7 @@ export function createApp(options: CreateAppOptions): express.Express {
 
     app.post(
       '/api/import/figma',
-      asyncRoute(async (request, response) => {
+      trackedAsyncRoute(async (request, response) => {
         if (!isLoopbackRequest(request)) {
           response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
           return;
@@ -603,7 +641,7 @@ export function createApp(options: CreateAppOptions): express.Express {
 
     app.get(
       '/api/assets/:assetId',
-      asyncRoute(async (request, response) => {
+      trackedAsyncRoute(async (request, response) => {
         const assetId = request.params.assetId;
         const asset = await options.assetStore!.read(
           typeof assetId === 'string' ? assetId : '',
@@ -622,7 +660,7 @@ export function createApp(options: CreateAppOptions): express.Express {
   if (options.exporter !== undefined) {
     app.post(
       '/api/mcp/export',
-      asyncRoute(async (request, response) => {
+      trackedAsyncRoute(async (request, response) => {
         if (!isLoopbackRequest(request)) {
           response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
           return;
@@ -633,32 +671,42 @@ export function createApp(options: CreateAppOptions): express.Express {
         if (pageId === undefined) {
           throw new CommandError('PAGE_NOT_FOUND', 'No page is available for export');
         }
-        const result = await options.exporter!.export(document, {
-          pageId,
-          ...(input.nodeIds === undefined ? {} : { nodeIds: input.nodeIds }),
-          format: input.format,
-        });
-        response.status(201).json(result);
+        const requestAbort = observeRequestAbort(request, response);
+        try {
+          const result = await options.exporter!.export(document, {
+            pageId,
+            ...(input.nodeIds === undefined ? {} : { nodeIds: input.nodeIds }),
+            format: input.format,
+          }, requestAbort.signal);
+          response.status(201).json(result);
+        } finally {
+          requestAbort.dispose();
+        }
       }),
     );
 
     app.post(
       '/api/export',
-      asyncRoute(async (request, response) => {
+      trackedAsyncRoute(async (request, response) => {
         const input = exportRequestSchema.parse(request.body);
         const document = options.service.getDocumentAtRevision(input.expectedRevision);
-        const result = await options.exporter!.export(document, {
-          pageId: input.pageId,
-          ...(input.nodeIds === undefined ? {} : { nodeIds: input.nodeIds }),
-          format: input.format,
-        });
-        response.status(201).json(result);
+        const requestAbort = observeRequestAbort(request, response);
+        try {
+          const result = await options.exporter!.export(document, {
+            pageId: input.pageId,
+            ...(input.nodeIds === undefined ? {} : { nodeIds: input.nodeIds }),
+            format: input.format,
+          }, requestAbort.signal);
+          response.status(201).json(result);
+        } finally {
+          requestAbort.dispose();
+        }
       }),
     );
 
     app.get(
       '/api/exports/:exportId',
-      asyncRoute(async (request, response) => {
+      trackedAsyncRoute(async (request, response) => {
         const exportId = request.params.exportId;
         const stored = await options.exporter!.read(typeof exportId === 'string' ? exportId : '');
         response.set({

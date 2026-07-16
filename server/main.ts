@@ -3,7 +3,7 @@ import type { Server } from 'node:http';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { createApp, SseClientRegistry } from './app.js';
+import { AsyncRequestRegistry, createApp, SseClientRegistry } from './app.js';
 import { AssetStore } from './assets.js';
 import { DocumentService } from './documentService.js';
 import { Exporter } from './exporter.js';
@@ -12,6 +12,16 @@ import { WorkspaceStorageCoordinator } from './storageQuota.js';
 
 export const LOOPBACK_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4310;
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+
+export class ServerShutdownTimeoutError extends Error {
+  readonly code = 'SERVER_SHUTDOWN_TIMEOUT';
+
+  constructor(readonly timeoutMs: number) {
+    super(`LocalFrame HTTP shutdown exceeded ${timeoutMs} ms and forced active connections closed.`);
+    this.name = 'ServerShutdownTimeoutError';
+  }
+}
 
 export interface StartLocalFrameServerOptions {
   workspaceDirectory?: string;
@@ -19,6 +29,7 @@ export interface StartLocalFrameServerOptions {
   development?: boolean;
   editorOrigin?: string;
   staticDirectory?: string;
+  shutdownTimeoutMs?: number;
 }
 
 export interface RunningLocalFrameServer {
@@ -28,15 +39,35 @@ export interface RunningLocalFrameServer {
   close(): Promise<void>;
 }
 
-function closeServer(server: Server): Promise<void> {
+function closeServer(server: Server, timeoutMs: number): Promise<void> {
+  if (!server.listening) return Promise.resolve();
   return new Promise((resolveClose, reject) => {
-    server.close((error) => {
-      if (error === undefined) {
-        resolveClose();
-      } else {
-        reject(error);
-      }
-    });
+    let forced = false;
+    let settled = false;
+    const finish = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(forceTimer);
+      clearTimeout(hardTimer);
+      if (error === undefined) resolveClose();
+      else reject(error);
+    };
+    const forceTimer = setTimeout(() => {
+      forced = true;
+      server.closeAllConnections();
+    }, timeoutMs);
+    const hardTimer = setTimeout(() => {
+      finish(new ServerShutdownTimeoutError(timeoutMs));
+    }, timeoutMs + Math.max(50, Math.min(timeoutMs, 1_000)));
+    try {
+      server.close((error) => {
+        if (error !== undefined) finish(error);
+        else if (forced) finish(new ServerShutdownTimeoutError(timeoutMs));
+        else finish();
+      });
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error(String(error)));
+    }
   });
 }
 
@@ -56,10 +87,22 @@ export async function startLocalFrameServer(
   const repository = new JsonRepository(workspaceDirectory);
   const service = await DocumentService.open(repository);
   const assetStore = new AssetStore(workspaceDirectory, storage);
+  try {
+    await assetStore.collectGarbage(service.getRetainedAssetIds());
+    await assetStore.waitForLeaseCleanup();
+  } catch (error) {
+    await service.close().catch(() => undefined);
+    throw error;
+  }
   const exporter = new Exporter(workspaceDirectory, assetStore);
   const sseClients = new SseClientRegistry();
+  const requestRegistry = new AsyncRequestRegistry();
   const development = options.development ?? process.env.NODE_ENV !== 'production';
   const port = options.port ?? DEFAULT_PORT;
+  const shutdownTimeoutMs = Math.max(
+    10,
+    Math.min(options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS, 60_000),
+  );
   const editorOrigin = options.editorOrigin ?? (
     development ? 'http://127.0.0.1:5173' : `http://${LOOPBACK_HOST}:${port}`
   );
@@ -67,6 +110,7 @@ export async function startLocalFrameServer(
     service,
     assetStore,
     exporter,
+    requestRegistry,
     sseClients,
     development,
     editorOrigin,
@@ -93,17 +137,42 @@ export async function startLocalFrameServer(
     assetStore,
     close() {
       closePromise ??= (async () => {
-        let serviceError: unknown;
+        const errors: unknown[] = [];
+        const serverClosing = closeServer(server, shutdownTimeoutMs);
+        try {
+          sseClients.closeAll();
+        } catch (error) {
+          errors.push(error);
+        }
+        try {
+          server.closeIdleConnections();
+        } catch (error) {
+          errors.push(error);
+        }
+        try {
+          await serverClosing;
+        } catch (error) {
+          errors.push(error);
+        }
+        const requestDrainGraceMs = Math.max(50, Math.min(shutdownTimeoutMs, 1_000));
+        if (!await requestRegistry.waitForIdle(requestDrainGraceMs)) {
+          if (!errors.some((error) =>
+            error instanceof ServerShutdownTimeoutError)) {
+            errors.push(new ServerShutdownTimeoutError(shutdownTimeoutMs));
+          }
+        }
+        try {
+          await assetStore.waitForLeaseCleanup();
+        } catch (error) {
+          errors.push(error);
+        }
         try {
           await service.close();
         } catch (error) {
-          serviceError = error;
+          errors.push(error);
         }
-        sseClients.closeAll();
-        await closeServer(server);
-        if (serviceError !== undefined) {
-          throw serviceError;
-        }
+        if (errors.length === 1) throw errors[0];
+        if (errors.length > 1) throw new AggregateError(errors, 'LocalFrame shutdown failed');
       })();
       return closePromise;
     },

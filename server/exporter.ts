@@ -29,7 +29,12 @@ function exportId(format: ExportFormat, bytes: Buffer): string {
 
 export class ExportError extends Error {
   constructor(
-    readonly code: 'EXPORT_NOT_FOUND' | 'INVALID_EXPORT' | 'EXPORT_TOO_LARGE' | 'EXPORT_LIMIT_EXCEEDED',
+    readonly code:
+      | 'EXPORT_NOT_FOUND'
+      | 'INVALID_EXPORT'
+      | 'EXPORT_TOO_LARGE'
+      | 'EXPORT_LIMIT_EXCEEDED'
+      | 'EXPORT_ABORTED',
     message: string,
     readonly status = 400,
   ) {
@@ -411,6 +416,26 @@ function assertInside(directory: string, candidate: string): void {
   }
 }
 
+function exportAborted(): ExportError {
+  return new ExportError('EXPORT_ABORTED', '내보내기 요청이 취소되었습니다.', 499);
+}
+
+function assertExportActive(signal?: AbortSignal): void {
+  if (signal?.aborted) throw exportAborted();
+}
+
+function waitForExportOperation<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return operation;
+  if (signal.aborted) return Promise.reject(exportAborted());
+  return new Promise<T>((resolveOperation, rejectOperation) => {
+    const abort = (): void => rejectOperation(exportAborted());
+    signal.addEventListener('abort', abort, { once: true });
+    void operation.then(resolveOperation, rejectOperation).finally(() => {
+      signal.removeEventListener('abort', abort);
+    });
+  });
+}
+
 export class Exporter {
   readonly exportDirectory: string;
 
@@ -422,7 +447,12 @@ export class Exporter {
     this.exportDirectory = join(workspaceDirectory, 'exports');
   }
 
-  async export(document: ProjectDocument, request: ExportRequest): Promise<ExportResult> {
+  async export(
+    document: ProjectDocument,
+    request: ExportRequest,
+    signal?: AbortSignal,
+  ): Promise<ExportResult> {
+    assertExportActive(signal);
     const assetDataUrls: Record<string, string> = {};
     const assetReferences = collectAssetReferences(document, request);
     const preflightEmbeddedBytes = [...assetReferences].reduce((sum, [assetId, references]) => {
@@ -437,6 +467,7 @@ export class Exporter {
     }
     const releaseAssets = await this.assetStore.leaseAssets(assetReferences.keys());
     try {
+      assertExportActive(signal);
       const estimatedEmbeddedBytes = [...assetReferences].reduce((sum, [assetId, references]) => {
         const metadata = document.assets[assetId];
         if (metadata === undefined) {
@@ -449,7 +480,7 @@ export class Exporter {
       }
       let embeddedBytes = 0;
       for (const [assetId, references] of assetReferences) {
-        const stored = await this.assetStore.read(assetId);
+        const stored = await waitForExportOperation(this.assetStore.read(assetId), signal);
         const encoded = stored.bytes.toString('base64');
         embeddedBytes += Buffer.byteLength(encoded) * references;
         if (embeddedBytes > MAX_EMBEDDED_ASSET_BYTES) {
@@ -460,6 +491,7 @@ export class Exporter {
     } finally {
       await releaseAssets();
     }
+    assertExportActive(signal);
     const svg = serializeSvg(document, { ...request, assetDataUrls });
     const svgBytes = Buffer.from(svg, 'utf8');
     if (svgBytes.length > MAX_EXPORT_BYTES) {

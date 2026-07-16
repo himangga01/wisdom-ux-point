@@ -387,10 +387,15 @@ export class DocumentService {
     options: DocumentServiceOptions = {},
   ): Promise<DocumentService> {
     const loaded = await repository.load();
+    const retainedBackup = loaded === null
+      ? null
+      : await repository.loadBackupForRetention();
     const service = new DocumentService(repository, loaded ?? fallbackDocument, options);
     if (loaded === null) {
       await service.persistCandidate(service.document);
       service.backupDocument = cloneDocument(service.document);
+    } else if (retainedBackup !== null) {
+      service.backupDocument = cloneDocument(retainedBackup);
     }
     return service;
   }
@@ -545,6 +550,19 @@ export class DocumentService {
       ...this.future.map((entry) => entry.document),
       ...(this.backupDocument === null ? [] : [this.backupDocument]),
     ].some((document) => document.assets[assetId] !== undefined);
+  }
+
+  getRetainedAssetIds(): ReadonlySet<string> {
+    const retained = new Set<string>();
+    for (const document of [
+      this.document,
+      ...this.past.map((entry) => entry.document),
+      ...this.future.map((entry) => entry.document),
+      ...(this.backupDocument === null ? [] : [this.backupDocument]),
+    ]) {
+      for (const assetId of referencedAssetIds(document)) retained.add(assetId);
+    }
+    return retained;
   }
 
   setAssetGarbageCollector(collector: AssetGarbageCollector): void {
@@ -889,17 +907,8 @@ export class DocumentService {
 
   private async collectAssetsBestEffort(): Promise<void> {
     if (this.assetGarbageCollector === undefined) return;
-    const retained = new Set<string>();
-    for (const document of [
-      this.document,
-      ...this.past.map((entry) => entry.document),
-      ...this.future.map((entry) => entry.document),
-      ...(this.backupDocument === null ? [] : [this.backupDocument]),
-    ]) {
-      for (const assetId of referencedAssetIds(document)) retained.add(assetId);
-    }
     try {
-      await this.assetGarbageCollector(retained);
+      await this.assetGarbageCollector(this.getRetainedAssetIds());
     } catch {
       // Asset cleanup is best-effort and must not turn a durable commit into a failed request.
     }
