@@ -862,6 +862,36 @@ describe('HTTP Local Document Service client', () => {
 });
 
 describe('MCP protocol registration', () => {
+  it('reads a designated prototype start page through the real MCP resource contract', async () => {
+    const directory = await temporaryDirectory();
+    const document = createDefaultDocument('Designated start resource');
+    document.pages['page-product']!.flowStartNodeId = 'frame-product';
+    const service = new DocumentService(new JsonRepository(directory), document);
+    activeServices.push(service);
+    const baseUrl = await listen(createApp({ service }));
+    const server = createLocalFrameMcpServer(new HttpLocalServiceClient(baseUrl));
+    const client = new Client({ name: 'localframe-page-resource-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const resource = await client.readResource({
+        uri: 'localframe://pages/page-product',
+      });
+
+      expect(JSON.parse(textResource(resource.contents[0]!))).toMatchObject({
+        revision: 0,
+        page: {
+          id: 'page-product',
+          flowStartNodeId: 'frame-product',
+        },
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it('paginates list_nodes and resource discovery without losing nodes above 500', async () => {
     const directory = await temporaryDirectory();
     const document = createDefaultDocument('Bounded discovery');

@@ -1118,6 +1118,33 @@ describe('Local Document Service API', () => {
     }
   });
 
+  it('wraps a synchronous listen failure and closes the already-open service', async () => {
+    const workspaceDirectory = await temporaryDirectory();
+    const close = vi.spyOn(DocumentService.prototype, 'close');
+
+    try {
+      const result = await startLocalFrameServer({
+        workspaceDirectory,
+        port: -1,
+      }).then(
+        (running) => ({ running }),
+        (error: unknown) => ({ error }),
+      );
+      if ('running' in result) await result.running.close();
+
+      expect(result).toMatchObject({
+        error: {
+          code: 'SERVER_STARTUP_FAILED',
+          phase: 'listen',
+          cause: { code: 'ERR_SOCKET_BAD_PORT' },
+        },
+      });
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      close.mockRestore();
+    }
+  });
+
   it('uses one bounded startup deadline and cleans up before listening', async () => {
     const workspaceDirectory = await temporaryDirectory();
     const collect = vi.spyOn(AssetStore.prototype, 'collectGarbage').mockImplementationOnce(async () => {

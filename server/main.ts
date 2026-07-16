@@ -282,13 +282,21 @@ export async function startLocalFrameServer(
     allowedOrigins: [editorOrigin],
     staticDirectory: options.staticDirectory ?? (development ? undefined : resolve(process.cwd(), 'dist')),
   });
-  server = app.listen(port, LOOPBACK_HOST);
-  const activeServer = server;
-
+  let activeServer: Server;
   try {
-    await runStartupPhase('listen', () => new Promise<void>((resolveListening, reject) => {
-      activeServer.once('listening', resolveListening);
-      activeServer.once('error', reject);
+    activeServer = await runStartupPhase('listen', () => new Promise<Server>((resolveListening, reject) => {
+      const startingServer = app.listen(port, LOOPBACK_HOST);
+      server = startingServer;
+      const listening = (): void => {
+        startingServer.off('error', failed);
+        resolveListening(startingServer);
+      };
+      const failed = (error: Error): void => {
+        startingServer.off('listening', listening);
+        reject(error);
+      };
+      startingServer.once('listening', listening);
+      startingServer.once('error', failed);
     }), startupDeadline, startupTimeoutMs);
   } catch (error) {
     await cleanupStartup();

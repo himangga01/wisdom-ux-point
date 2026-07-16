@@ -14,6 +14,7 @@ import {
 } from '../../server/figma.js';
 import { JsonRepository } from '../../server/repository.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
+import type { SceneNode } from '../../src/model/types.js';
 
 const temporaryDirectories: string[] = [];
 const activeServices: BaseDocumentService[] = [];
@@ -29,6 +30,45 @@ async function temporaryDirectory(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'localframe-figma-'));
   temporaryDirectories.push(directory);
   return directory;
+}
+
+interface AxisAlignedBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function transformedBox(node: SceneNode, width = node.width, height = node.height): AxisAlignedBox {
+  const radians = node.rotation * Math.PI / 180;
+  const cosine = Math.cos(radians);
+  const sine = Math.sin(radians);
+  const centerX = node.x + width / 2;
+  const centerY = node.y + height / 2;
+  const corners = [
+    { x: -width / 2, y: -height / 2 },
+    { x: width / 2, y: -height / 2 },
+    { x: width / 2, y: height / 2 },
+    { x: -width / 2, y: height / 2 },
+  ].map((corner) => ({
+    x: centerX + corner.x * cosine - corner.y * sine,
+    y: centerY + corner.x * sine + corner.y * cosine,
+  }));
+  const xs = corners.map((corner) => corner.x);
+  const ys = corners.map((corner) => corner.y);
+  const minimumX = Math.min(...xs);
+  const minimumY = Math.min(...ys);
+  return {
+    x: minimumX,
+    y: minimumY,
+    width: Math.max(...xs) - minimumX,
+    height: Math.max(...ys) - minimumY,
+  };
+}
+
+function boxesOverlap(left: AxisAlignedBox, right: AxisAlignedBox): boolean {
+  return left.x < right.x + right.width && left.x + left.width > right.x &&
+    left.y < right.y + right.height && left.y + left.height > right.y;
 }
 
 afterEach(async () => {
@@ -73,6 +113,29 @@ describe('parseFigmaUrl', () => {
 });
 
 describe('asset import routes', () => {
+  it('places an asset outside the page-space AABB of a rotated root', async () => {
+    const workspace = await temporaryDirectory();
+    const document = createDefaultDocument('Rotated import placement');
+    const rotatedRoot = document.nodes['frame-product']!;
+    Object.assign(rotatedRoot, { x: 100, y: 0, width: 40, height: 40, rotation: 45 });
+    const service = new DocumentService(new JsonRepository(workspace), document);
+    const app = createApp({ service, assetStore: new AssetStore(workspace) });
+
+    const response = await request(app)
+      .post('/api/import/assets')
+      .field('expectedRevision', '0')
+      .field('pageId', 'page-product')
+      .attach(
+        'file',
+        Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 40"><rect width="80" height="40"/></svg>'),
+        { filename: 'rotated.svg', contentType: 'image/svg+xml' },
+      )
+      .expect(201);
+
+    const imported = response.body.document.nodes[response.body.nodeId] as SceneNode;
+    expect(boxesOverlap(transformedBox(rotatedRoot), transformedBox(imported))).toBe(false);
+  });
+
   it('places two consecutive imports deterministically without overlap', async () => {
     const workspace = await temporaryDirectory();
     const service = new DocumentService(
@@ -288,6 +351,96 @@ describe('asset import routes', () => {
 });
 
 describe('importFigmaRender', () => {
+  it('places consecutive mocked Figma imports after a larger resolved instance deterministically', async () => {
+    const workspace = await temporaryDirectory();
+    const document = createDefaultDocument('Resolved instance placement');
+    const component = document.nodes['frame-complete']!;
+    document.nodes['frame-complete'] = {
+      ...component,
+      type: 'component',
+      componentKey: 'resolved-placement-master',
+      width: 400,
+      height: 100,
+      autoLayout: null,
+    };
+    const storedInstance = document.nodes['frame-product']!;
+    if (storedInstance.type !== 'frame') throw new Error('Expected default frame fixture');
+    const {
+      autoLayout: _instanceAutoLayout,
+      clipContent: _instanceClipContent,
+      ...instance
+    } = storedInstance;
+    document.nodes['frame-product'] = {
+      ...instance,
+      type: 'instance',
+      width: 10,
+      height: 10,
+      componentId: 'frame-complete',
+      overrides: {},
+      rootOverrides: {},
+    };
+    const service = new DocumentService(new JsonRepository(workspace), document);
+    const assetStore = new AssetStore(workspace);
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/files/')) {
+        return Response.json({
+          version: 'placement-version',
+          nodes: {
+            '1:42': {
+              document: {
+                name: 'Placed render',
+                absoluteBoundingBox: { width: 80, height: 40 },
+              },
+            },
+          },
+        });
+      }
+      if (url.includes('/v1/images/')) {
+        return Response.json({
+          images: { '1:42': 'https://figma-alpha-api.s3.us-west-2.amazonaws.com/node.svg' },
+        });
+      }
+      return new Response(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 40"><rect width="80" height="40"/></svg>',
+        { headers: { 'Content-Type': 'image/svg+xml' } },
+      );
+    });
+    const ids = ['figma-placement-1', 'figma-placement-2'];
+    const importAtRevision = (expectedRevision: number) => importFigmaRender({
+      url: 'https://www.figma.com/design/abc123/App?node-id=1-42',
+      token: 'secret',
+      expectedRevision,
+      pageId: 'page-product',
+    }, {
+      assetStore,
+      service,
+      fetch: fetchMock as typeof fetch,
+      createId: () => ids.shift()!,
+      resolveHost: async () => ['8.8.8.8'],
+      now: () => new Date('2026-07-17T00:00:00.000Z'),
+    });
+
+    const first = await importAtRevision(0);
+    const second = await importAtRevision(1);
+    const committed = service.getDocument();
+    const firstNode = committed.nodes[first.nodeId]!;
+    const secondNode = committed.nodes[second.nodeId]!;
+    const resolvedInstanceBox = transformedBox(committed.nodes['frame-product']!, 400, 100);
+
+    expect([first.revision, second.revision]).toEqual([1, 2]);
+    expect([
+      { x: firstNode.x, y: firstNode.y },
+      { x: secondNode.x, y: secondNode.y },
+    ]).toEqual([
+      { x: 456, y: 40 },
+      { x: 560, y: 40 },
+    ]);
+    expect(boxesOverlap(resolvedInstanceBox, transformedBox(firstNode))).toBe(false);
+    expect(boxesOverlap(resolvedInstanceBox, transformedBox(secondNode))).toBe(false);
+    expect(boxesOverlap(transformedBox(firstNode), transformedBox(secondNode))).toBe(false);
+  });
+
   it('downloads one official render without retaining or forwarding the PAT', async () => {
     const workspace = await temporaryDirectory();
     const service = new DocumentService(

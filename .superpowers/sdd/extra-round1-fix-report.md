@@ -126,3 +126,40 @@ Fresh verification after the final self-review change:
 - Production status smoke: recovery `clean`; `canUndo=false`; `canRedo=false`.
 - Real built `npm.cmd --silent run mcp:prod` stdio smoke: 5 tools; summary revision `0`; 5 resources; zero transport errors.
 - Post-smoke listener audit: no listeners on ports 4310 or 5173.
+
+## Accepted reviewer follow-up
+
+The post-implementation review reported zero Critical findings and four accepted follow-ups (three Important, one Minor). All four were handled in one additional TDD pass.
+
+### Follow-up RED → GREEN evidence
+
+1. **MCP page resource schema parity**
+   - RED command: `npm.cmd test -- tests/server/mcp.test.ts -t "reads a designated prototype start page"`.
+   - RED result: 1 failed / 51 skipped. A real loopback service and linked MCP SDK client failed with protocol error `-32600` when the page contained `flowStartNodeId`.
+   - Fix: the strict `pageResourceResponseSchema.page` now accepts the validated optional `flowStartNodeId` returned by the service.
+   - GREEN result: 1 passed / 51 skipped.
+
+2. **Transformed and resolved import occupancy**
+   - RED command: `npm.cmd test -- tests/server/figma.test.ts -t "page-space AABB|larger resolved instance"`.
+   - RED result after fixture validation: 2 failed / 34 skipped. The local asset overlapped a 45-degree root AABB, and consecutive Figma renders were placed at `(40,40)` and `(144,40)` inside a master-sized instance instead of the required `(456,40)` and `(560,40)`.
+   - Fix: root occupancy now uses the four transformed corners in page space and bounded O(1) instance-root dimension resolution. Normalized instances inherit component root dimensions unless explicitly overridden; missing/invalid component resolution falls back to stored dimensions without recursion.
+   - GREEN result: 2 passed / 34 skipped. Asset and Figma placements are non-overlapping; mocked Figma imports commit deterministic revisions 1 and 2.
+
+3. **Guarded listen lifecycle**
+   - RED command: `npm.cmd test -- tests/server/api.test.ts -t "wraps a synchronous listen failure"`.
+   - RED result: 1 failed / 50 skipped. Invalid port startup leaked the raw `ERR_SOCKET_BAD_PORT` instead of a typed `listen` phase failure and bypassed service cleanup.
+   - Fix: server creation and assignment now occur inside the `listen` startup phase promise, covering both synchronous throws and asynchronous listen errors before common cleanup.
+   - GREEN result: 1 passed / 50 skipped. The result is `SERVER_STARTUP_FAILED` with `phase=listen`, preserves the safe cause code, and closes the opened service.
+
+4. **Consecutive mocked Figma regression**
+   - The resolved-instance RED/GREEN above performs two complete mocked Figma REST render imports, asserts exact deterministic coordinates, revisions `1` then `2`, and pairwise non-overlap with the resolved occupied root and each other.
+
+### Follow-up verification
+
+- Focused server suites, sequential: 3 files, 139 tests passed.
+- A parallel focused run transiently exposed one pre-existing shutdown/export timing test; that test passed in isolation, the sequential 139-test run passed, and the subsequent full run passed.
+- `npm.cmd run typecheck`: passed.
+- `npm.cmd run build`: passed from a clean `dist`/`dist-server`; Vite transformed 118 modules.
+- `npm.cmd test`: 24 files, 425 tests passed.
+- Built production smoke: requested port `0`, received ephemeral loopback port `51145`, root returned `200`, revision was `0`, and built MCP exposed 5 tools plus the first 5-resource page without a tool error.
+- Smoke cleanup: built MCP client closed, HTTP listener closed, and the isolated temporary workspace was removed.

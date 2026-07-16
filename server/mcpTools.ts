@@ -117,6 +117,7 @@ const pageResourceResponseSchema = z.object({
     name: z.string(),
     rootIds: z.array(identifierSchema).max(500),
     flowStart: z.boolean().optional(),
+    flowStartNodeId: identifierSchema.optional(),
   }).strict(),
   nodes: z.array(sceneNodeSchema).max(500),
 }).strict();

@@ -61,6 +61,66 @@ const IMPORT_GAP = 24;
 const MAX_IMPORT_COORDINATE = 1_000_000;
 const MAX_IMPORT_PLACEMENT_CANDIDATES = 10_000;
 
+interface AxisAlignedBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function resolvedRootDimensions(
+  document: ProjectDocument,
+  node: SceneNode,
+): { width: number; height: number } {
+  if (node.type !== 'instance' || node.rootOverrides === undefined) {
+    return { width: node.width, height: node.height };
+  }
+  const component = document.nodes[node.componentId];
+  if (component?.type !== 'component') {
+    return { width: node.width, height: node.height };
+  }
+  const width = node.rootOverrides.width ?? component.width;
+  const height = node.rootOverrides.height ?? component.height;
+  return {
+    width: Number.isFinite(width) && width >= 0 ? width : node.width,
+    height: Number.isFinite(height) && height >= 0 ? height : node.height,
+  };
+}
+
+function pageSpaceRootBounds(
+  document: ProjectDocument,
+  node: SceneNode,
+): AxisAlignedBox | undefined {
+  const { width, height } = resolvedRootDimensions(document, node);
+  const radians = node.rotation * Math.PI / 180;
+  const cosine = Math.cos(radians);
+  const sine = Math.sin(radians);
+  const centerX = node.x + width / 2;
+  const centerY = node.y + height / 2;
+  const corners = [
+    { x: -width / 2, y: -height / 2 },
+    { x: width / 2, y: -height / 2 },
+    { x: width / 2, y: height / 2 },
+    { x: -width / 2, y: height / 2 },
+  ].map((corner) => ({
+    x: centerX + corner.x * cosine - corner.y * sine,
+    y: centerY + corner.x * sine + corner.y * cosine,
+  }));
+  if (corners.some((corner) => !Number.isFinite(corner.x) || !Number.isFinite(corner.y))) {
+    return undefined;
+  }
+  const xs = corners.map((corner) => corner.x);
+  const ys = corners.map((corner) => corner.y);
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  return {
+    x,
+    y,
+    width: Math.max(...xs) - x,
+    height: Math.max(...ys) - y,
+  };
+}
+
 function findImportPlacement(
   document: ProjectDocument,
   pageId: string,
@@ -73,7 +133,9 @@ function findImportPlacement(
   }
   const occupied = page.rootIds.flatMap((nodeId) => {
     const node = document.nodes[nodeId];
-    return node === undefined ? [] : [{ x: node.x, y: node.y, width: node.width, height: node.height }];
+    if (node === undefined) return [];
+    const bounds = pageSpaceRootBounds(document, node);
+    return bounds === undefined ? [] : [bounds];
   });
   const stepX = Math.max(1, width) + IMPORT_GAP;
   const stepY = Math.max(1, height) + IMPORT_GAP;
