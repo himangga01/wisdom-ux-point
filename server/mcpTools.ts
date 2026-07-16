@@ -127,6 +127,9 @@ export type McpToolErrorCode =
   | 'NODE_NOT_FOUND'
   | 'PAGE_NOT_FOUND'
   | 'IDEMPOTENCY_CONFLICT'
+  | 'REVISION_CONFLICT'
+  | 'PERSISTENCE_FAILED'
+  | 'WORKSPACE_QUOTA_EXCEEDED'
   | 'MCP_RESOURCE_NOT_FOUND'
   | 'MCP_RESPONSE_TOO_LARGE';
 
@@ -280,7 +283,10 @@ export class HttpLocalServiceClient implements LocalServiceClient {
       const response = await Promise.race([
         this.fetchImpl(new URL(path, this.baseUrl), {
           method,
-          headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+          headers: {
+            'X-LocalFrame-Client': 'mcp',
+            ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+          },
           body: body === undefined ? undefined : JSON.stringify(body),
           signal: controller.signal,
           redirect: 'manual',
@@ -302,6 +308,9 @@ export class HttpLocalServiceClient implements LocalServiceClient {
         const details = safeServiceDetails(response.status, errorBody);
         const serviceCode = details.serviceCode;
         const code = serviceCode === 'IDEMPOTENCY_CONFLICT' ||
+          serviceCode === 'REVISION_CONFLICT' ||
+          serviceCode === 'PERSISTENCE_FAILED' ||
+          serviceCode === 'WORKSPACE_QUOTA_EXCEEDED' ||
           serviceCode === 'MCP_RESOURCE_NOT_FOUND' ||
           serviceCode === 'MCP_RESPONSE_TOO_LARGE'
           ? serviceCode

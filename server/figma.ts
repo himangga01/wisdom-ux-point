@@ -573,7 +573,7 @@ export async function importFigmaRender(
   } catch (error) {
     await dependencies.assetStore.rollbackStage(
       stage,
-      () => dependencies.service.getDocument().assets[stage.metadata.id] !== undefined,
+      () => dependencies.service.retainsAsset(stage.metadata.id),
     );
     throw error;
   }

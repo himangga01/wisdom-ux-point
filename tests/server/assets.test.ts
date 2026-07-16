@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
@@ -9,6 +10,7 @@ import { AssetStore, MAX_ASSET_BYTES } from '../../server/assets.js';
 import { createApp } from '../../server/app.js';
 import { DocumentService } from '../../server/documentService.js';
 import { JsonRepository } from '../../server/repository.js';
+import { WorkspaceStorageCoordinator } from '../../server/storageQuota.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
 
 const temporaryDirectories: string[] = [];
@@ -42,6 +44,51 @@ describe('AssetStore', () => {
     await expect(
       store.put(Buffer.from('console.log("unsafe")'), 'text/javascript'),
     ).rejects.toMatchObject({ code: 'UNSUPPORTED_ASSET' });
+  });
+
+  it('serializes concurrent asset quota checks and preserves the accepted blob', async () => {
+    const workspace = await temporaryDirectory();
+    const storage = new WorkspaceStorageCoordinator(workspace, {
+      workspaceBytes: pngBytes.length,
+      assetBytes: pngBytes.length,
+      exportBytes: 1024,
+      exportFiles: 10,
+    });
+    const store = new AssetStore(workspace, storage);
+    const secondBytes = Buffer.concat([pngBytes.subarray(0, 8), Buffer.from([1])]);
+
+    const results = await Promise.allSettled([
+      store.put(pngBytes, 'image/png'),
+      store.put(secondBytes, 'image/png'),
+    ]);
+
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const rejected = results.find((result) => result.status === 'rejected');
+    expect(rejected).toMatchObject({ reason: { code: 'WORKSPACE_QUOTA_EXCEEDED' } });
+    const accepted = results.find((result) => result.status === 'fulfilled');
+    if (accepted?.status !== 'fulfilled') throw new Error('expected accepted asset');
+    await expect(store.read(accepted.value.id)).resolves.toMatchObject({
+      metadata: { id: accepted.value.id },
+    });
+  });
+
+  it('does not trust a pre-existing same-hash asset without verifying its bytes', async () => {
+    const workspace = await temporaryDirectory();
+    const store = new AssetStore(workspace);
+    const id = createHash('sha256').update(pngBytes).digest('hex');
+    await mkdir(store.assetDirectory, { recursive: true });
+    await writeFile(join(store.assetDirectory, `${id}.png`), Buffer.from('tampered'));
+
+    await expect(store.put(pngBytes, 'image/png')).rejects.toMatchObject({ code: 'INVALID_ASSET' });
+  });
+
+  it('rejects a same-hash path that is not a bounded regular file', async () => {
+    const workspace = await temporaryDirectory();
+    const store = new AssetStore(workspace);
+    const id = createHash('sha256').update(pngBytes).digest('hex');
+    await mkdir(join(store.assetDirectory, `${id}.png`), { recursive: true });
+
+    await expect(store.put(pngBytes, 'image/png')).rejects.toMatchObject({ code: 'INVALID_ASSET' });
   });
 
   it('does not unlink a same-hash blob while another concurrent stage can commit it', async () => {
@@ -190,7 +237,7 @@ describe('AssetStore', () => {
     expect(response.headers.etag).toBe(`"${metadata.id}"`);
   });
 
-  it('accepts uploads and returns an opaque same-origin URL', async () => {
+  it('does not expose a raw asset upload endpoint outside a revisioned import', async () => {
     const workspaceDirectory = await temporaryDirectory();
     const store = new AssetStore(workspaceDirectory);
     const service = new DocumentService(
@@ -203,13 +250,8 @@ describe('AssetStore', () => {
       .post('/api/assets')
       .attach('file', pngBytes, { filename: 'asset.png', contentType: 'image/png' });
 
-    expect(response.status).toBe(201);
-    expect(response.body).toMatchObject({
-      mimeType: 'image/png',
-      size: pngBytes.length,
-      url: expect.stringMatching(/^\/api\/assets\/[a-f0-9]{64}$/),
-    });
-    expect(response.body.relativePath).toMatch(/^assets\//);
+    expect(response.status).toBe(404);
+    expect(response.body).toMatchObject({ error: 'ASSET_UPLOAD_NOT_FOUND' });
   });
 
   it('rejects a disallowed Origin before multipart bytes reach the asset store', async () => {
@@ -256,10 +298,10 @@ describe('AssetStore', () => {
       .field('description', 'not allowed')
       .attach('file', pngBytes, { filename: 'asset.png', contentType: 'image/png' });
 
-    expect(extraFile.status).toBe(400);
-    expect(extraFile.body.error).toBe('INVALID_MULTIPART');
-    expect(extraField.status).toBe(400);
-    expect(extraField.body.error).toBe('INVALID_MULTIPART');
+    expect(extraFile.status).toBe(404);
+    expect(extraFile.body).toMatchObject({ error: 'ASSET_UPLOAD_NOT_FOUND' });
+    expect(extraField.status).toBe(404);
+    expect(extraField.body).toMatchObject({ error: 'ASSET_UPLOAD_NOT_FOUND' });
     await expect(readdir(store.assetDirectory)).resolves.toEqual([]);
   });
 });

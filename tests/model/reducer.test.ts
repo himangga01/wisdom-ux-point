@@ -296,6 +296,57 @@ describe('applyCommand', () => {
     expect(document.revision).toBe(0);
   });
 
+  it('blocks descendant mutations through locked ancestors and both reparent boundaries', () => {
+    const document = createDefaultDocument('Ancestor locks');
+    const withTree = applyCommand(document, {
+      type: 'batch',
+      operations: [
+        { type: 'createNode', pageId: 'page-product', node: frame('locked-parent') },
+        { type: 'createNode', pageId: 'page-product', node: frame('nested-parent', 'locked-parent') },
+        { type: 'createNode', pageId: 'page-product', node: rect('nested-child', 'nested-parent') },
+        { type: 'updateNode', nodeId: 'locked-parent', patch: { locked: true } },
+      ],
+    }).document;
+
+    expect(() => applyCommand(withTree, updateNode('nested-child', { x: 12 }))).toThrow(/locked/i);
+    expect(() => applyCommand(withTree, {
+      type: 'createNode',
+      pageId: 'page-product',
+      node: rect('new-child', 'nested-parent'),
+    })).toThrow(/locked/i);
+    expect(() => applyCommand(withTree, { type: 'deleteNode', nodeId: 'nested-child' })).toThrow(/locked/i);
+    expect(() => applyCommand(withTree, {
+      type: 'reparentNode',
+      pageId: 'page-product',
+      nodeId: 'frame-product',
+      parentId: 'nested-parent',
+      index: 0,
+    })).toThrow(/locked/i);
+  });
+
+  it('allows only an exact self-unlock and evaluates batch locks against the working copy', () => {
+    const document = createDefaultDocument('Working-copy locks');
+    document.nodes['frame-product']!.locked = true;
+
+    expect(() => applyCommand(document, updateNode('frame-product', { locked: true }))).toThrow(/locked/i);
+    expect(applyCommand(document, updateNode('frame-product', { locked: false })).document)
+      .toMatchObject({ nodes: { 'frame-product': expect.objectContaining({ locked: false }) } });
+    expect(() => applyCommand(document, {
+      type: 'batch',
+      operations: [
+        updateNode('frame-product', { x: 20 }),
+        updateNode('frame-product', { locked: false }),
+      ],
+    })).toThrow(/locked/i);
+    expect(applyCommand(document, {
+      type: 'batch',
+      operations: [
+        updateNode('frame-product', { locked: false }),
+        updateNode('frame-product', { x: 20 }),
+      ],
+    }).document.nodes['frame-product']).toMatchObject({ locked: false, x: 20 });
+  });
+
   it('deletes descendants atomically and removes the parent reference', () => {
     const document = createDefaultDocument('Reducer fixture');
     const withTree = applyCommand(document, {

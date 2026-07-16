@@ -5,6 +5,7 @@ import { join, posix } from 'node:path';
 import sanitizeHtml from 'sanitize-html';
 
 import type { AssetMetadata } from '../src/model/types.js';
+import { WorkspaceStorageCoordinator } from './storageQuota.js';
 
 export const MAX_ASSET_BYTES = 10 * 1024 * 1024;
 
@@ -29,7 +30,8 @@ export type AssetErrorCode =
   | 'ASSET_TOO_LARGE'
   | 'ASSET_MIME_MISMATCH'
   | 'INVALID_ASSET'
-  | 'ASSET_NOT_FOUND';
+  | 'ASSET_NOT_FOUND'
+  | 'WORKSPACE_QUOTA_EXCEEDED';
 
 export class AssetError extends Error {
   constructor(
@@ -378,7 +380,10 @@ export class AssetStore {
   private readonly hashLocks = new Map<string, Promise<void>>();
   private nextLeaseId = 0;
 
-  constructor(readonly workspaceDirectory: string) {
+  constructor(
+    readonly workspaceDirectory: string,
+    readonly storage = new WorkspaceStorageCoordinator(workspaceDirectory),
+  ) {
     this.assetDirectory = join(workspaceDirectory, 'assets');
   }
 
@@ -418,34 +423,66 @@ export class AssetStore {
     const fileName = `${id}.${extension}`;
     await mkdir(this.assetDirectory, { recursive: true });
     return this.withHashLock(id, async () => {
-      let created = false;
-      try {
-        await writeFile(join(this.assetDirectory, fileName), storedBytes, { flag: 'wx' });
-        created = true;
-      } catch (error) {
-        if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) {
-          throw error;
+      return this.storage.runExclusive(async () => {
+        const path = join(this.assetDirectory, fileName);
+        let created = false;
+        try {
+          const existingFile = await stat(path);
+          if (!existingFile.isFile() || existingFile.size > MAX_ASSET_BYTES) {
+            throw new AssetError('INVALID_ASSET', '기존 자산 파일이 올바르지 않습니다. 작업공간을 확인하세요.');
+          }
+          const existing = await readFile(path);
+          if (
+            existing.length > MAX_ASSET_BYTES ||
+            sha256(existing) !== id ||
+            sniffMimeType(existing) !== mimeType
+          ) {
+            throw new AssetError('INVALID_ASSET', '기존 자산 파일이 손상되었습니다. 작업공간을 확인하세요.');
+          }
+        } catch (error) {
+          if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+          await this.storage.ensureAssetCapacity(storedBytes.length);
+          try {
+            await writeFile(path, storedBytes, { flag: 'wx' });
+            created = true;
+          } catch (writeError) {
+            if (!(writeError instanceof Error && 'code' in writeError && writeError.code === 'EEXIST')) {
+              throw writeError;
+            }
+            const racedFile = await stat(path);
+            if (!racedFile.isFile() || racedFile.size > MAX_ASSET_BYTES) {
+              throw new AssetError('INVALID_ASSET', '기존 자산 파일이 올바르지 않습니다. 작업공간을 확인하세요.');
+            }
+            const raced = await readFile(path);
+            if (
+              raced.length > MAX_ASSET_BYTES ||
+              sha256(raced) !== id ||
+              sniffMimeType(raced) !== mimeType
+            ) {
+              throw new AssetError('INVALID_ASSET', '기존 자산 파일이 손상되었습니다. 작업공간을 확인하세요.');
+            }
+          }
         }
-      }
-      const leaseId = `stage-${++this.nextLeaseId}`;
-      const leases = this.stageLeases.get(id) ?? {
-        active: new Set(),
-        deleteWhenUnused: false,
-        committed: false,
-      };
-      leases.active.add(leaseId);
-      this.stageLeases.set(id, leases);
-      return {
-        created,
-        leaseId,
-        removals: sanitized.removals,
-        metadata: {
-          id,
-          mimeType,
-          size: storedBytes.length,
-          relativePath: posix.join('assets', fileName),
-        },
-      };
+        const leaseId = `stage-${++this.nextLeaseId}`;
+        const leases = this.stageLeases.get(id) ?? {
+          active: new Set(),
+          deleteWhenUnused: false,
+          committed: false,
+        };
+        leases.active.add(leaseId);
+        this.stageLeases.set(id, leases);
+        return {
+          created,
+          leaseId,
+          removals: sanitized.removals,
+          metadata: {
+            id,
+            mimeType,
+            size: storedBytes.length,
+            relativePath: posix.join('assets', fileName),
+          },
+        };
+      });
     });
   }
 
@@ -459,13 +496,15 @@ export class AssetStore {
       if (leases.active.size > 0) return false;
       this.stageLeases.delete(stage.metadata.id);
       if (leases.committed || !leases.deleteWhenUnused || referenced || isReferenced()) return false;
-      try {
-        await unlink(join(this.assetDirectory, `${stage.metadata.id}.${extension}`));
-        return true;
-      } catch (error) {
-        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false;
-        throw error;
-      }
+      return this.storage.runExclusive(async () => {
+        try {
+          await unlink(join(this.assetDirectory, `${stage.metadata.id}.${extension}`));
+          return true;
+        } catch (error) {
+          if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false;
+          throw error;
+        }
+      });
     });
   }
 
@@ -519,7 +558,7 @@ export class AssetStore {
           throw new AssetError('INVALID_ASSET', '저장된 자산이 올바르지 않습니다. 자산을 다시 가져오세요.');
         }
         const bytes = await readFile(path);
-        if (sha256(bytes) !== id) {
+        if (bytes.length > MAX_ASSET_BYTES || sha256(bytes) !== id || sniffMimeType(bytes) !== mimeType) {
           throw new AssetError('INVALID_ASSET', '저장된 자산이 손상되었습니다. 자산을 다시 가져오세요.');
         }
         return {

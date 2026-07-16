@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { copyFile, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -19,6 +20,23 @@ export class DocumentCorruptionError extends RepositoryError {
     this.name = 'DocumentCorruptionError';
   }
 }
+
+export type RecoveryState =
+  | 'clean'
+  | 'recovered-from-backup'
+  | 'started-fresh-after-corruption';
+
+export interface RepositoryRecoveryStatus {
+  state: RecoveryState;
+  message: string;
+  quarantinedFile?: string;
+  recoveredAt?: string;
+}
+
+const cleanRecoveryStatus: RepositoryRecoveryStatus = {
+  state: 'clean',
+  message: '문서 저장소가 정상 상태입니다.',
+};
 
 export type DocumentValidator = (input: unknown) => ProjectDocument;
 
@@ -75,6 +93,9 @@ export class JsonRepository {
   readonly documentPath: string;
   readonly backupPath: string;
   readonly temporaryPath: string;
+  readonly recoveryPath: string;
+  readonly recoveryTemporaryPath: string;
+  private recoveryStatus: RepositoryRecoveryStatus = cleanRecoveryStatus;
 
   constructor(
     readonly workspaceDirectory: string,
@@ -83,24 +104,59 @@ export class JsonRepository {
     this.documentPath = join(workspaceDirectory, 'document.json');
     this.backupPath = join(workspaceDirectory, 'document.backup.json');
     this.temporaryPath = join(workspaceDirectory, 'document.json.tmp');
+    this.recoveryPath = join(workspaceDirectory, 'document.recovery.json');
+    this.recoveryTemporaryPath = join(workspaceDirectory, 'document.recovery.json.tmp');
+  }
+
+  getRecoveryStatus(): RepositoryRecoveryStatus {
+    return structuredClone(this.recoveryStatus);
   }
 
   async load(): Promise<ProjectDocument | null> {
     try {
-      return await readValidDocument(this.documentPath, this.validator);
+      const document = await readValidDocument(this.documentPath, this.validator);
+      await this.loadPersistedRecoveryStatus();
+      return document;
     } catch (currentError) {
       if (!isRecoverableDocumentRead(currentError)) {
         throw currentError;
       }
       try {
         const backup = await readValidDocument(this.backupPath, this.validator);
+        const quarantinedFile = currentError instanceof DocumentCorruptionError
+          ? await this.quarantine(this.documentPath)
+          : undefined;
         await this.restoreCurrentFromBackup(backup);
+        await this.setRecoveryStatus({
+          state: 'recovered-from-backup',
+          message: '손상되거나 누락된 문서를 백업에서 복구했습니다.',
+          ...(quarantinedFile === undefined ? {} : { quarantinedFile }),
+          recoveredAt: new Date().toISOString(),
+        });
         return backup;
       } catch (backupError) {
         if (!isRecoverableDocumentRead(backupError)) {
           throw backupError;
         }
         if (isMissing(currentError) && isMissing(backupError)) {
+          await this.loadPersistedRecoveryStatus();
+          return null;
+        }
+
+        if (
+          currentError instanceof DocumentCorruptionError ||
+          backupError instanceof DocumentCorruptionError
+        ) {
+          const source = currentError instanceof DocumentCorruptionError
+            ? this.documentPath
+            : this.backupPath;
+          const quarantinedFile = await this.quarantine(source);
+          await this.setRecoveryStatus({
+            state: 'started-fresh-after-corruption',
+            message: '복구 가능한 문서가 없어 손상 파일을 격리하고 새 문서로 시작했습니다.',
+            quarantinedFile,
+            recoveredAt: new Date().toISOString(),
+          });
           return null;
         }
 
@@ -162,5 +218,49 @@ export class JsonRepository {
     await this.writeTemporary(contents);
     await rm(this.documentPath, { force: true });
     await rename(this.temporaryPath, this.documentPath);
+  }
+
+  private async quarantine(sourcePath: string): Promise<string> {
+    const fileName = `document.corrupt-${Date.now()}-${randomUUID()}.json`;
+    await rename(sourcePath, join(this.workspaceDirectory, fileName));
+    return fileName;
+  }
+
+  private async setRecoveryStatus(status: RepositoryRecoveryStatus): Promise<void> {
+    await mkdir(this.workspaceDirectory, { recursive: true });
+    const contents = `${JSON.stringify(status, null, 2)}\n`;
+    const handle = await open(this.recoveryTemporaryPath, 'w');
+    try {
+      await handle.writeFile(contents, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(this.recoveryTemporaryPath, this.recoveryPath);
+    this.recoveryStatus = structuredClone(status);
+  }
+
+  private async loadPersistedRecoveryStatus(): Promise<void> {
+    try {
+      const input = JSON.parse(await readFile(this.recoveryPath, 'utf8')) as unknown;
+      if (typeof input !== 'object' || input === null || !('state' in input)) return;
+      const record = input as Record<string, unknown>;
+      if (![
+        'clean', 'recovered-from-backup', 'started-fresh-after-corruption',
+      ].includes(String(record.state))) return;
+      this.recoveryStatus = {
+        state: record.state as RecoveryState,
+        message: typeof record.message === 'string'
+          ? record.message
+          : cleanRecoveryStatus.message,
+        ...(typeof record.quarantinedFile === 'string' &&
+          /^document\.corrupt-\d+-[a-f0-9-]+\.json$/.test(record.quarantinedFile)
+          ? { quarantinedFile: record.quarantinedFile }
+          : {}),
+        ...(typeof record.recoveredAt === 'string' ? { recoveredAt: record.recoveredAt } : {}),
+      };
+    } catch (error) {
+      if (!isMissing(error) && !(error instanceof SyntaxError)) throw error;
+    }
   }
 }

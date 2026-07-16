@@ -8,6 +8,7 @@
 
 ## 2026-07-16
 
+- 1차 architecture/resilience 비판을 반영해 durable save-before-publish mutation, 고정 Host/Origin·MCP 헤더 경계, 손상 파일 quarantine과 `/api/status`/한국어 복구 경고, SSE initial snapshot·revision ID·단일-flight reload를 구현했다. 8 MiB/10,000-node/10,000-asset canonical limit, 64 MiB history, 조상 lock guard, asset+export 공유 quota와 export LRU·양방향 hash 검증, raw asset upload 제거, production static editor/start와 server build test 제외를 테스트 우선으로 보강했다. 전체 341개 테스트, typecheck, clean production build, 실제 production/MCP smoke를 통과했다.
 - 작성 기능 재검토 후속으로 affine ancestor transform을 도입해 reparent world anchor와 회전 부모 내부 생성을 보존하고, leaf parent를 reducer/schema/invariant/REST/MCP에서 차단했다. 회전 선택 삭제, 정확히 하나인 Prototype 시작 페이지, 외부 revision rename draft 동기화, toolbar 밖 export portal을 보강했다.
 - mock reducer 기반 authoring 골든을 실제 Express loopback `HttpApiClient`와 `JsonRepository` 영속화 경로로 교체해 page/shape/text CRUD와 revision 7 reload를 검증했다. 후속 전체 317개 테스트를 통과했다.
 - 1차 비판 검토의 작성 흐름 보강으로 Frame/Rectangle/Ellipse/Text 캔버스 생성, Shift 다중 선택과 그룹 이동·삭제, 레이어 이름·부모·삭제, 페이지 CRUD와 Prototype 시작 페이지, 반응형 속성 drawer를 구현했다. Auto layout text hug에 결정적 측정 fallback을 추가하고 child 자유 이동은 안내와 함께 차단했다.

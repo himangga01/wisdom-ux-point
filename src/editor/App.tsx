@@ -33,6 +33,10 @@ function isCancelled(error: unknown): boolean {
 export function App({ api }: AppProps) {
   const [document, setDocument] = useState<ProjectDocument | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [recoveryWarning, setRecoveryWarning] = useState<{
+    message: string;
+    quarantinedFile?: string;
+  } | null>(null);
   const [isMutationPending, setMutationPending] = useState(false);
   const [isImportOpen, setImportOpen] = useState(false);
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
@@ -44,6 +48,9 @@ export function App({ api }: AppProps) {
   const setSelectedIds = useEditorStore((state) => state.setSelectedIds);
   const setPreviewOpen = useEditorStore((state) => state.setPreviewOpen);
   const documentRef = useRef<ProjectDocument | null>(null);
+  const desiredRevisionRef = useRef(-1);
+  const reloadRequestedRef = useRef(false);
+  const reloadPromiseRef = useRef<Promise<ProjectDocument | null> | null>(null);
   const mutationTail = useRef<Promise<void>>(Promise.resolve());
   const mutationPendingRef = useRef(false);
 
@@ -66,40 +73,68 @@ export function App({ api }: AppProps) {
     });
   }, []);
 
-  const reload = useCallback(async (): Promise<ProjectDocument | null> => {
-    try {
-      const nextDocument = await api.getDocument();
-      acceptDocument(nextDocument);
-      setError(null);
-      return nextDocument;
-    } catch (nextError) {
-      setError(errorMessage(nextError));
-      return null;
-    }
+  const reload = useCallback((): Promise<ProjectDocument | null> => {
+    reloadRequestedRef.current = true;
+    if (reloadPromiseRef.current !== null) return reloadPromiseRef.current;
+
+    const pending = (async (): Promise<ProjectDocument | null> => {
+      let latest: ProjectDocument | null = null;
+      do {
+        reloadRequestedRef.current = false;
+        try {
+          latest = await api.getDocument();
+          acceptDocument(latest);
+          setError(null);
+        } catch (nextError) {
+          setError(errorMessage(nextError));
+          return null;
+        }
+      } while (
+        reloadRequestedRef.current &&
+        desiredRevisionRef.current > (documentRef.current?.revision ?? -1)
+      );
+      return latest;
+    })();
+    reloadPromiseRef.current = pending;
+    void pending.finally(() => {
+      if (reloadPromiseRef.current === pending) reloadPromiseRef.current = null;
+      if (
+        reloadRequestedRef.current &&
+        desiredRevisionRef.current > (documentRef.current?.revision ?? -1)
+      ) {
+        void reload();
+      }
+    });
+    return pending;
   }, [acceptDocument, api]);
 
   useEffect(() => {
     let active = true;
-    const load = async (): Promise<void> => {
-      try {
-        const nextDocument = await api.getDocument();
-        if (active) {
-          acceptDocument(nextDocument);
-          setError(null);
-        }
-      } catch (nextError) {
-        if (active) setError(errorMessage(nextError));
-      }
-    };
-    void load();
-    const unsubscribe = api.subscribeRevisions(() => {
-      if (active) void load();
+    void reload();
+    if (api.getServiceStatus !== undefined) {
+      void api.getServiceStatus().then((status) => {
+        if (!active || status.recovery.state === 'clean') return;
+        const quarantinedFile = status.recovery.quarantinedFile;
+        setRecoveryWarning({
+          message: status.recovery.message,
+          ...(quarantinedFile !== undefined && /^document\.corrupt-[A-Za-z0-9.-]+\.json$/.test(quarantinedFile)
+            ? { quarantinedFile }
+            : {}),
+        });
+      }).catch(() => {
+        // Recovery status is advisory and must not block document editing.
+      });
+    }
+    const unsubscribe = api.subscribeRevisions((event) => {
+      if (!active || event.revision <= (documentRef.current?.revision ?? -1)) return;
+      desiredRevisionRef.current = Math.max(desiredRevisionRef.current, event.revision);
+      void reload();
     });
     return () => {
       active = false;
       unsubscribe();
     };
-  }, [acceptDocument, api]);
+  }, [api, reload]);
 
   const pageId = useMemo(() => {
     if (document === null) return '';
@@ -140,8 +175,16 @@ export function App({ api }: AppProps) {
         if (propagateError) throw new Error('최신 문서를 불러오지 못했습니다.');
         return;
       }
-      await mutate(capturedRevision ?? currentDocument.revision);
-      await reload();
+      const result = await mutate(capturedRevision ?? currentDocument.revision);
+      if (
+        typeof result === 'object' &&
+        result !== null &&
+        'document' in result
+      ) {
+        acceptDocument((result as { document: ProjectDocument }).document);
+      } else {
+        await reload();
+      }
     });
     const handled = operation
       .catch(async (nextError: unknown) => {
@@ -155,7 +198,7 @@ export function App({ api }: AppProps) {
       });
     mutationTail.current = handled.catch(() => undefined);
     return handled;
-  }, [reload]);
+  }, [acceptDocument, reload]);
   const execute = useCallback((command: DocumentCommand, capturedRevision?: number): void => {
     const createdNodeId = command.type === 'createNode' ? command.node.id : undefined;
     void enqueueMutation(
@@ -312,6 +355,14 @@ export function App({ api }: AppProps) {
         onToggleProperties={() => setPropertiesOpen((open) => !open)}
       />
       {error !== null && <div className="error-banner" role="alert">{error}</div>}
+      {error === null && recoveryWarning !== null && (
+        <div className="recovery-banner" role="alert">
+          <span>{recoveryWarning.message}</span>
+          {recoveryWarning.quarantinedFile !== undefined && (
+            <span> 격리 파일: {recoveryWarning.quarantinedFile}</span>
+          )}
+        </div>
+      )}
       {exportResult !== null && (
         <div className="export-banner" role="status">
           <div>

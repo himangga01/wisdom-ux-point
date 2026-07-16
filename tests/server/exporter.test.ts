@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -11,6 +11,7 @@ import { AssetStore } from '../../server/assets.js';
 import { DocumentService } from '../../server/documentService.js';
 import { Exporter, serializeSvg } from '../../server/exporter.js';
 import { JsonRepository } from '../../server/repository.js';
+import { WorkspaceStorageCoordinator } from '../../server/storageQuota.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
 import type { ProjectDocument, RectNode, TextNode } from '../../src/model/types.js';
 
@@ -335,6 +336,50 @@ describe('Exporter', () => {
     await expect(exporter.read('../document')).rejects.toMatchObject({
       code: 'EXPORT_NOT_FOUND',
     });
+  });
+
+  it('evicts the least-recent export within injected workspace limits', async () => {
+    const workspace = await temporaryDirectory();
+    const storage = new WorkspaceStorageCoordinator(workspace, {
+      workspaceBytes: 1024 * 1024,
+      assetBytes: 1024,
+      exportBytes: 1024 * 1024,
+      exportFiles: 1,
+    });
+    const assetStore = new AssetStore(workspace, storage);
+    const exporter = new Exporter(workspace, assetStore);
+    const firstDocument = exportFixture();
+    const first = await exporter.export(firstDocument, { pageId: 'page-product', format: 'svg' });
+    const secondDocument = exportFixture();
+    secondDocument.nodes['rect-1']!.fill = '#123456';
+
+    const second = await exporter.export(secondDocument, { pageId: 'page-product', format: 'svg' });
+
+    expect(second.id).not.toBe(first.id);
+    await expect(exporter.read(first.id)).rejects.toMatchObject({ code: 'EXPORT_NOT_FOUND' });
+    await expect(exporter.read(second.id)).resolves.toMatchObject({ metadata: { id: second.id } });
+  });
+
+  it('rejects a stored export whose bytes no longer match its opaque hash', async () => {
+    const workspace = await temporaryDirectory();
+    const exporter = new Exporter(workspace, new AssetStore(workspace));
+    const result = await exporter.export(exportFixture(), { pageId: 'page-product', format: 'svg' });
+    await writeFile(join(workspace, result.relativePath), Buffer.from('<svg/>'));
+
+    await expect(exporter.read(result.id)).rejects.toMatchObject({ code: 'INVALID_EXPORT' });
+  });
+
+  it('rejects an existing export path that is not a bounded regular file', async () => {
+    const workspace = await temporaryDirectory();
+    const exporter = new Exporter(workspace, new AssetStore(workspace));
+    const result = await exporter.export(exportFixture(), { pageId: 'page-product', format: 'svg' });
+    const path = join(workspace, result.relativePath);
+    await rm(path);
+    await mkdir(path);
+
+    await expect(
+      exporter.export(exportFixture(), { pageId: 'page-product', format: 'svg' }),
+    ).rejects.toMatchObject({ code: 'INVALID_EXPORT' });
   });
 
   it('rejects excessive dimensions before invoking Sharp', async () => {

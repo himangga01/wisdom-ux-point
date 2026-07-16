@@ -22,6 +22,10 @@ const mimeTypeByFormat: Record<ExportFormat, string> = {
   jpg: 'image/jpeg',
 };
 
+function exportId(format: ExportFormat, bytes: Buffer): string {
+  return createHash('sha256').update(format).update(bytes).digest('hex').slice(0, 32);
+}
+
 export class ExportError extends Error {
   constructor(
     readonly code: 'EXPORT_NOT_FOUND' | 'INVALID_EXPORT' | 'EXPORT_TOO_LARGE' | 'EXPORT_LIMIT_EXCEEDED',
@@ -460,20 +464,41 @@ export class Exporter {
     if (bytes.length > MAX_EXPORT_BYTES) {
       throw new ExportError('EXPORT_TOO_LARGE', '내보내기 결과가 50MB 제한을 초과했습니다.', 413);
     }
-    const id = createHash('sha256')
-      .update(request.format)
-      .update(bytes)
-      .digest('hex')
-      .slice(0, 32);
+    const id = exportId(request.format, bytes);
     const fileName = `${id}.${request.format}`;
     const path = join(this.exportDirectory, fileName);
     assertInside(this.exportDirectory, path);
-    await mkdir(this.exportDirectory, { recursive: true });
-    try {
-      await writeFile(path, bytes, { flag: 'wx' });
-    } catch (error) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
-    }
+    await this.assetStore.storage.runExclusive(async () => {
+      await mkdir(this.exportDirectory, { recursive: true });
+      try {
+        const existingFile = await stat(path);
+        if (!existingFile.isFile() || existingFile.size > MAX_EXPORT_BYTES) {
+          throw new ExportError('INVALID_EXPORT', '기존 내보내기 경로가 올바르지 않습니다.');
+        }
+        const existing = await readFile(path);
+        if (existing.length > MAX_EXPORT_BYTES || exportId(request.format, existing) !== id) {
+          throw new ExportError('INVALID_EXPORT', '기존 내보내기 결과가 손상되었습니다.');
+        }
+        await this.assetStore.storage.touchExport(path);
+        return;
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+      }
+      await this.assetStore.storage.ensureExportCapacity(bytes.length, true, fileName);
+      try {
+        await writeFile(path, bytes, { flag: 'wx' });
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+        const racedFile = await stat(path);
+        if (!racedFile.isFile() || racedFile.size > MAX_EXPORT_BYTES) {
+          throw new ExportError('INVALID_EXPORT', '기존 내보내기 경로가 올바르지 않습니다.');
+        }
+        const raced = await readFile(path);
+        if (raced.length > MAX_EXPORT_BYTES || exportId(request.format, raced) !== id) {
+          throw new ExportError('INVALID_EXPORT', '기존 내보내기 결과가 손상되었습니다.');
+        }
+      }
+    });
     return {
       id,
       format: request.format,
@@ -489,33 +514,39 @@ export class Exporter {
     if (!/^[a-f0-9]{32}$/.test(id)) {
       throw new ExportError('EXPORT_NOT_FOUND', '내보내기 결과를 찾을 수 없습니다.', 404);
     }
-    for (const format of ['svg', 'png', 'jpg'] as const) {
-      const fileName = `${id}.${format}`;
-      const path = join(this.exportDirectory, fileName);
-      assertInside(this.exportDirectory, path);
-      try {
-        const file = await stat(path);
-        if (!file.isFile() || file.size > MAX_EXPORT_BYTES) {
-          throw new ExportError('INVALID_EXPORT', '저장된 내보내기 결과가 올바르지 않습니다.');
+    return this.assetStore.storage.runExclusive(async () => {
+      for (const format of ['svg', 'png', 'jpg'] as const) {
+        const fileName = `${id}.${format}`;
+        const path = join(this.exportDirectory, fileName);
+        assertInside(this.exportDirectory, path);
+        try {
+          const file = await stat(path);
+          if (!file.isFile() || file.size > MAX_EXPORT_BYTES) {
+            throw new ExportError('INVALID_EXPORT', '저장된 내보내기 결과가 올바르지 않습니다.');
+          }
+          const bytes = await readFile(path);
+          if (bytes.length > MAX_EXPORT_BYTES || exportId(format, bytes) !== id) {
+            throw new ExportError('INVALID_EXPORT', '저장된 내보내기 결과가 손상되었습니다.');
+          }
+          await this.assetStore.storage.touchExport(path);
+          return {
+            metadata: {
+              id,
+              format,
+              mimeType: mimeTypeByFormat[format],
+              size: bytes.length,
+              relativePath: posix.join('exports', fileName),
+              url: `/api/exports/${id}`,
+              lossWarnings: lossWarningsFor(format),
+            },
+            bytes,
+          };
+        } catch (error) {
+          if (error instanceof ExportError) throw error;
+          if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
         }
-        const bytes = await readFile(path);
-        return {
-          metadata: {
-            id,
-            format,
-            mimeType: mimeTypeByFormat[format],
-            size: bytes.length,
-            relativePath: posix.join('exports', fileName),
-            url: `/api/exports/${id}`,
-            lossWarnings: lossWarningsFor(format),
-          },
-          bytes,
-        };
-      } catch (error) {
-        if (error instanceof ExportError) throw error;
-        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
       }
-    }
-    throw new ExportError('EXPORT_NOT_FOUND', '내보내기 결과를 찾을 수 없습니다.', 404);
+      throw new ExportError('EXPORT_NOT_FOUND', '내보내기 결과를 찾을 수 없습니다.', 404);
+    });
   }
 }

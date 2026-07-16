@@ -14,5 +14,6 @@
     "esModuleInterop": true,
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "server/**/*.ts", "src/model/**/*.ts", "tests/server/**/*.ts", "tests/integration/**/*.ts"]
+  "include": ["vite.config.ts", "server/**/*.ts", "src/model/**/*.ts"],
+  "exclude": ["tests", "dist", "dist-server"]
 }

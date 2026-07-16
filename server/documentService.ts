@@ -16,9 +16,14 @@ import type {
   ProjectDocument,
   SceneNode,
 } from '../src/model/types.js';
-import type { JsonRepository } from './repository.js';
+import type { JsonRepository, RepositoryRecoveryStatus } from './repository.js';
+import {
+  assertDocumentLimits,
+  DEFAULT_HISTORY_BYTE_BUDGET,
+  DEFAULT_HISTORY_ENTRY_LIMIT,
+  serializedDocumentBytes,
+} from './limits.js';
 
-const MAX_HISTORY_ENTRIES = 100;
 const MAX_MCP_IDEMPOTENCY_ENTRIES = 1_000;
 export const MAX_MCP_PROJECTION_BYTES = 8 * 1024 * 1024;
 export const MAX_MCP_PROJECTED_NODES = 500;
@@ -88,11 +93,14 @@ interface CommandProjection {
 export interface RevisionEvent {
   revision: number;
   changedNodeIds: string[];
+  kind: 'snapshot' | 'commit';
 }
 
 export interface DocumentServiceOptions {
   persistenceDelayMs?: number;
   mcpIdempotencyEntries?: number;
+  historyByteBudget?: number;
+  historyEntries?: number;
 }
 
 interface HistoryEntry {
@@ -127,6 +135,16 @@ export class ServiceClosingError extends Error {
   constructor() {
     super('The LocalFrame document service is closing');
     this.name = 'ServiceClosingError';
+  }
+}
+
+export class PersistenceError extends Error {
+  readonly code = 'PERSISTENCE_FAILED';
+  readonly status = 503;
+
+  constructor(options?: ErrorOptions) {
+    super('문서를 안전하게 저장하지 못했습니다. 디스크 상태를 확인한 뒤 다시 시도하세요.', options);
+    this.name = 'PersistenceError';
   }
 }
 
@@ -306,11 +324,9 @@ export class DocumentService {
   private readonly listeners = new Set<(event: RevisionEvent) => void>();
   private readonly mcpIdempotency = new Map<string, McpIdempotencyEntry>();
   private mutationQueue: Promise<void> = Promise.resolve();
-  private persistenceTail: Promise<void> = Promise.resolve();
-  private persistenceTimer: ReturnType<typeof setTimeout> | undefined;
-  private persistenceDirty = false;
-  private readonly persistenceDelayMs: number;
   private readonly mcpIdempotencyLimit: number;
+  private readonly historyByteBudget: number;
+  private readonly historyEntryLimit: number;
   private closing = false;
   private closePromise: Promise<void> | undefined;
 
@@ -320,10 +336,14 @@ export class DocumentService {
     options: DocumentServiceOptions = {},
   ) {
     this.document = this.validateAndLayout(initialDocument);
-    this.persistenceDelayMs = Math.max(0, options.persistenceDelayMs ?? 75);
     this.mcpIdempotencyLimit = Math.max(
       1,
       Math.min(options.mcpIdempotencyEntries ?? MAX_MCP_IDEMPOTENCY_ENTRIES, 10_000),
+    );
+    this.historyByteBudget = Math.max(0, options.historyByteBudget ?? DEFAULT_HISTORY_BYTE_BUDGET);
+    this.historyEntryLimit = Math.max(
+      0,
+      Math.min(options.historyEntries ?? DEFAULT_HISTORY_ENTRY_LIMIT, DEFAULT_HISTORY_ENTRY_LIMIT),
     );
   }
 
@@ -335,14 +355,17 @@ export class DocumentService {
     const loaded = await repository.load();
     const service = new DocumentService(repository, loaded ?? fallbackDocument, options);
     if (loaded === null) {
-      service.persistenceDirty = true;
-      await service.flush();
+      await service.persistCandidate(service.document);
     }
     return service;
   }
 
   getDocument(): ProjectDocument {
     return cloneDocument(this.document);
+  }
+
+  getRecoveryStatus(): RepositoryRecoveryStatus {
+    return this.repository.getRecoveryStatus();
   }
 
   getMcpDocument(): ProjectDocument {
@@ -480,8 +503,17 @@ export class DocumentService {
     return this.future.length > 0;
   }
 
+  retainsAsset(assetId: string): boolean {
+    return [
+      this.document,
+      ...this.past.map((entry) => entry.document),
+      ...this.future.map((entry) => entry.document),
+    ].some((document) => document.assets[assetId] !== undefined);
+  }
+
   subscribe(listener: (event: RevisionEvent) => void): () => void {
     this.listeners.add(listener);
+    listener({ revision: this.document.revision, changedNodeIds: [], kind: 'snapshot' });
     return () => {
       this.listeners.delete(listener);
     };
@@ -497,15 +529,14 @@ export class DocumentService {
       this.assertRevision(expectedRevision);
       const projection = this.project(command);
       await this.waitForCommitBarrier(signal);
-      this.past.push({
+      const nextPast = [...this.past, {
         document: cloneDocument(this.document),
         changedNodeIds: [...projection.changedNodeIds],
-      });
-      if (this.past.length > MAX_HISTORY_ENTRIES) {
-        this.past.shift();
-      }
-      this.future.splice(0);
-      return this.commit(projection.document, projection.changedNodeIds);
+      }];
+      const bounded = this.boundHistory(nextPast, []);
+      await this.persistCandidate(projection.document);
+      this.publishCommit(projection.document, projection.changedNodeIds, bounded.past, bounded.future);
+      return responseFor(projection.document, projection.changedNodeIds);
     });
   }
 
@@ -523,14 +554,15 @@ export class DocumentService {
       const changedNodeIds = [
         ...new Set([...Object.keys(this.document.nodes), ...Object.keys(candidate.nodes)]),
       ];
-      this.past.push({
+      const nextPast = [...this.past, {
         document: cloneDocument(this.document),
         changedNodeIds: [...changedNodeIds],
-      });
-      if (this.past.length > MAX_HISTORY_ENTRIES) this.past.shift();
-      this.future.splice(0);
+      }];
+      const bounded = this.boundHistory(nextPast, []);
+      await this.persistCandidate(candidate);
+      this.publishCommit(candidate, changedNodeIds, bounded.past, bounded.future);
       return {
-        ...this.commit(candidate, changedNodeIds),
+        ...responseFor(candidate, changedNodeIds),
         lossWarnings: localFrameImportWarnings(candidate),
       };
     });
@@ -567,13 +599,14 @@ export class DocumentService {
       }
       this.assertRevision(expectedRevision);
       const projection = this.project(command);
-      this.past.push({
+      const nextPast = [...this.past, {
         document: cloneDocument(this.document),
         changedNodeIds: [...projection.changedNodeIds],
-      });
-      if (this.past.length > MAX_HISTORY_ENTRIES) this.past.shift();
-      this.future.splice(0);
-      const response = this.commitCompact(projection.document, projection.changedNodeIds);
+      }];
+      const bounded = this.boundHistory(nextPast, []);
+      await this.persistCandidate(projection.document);
+      this.publishCommit(projection.document, projection.changedNodeIds, bounded.past, bounded.future);
+      const response = compactResponseFor(projection.document, projection.changedNodeIds);
       if (idempotencyKey !== undefined) {
         if (this.mcpIdempotency.size >= this.mcpIdempotencyLimit) {
           const oldestKey = this.mcpIdempotency.keys().next().value as string | undefined;
@@ -625,7 +658,7 @@ export class DocumentService {
   undo(expectedRevision: number): Promise<CommandResponse> {
     return this.serializeMutation(async () => {
       this.assertRevision(expectedRevision);
-      const entry = this.past.pop();
+      const entry = this.past.at(-1);
       if (entry === undefined) {
         throw new HistoryUnavailableError('undo', this.document.revision);
       }
@@ -634,18 +667,22 @@ export class DocumentService {
       const candidate = cloneDocument(entry.document);
       candidate.revision = previous.revision + 1;
       const validated = this.validateAndLayout(candidate);
-      this.future.push({
+      const nextPast = this.past.slice(0, -1);
+      const nextFuture = [...this.future, {
         document: previous,
         changedNodeIds: [...entry.changedNodeIds],
-      });
-      return this.commit(validated, entry.changedNodeIds);
+      }];
+      const bounded = this.boundHistory(nextPast, nextFuture);
+      await this.persistCandidate(validated);
+      this.publishCommit(validated, entry.changedNodeIds, bounded.past, bounded.future);
+      return responseFor(validated, entry.changedNodeIds);
     });
   }
 
   redo(expectedRevision: number): Promise<CommandResponse> {
     return this.serializeMutation(async () => {
       this.assertRevision(expectedRevision);
-      const entry = this.future.pop();
+      const entry = this.future.at(-1);
       if (entry === undefined) {
         throw new HistoryUnavailableError('redo', this.document.revision);
       }
@@ -654,39 +691,20 @@ export class DocumentService {
       const candidate = cloneDocument(entry.document);
       candidate.revision = previous.revision + 1;
       const validated = this.validateAndLayout(candidate);
-      this.past.push({
+      const nextPast = [...this.past, {
         document: previous,
         changedNodeIds: [...entry.changedNodeIds],
-      });
-      if (this.past.length > MAX_HISTORY_ENTRIES) {
-        this.past.shift();
-      }
-      return this.commit(validated, entry.changedNodeIds);
+      }];
+      const nextFuture = this.future.slice(0, -1);
+      const bounded = this.boundHistory(nextPast, nextFuture);
+      await this.persistCandidate(validated);
+      this.publishCommit(validated, entry.changedNodeIds, bounded.past, bounded.future);
+      return responseFor(validated, entry.changedNodeIds);
     });
   }
 
-  flush(): Promise<void> {
-    if (this.persistenceTimer !== undefined) {
-      clearTimeout(this.persistenceTimer);
-      this.persistenceTimer = undefined;
-    }
-
-    const attempt = this.persistenceTail.then(async () => {
-      if (!this.persistenceDirty) {
-        return;
-      }
-
-      const snapshot = cloneDocument(this.document);
-      this.persistenceDirty = false;
-      try {
-        await this.repository.save(snapshot);
-      } catch (error) {
-        this.persistenceDirty = true;
-        throw error;
-      }
-    });
-    this.persistenceTail = attempt.catch(() => undefined);
-    return attempt;
+  async flush(): Promise<void> {
+    await this.mutationQueue;
   }
 
   close(): Promise<void> {
@@ -703,6 +721,7 @@ export class DocumentService {
     const parsed = parseDocument(input);
     const laidOut = layoutDocument(parsed);
     const validated = parseDocument(laidOut);
+    assertDocumentLimits(validated);
     const issues = validateInvariants(validated);
     if (issues.length > 0) {
       throw new Error(`Document invariant violation: ${issues[0]?.message ?? 'unknown error'}`);
@@ -743,18 +762,20 @@ export class DocumentService {
     this.assertRequestActive(signal);
   }
 
-  private commit(document: ProjectDocument, changedNodeIds: string[]): CommandResponse {
-    this.commitCompact(document, changedNodeIds);
-    return responseFor(document, changedNodeIds);
-  }
-
-  private commitCompact(
+  private publishCommit(
     document: ProjectDocument,
     changedNodeIds: string[],
-  ): McpCommandResponse {
+    nextPast: HistoryEntry[],
+    nextFuture: HistoryEntry[],
+  ): void {
     this.document = cloneDocument(document);
-    this.schedulePersistence();
-    const event = { revision: document.revision, changedNodeIds: [...changedNodeIds] };
+    this.past.splice(0, this.past.length, ...nextPast);
+    this.future.splice(0, this.future.length, ...nextFuture);
+    const event: RevisionEvent = {
+      revision: document.revision,
+      changedNodeIds: [...changedNodeIds],
+      kind: 'commit',
+    };
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -762,20 +783,33 @@ export class DocumentService {
         // A disconnected observer must not roll back an already validated commit.
       }
     }
-    return compactResponseFor(document, changedNodeIds);
   }
 
-  private schedulePersistence(): void {
-    this.persistenceDirty = true;
-    if (this.persistenceTimer !== undefined) {
-      clearTimeout(this.persistenceTimer);
+  private async persistCandidate(document: ProjectDocument): Promise<void> {
+    try {
+      await this.repository.save(cloneDocument(document));
+    } catch (error) {
+      throw new PersistenceError({ cause: error });
     }
-    this.persistenceTimer = setTimeout(() => {
-      this.persistenceTimer = undefined;
-      void this.flush().catch(() => {
-        // The dirty flag is restored by flush so shutdown or a later mutation can retry.
-      });
-    }, this.persistenceDelayMs);
+  }
+
+  private boundHistory(
+    inputPast: HistoryEntry[],
+    inputFuture: HistoryEntry[],
+  ): { past: HistoryEntry[]; future: HistoryEntry[] } {
+    const past = [...inputPast];
+    const future = [...inputFuture];
+    const entryBytes = (entry: HistoryEntry): number => serializedDocumentBytes(entry.document);
+    let bytes = [...past, ...future].reduce((sum, entry) => sum + entryBytes(entry), 0);
+    while (
+      past.length + future.length > this.historyEntryLimit ||
+      bytes > this.historyByteBudget
+    ) {
+      const removed = past.shift() ?? future.shift();
+      if (removed === undefined) break;
+      bytes -= entryBytes(removed);
+    }
+    return { past, future };
   }
 
   private serializeMutation<T>(operation: () => Promise<T>): Promise<T> {

@@ -17,6 +17,7 @@ export interface StartLocalFrameServerOptions {
   port?: number;
   development?: boolean;
   editorOrigin?: string;
+  staticDirectory?: string;
 }
 
 export interface RunningLocalFrameServer {
@@ -54,15 +55,23 @@ export async function startLocalFrameServer(
   const assetStore = new AssetStore(workspaceDirectory);
   const exporter = new Exporter(workspaceDirectory, assetStore);
   const sseClients = new SseClientRegistry();
+  const development = options.development ?? process.env.NODE_ENV !== 'production';
+  const port = options.port ?? DEFAULT_PORT;
+  const editorOrigin = options.editorOrigin ?? (
+    development ? 'http://127.0.0.1:5173' : `http://${LOOPBACK_HOST}:${port}`
+  );
   const app = createApp({
     service,
     assetStore,
     exporter,
     sseClients,
-    development: options.development ?? process.env.NODE_ENV !== 'production',
-    editorOrigin: options.editorOrigin ?? 'http://127.0.0.1:5173',
+    development,
+    editorOrigin,
+    allowedHosts: [LOOPBACK_HOST, 'localhost', '::1'],
+    allowedOrigins: [editorOrigin],
+    staticDirectory: options.staticDirectory ?? (development ? undefined : resolve(process.cwd(), 'dist')),
   });
-  const server = app.listen(options.port ?? DEFAULT_PORT, LOOPBACK_HOST);
+  const server = app.listen(port, LOOPBACK_HOST);
 
   try {
     await new Promise<void>((resolveListening, reject) => {
@@ -104,7 +113,8 @@ function isDirectExecution(): boolean {
 }
 
 if (isDirectExecution()) {
-  void startLocalFrameServer()
+  const production = process.argv.includes('--production');
+  void startLocalFrameServer({ development: !production })
     .then((running) => {
       process.stderr.write(
         `LocalFrame service listening at http://${LOOPBACK_HOST}:${DEFAULT_PORT}\n`,

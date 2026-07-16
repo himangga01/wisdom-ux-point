@@ -174,7 +174,7 @@ describe('LocalFrame canonical document interchange', () => {
     await request(app).post('/api/mcp/commands').send({
       expectedRevision: 1,
       command: { type: 'createNode', pageId: 'page-product', node: child },
-    }).expect(400);
+    }).set('X-LocalFrame-Client', 'mcp').expect(400);
     expect(service.getDocument()).toMatchObject({ revision: 1 });
     expect(service.getDocument().nodes['illegal-child']).toBeUndefined();
   });

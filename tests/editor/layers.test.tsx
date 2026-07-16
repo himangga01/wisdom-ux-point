@@ -40,7 +40,7 @@ describe('layers panel', () => {
       0,
     );
 
-    await user.selectOptions(screen.getByLabelText('Rectangle 상위 레이어'), '__root__');
+    await user.selectOptions(screen.getByLabelText('CTA 상위 레이어'), '__root__');
     expect(api.execute).toHaveBeenLastCalledWith({
       type: 'reparentNode',
       nodeId: 'rect-1',
@@ -147,8 +147,8 @@ describe('layers panel', () => {
       1,
     );
 
-    expect(screen.getByLabelText('모바일 앱 프로토타입 시작으로 설정')).toBeDisabled();
-    expect(screen.getByLabelText('모바일 앱 페이지 삭제')).toBeDisabled();
+    expect(screen.getByLabelText('홈 프로토타입 시작으로 설정')).toBeDisabled();
+    expect(screen.getByLabelText('홈 페이지 삭제')).not.toBeDisabled();
   });
   it('sends one reorder command from the layer control', async () => {
     const user = userEvent.setup();
@@ -190,7 +190,7 @@ describe('layers panel', () => {
       { type: 'updateNode', nodeId: 'rect-1', patch: { locked: true } },
       1,
     );
-    expect(api.getDocument).toHaveBeenCalledTimes(3);
+    expect(api.getDocument).toHaveBeenCalledTimes(1);
   });
 
   it('does not select a descendant of a locked ancestor', async () => {

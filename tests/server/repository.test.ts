@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -61,12 +61,41 @@ describe('JsonRepository', () => {
     const document = createDefaultDocument('복구 테스트');
 
     await repository.save(document);
-    await writeFile(repository.documentPath, '{broken', 'utf8');
+    const corruptBytes = '{broken';
+    await writeFile(repository.documentPath, corruptBytes, 'utf8');
 
     await expect(repository.load()).resolves.toEqual(document);
     expect(parseDocument(JSON.parse(await readFile(repository.documentPath, 'utf8')))).toEqual(
       document,
     );
+    const quarantine = (await readdir(repository.workspaceDirectory))
+      .find((name) => /^document\.corrupt-\d+-[a-f0-9-]+\.json$/.test(name));
+    expect(quarantine).toBeDefined();
+    expect(await readFile(join(repository.workspaceDirectory, quarantine!), 'utf8')).toBe(corruptBytes);
+    expect(repository.getRecoveryStatus()).toMatchObject({
+      state: 'recovered-from-backup',
+      quarantinedFile: quarantine,
+    });
+    expect(JSON.stringify(repository.getRecoveryStatus())).not.toContain(repository.workspaceDirectory);
+  });
+
+  it('quarantines an unrecoverable current document and starts fresh with typed metadata', async () => {
+    const repository = new JsonRepository(await temporaryDirectory());
+    await writeFile(repository.documentPath, '{still-broken', 'utf8');
+
+    await expect(repository.load()).resolves.toBeNull();
+
+    const quarantine = (await readdir(repository.workspaceDirectory))
+      .find((name) => name.startsWith('document.corrupt-'));
+    expect(quarantine).toBeDefined();
+    expect(repository.getRecoveryStatus()).toMatchObject({
+      state: 'started-fresh-after-corruption',
+      quarantinedFile: quarantine,
+    });
+    expect(JSON.parse(await readFile(repository.recoveryPath, 'utf8'))).toMatchObject({
+      state: 'started-fresh-after-corruption',
+      quarantinedFile: quarantine,
+    });
   });
 
   it('keeps the prior valid revision when replacing the current document', async () => {
@@ -83,7 +112,7 @@ describe('JsonRepository', () => {
     await expect(repository.load()).resolves.toEqual(original);
   });
 
-  it('rejects a schema-valid backup that fails full layout validation', async () => {
+  it('starts fresh when both current and backup fail full validation', async () => {
     const repository = new JsonRepository(await temporaryDirectory());
     const cyclic = createDefaultDocument('Cyclic backup');
     const frame = cyclic.nodes['frame-product'];
@@ -104,9 +133,11 @@ describe('JsonRepository', () => {
     await writeFile(repository.documentPath, '{broken', 'utf8');
     await writeFile(repository.backupPath, JSON.stringify(cyclic), 'utf8');
 
-    await expect(repository.load()).rejects.toThrow(
-      'No valid LocalFrame document or backup could be loaded',
-    );
+    await expect(repository.load()).resolves.toBeNull();
+    expect(repository.getRecoveryStatus()).toMatchObject({
+      state: 'started-fresh-after-corruption',
+      quarantinedFile: expect.stringMatching(/^document\.corrupt-/),
+    });
   });
 
   it('uses an injected validator for current and backup recovery', async () => {

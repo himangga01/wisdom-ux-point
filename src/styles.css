@@ -229,6 +229,7 @@ button:focus-visible {
 .preview-empty { color: var(--muted); font-size: 12px; }
 
 .error-banner { position: fixed; z-index: 20; top: 62px; left: 50%; transform: translateX(-50%); max-width: min(540px, calc(100vw - 32px)); padding: 9px 14px; border: 1px solid rgba(255, 111, 124, .35); border-radius: 9px; background: rgba(81, 29, 37, .95); color: #ffd7db; font-size: 12px; box-shadow: 0 12px 40px rgba(0,0,0,.3); }
+.recovery-banner { position: fixed; z-index: 20; top: 62px; left: 50%; transform: translateX(-50%); max-width: min(680px, calc(100vw - 32px)); padding: 9px 14px; border: 1px solid rgba(255, 193, 7, .35); border-radius: 9px; background: rgba(75, 57, 16, .96); color: #fff2bf; font-size: 12px; box-shadow: 0 12px 40px rgba(0,0,0,.3); }
 .export-banner { position: fixed; z-index: 21; top: 62px; right: 16px; display: flex; align-items: center; gap: 9px; border: 1px solid rgba(71, 209, 140, .28); border-radius: 9px; padding: 8px 10px; color: #c8f8de; background: rgba(24, 69, 49, .96); font-size: 11px; box-shadow: 0 12px 34px rgba(0,0,0,.3); }
 .export-banner a { color: white; font-weight: 750; }
 .export-banner button { border: 0; padding: 1px 4px; color: #a9d8bf; background: transparent; cursor: pointer; }

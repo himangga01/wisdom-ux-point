@@ -73,6 +73,25 @@ function assertUnlocked(node: SceneNode): void {
   }
 }
 
+function assertAncestorsUnlocked(document: ProjectDocument, parentId: string | null): void {
+  const visited = new Set<string>();
+  let currentId = parentId;
+  while (currentId !== null) {
+    if (visited.has(currentId)) {
+      throw new CommandError('INVALID_DOCUMENT', 'Node ancestry contains a cycle');
+    }
+    visited.add(currentId);
+    const current = nodeOrThrow(document, currentId);
+    assertUnlocked(current);
+    currentId = current.parentId;
+  }
+}
+
+function assertNodeBoundaryUnlocked(document: ProjectDocument, node: SceneNode): void {
+  assertUnlocked(node);
+  assertAncestorsUnlocked(document, node.parentId);
+}
+
 function insertAt(values: string[], value: string, index: number | undefined): void {
   const targetIndex = index === undefined ? values.length : Math.min(Math.max(index, 0), values.length);
   values.splice(targetIndex, 0, value);
@@ -125,7 +144,7 @@ function applyCreate(
     insertAt(page.rootIds, node.id, command.index);
   } else {
     const parent = nodeOrThrow(document, node.parentId);
-    assertUnlocked(parent);
+    assertNodeBoundaryUnlocked(document, parent);
     if (parent.type !== 'frame' && parent.type !== 'component') {
       throw new CommandError('INVALID_COMMAND', `Parent ${parent.id} is not a container`);
     }
@@ -149,8 +168,14 @@ function applyUpdate(
 ): void {
   const node = nodeOrThrow(document, command.nodeId);
   const patchKeys = Object.keys(command.patch);
+  assertAncestorsUnlocked(document, node.parentId);
+  const exactSelfUnlock =
+    node.locked &&
+    patchKeys.length === 1 &&
+    patchKeys[0] === 'locked' &&
+    command.patch.locked === false;
 
-  if (node.locked && (patchKeys.length !== 1 || patchKeys[0] !== 'locked')) {
+  if (node.locked && !exactSelfUnlock) {
     throw new CommandError('NODE_LOCKED', `Node ${node.id} is locked`);
   }
 
@@ -206,6 +231,7 @@ function applyDelete(
 ): void {
   const node = nodeOrThrow(document, command.nodeId);
   const deletedNodeIds = descendantsOf(document, node.id);
+  assertAncestorsUnlocked(document, node.parentId);
 
   for (const nodeId of deletedNodeIds) {
     assertUnlocked(nodeOrThrow(document, nodeId));
@@ -246,7 +272,7 @@ function applyReorder(
   changedNodeIds: Set<string>,
 ): void {
   const node = nodeOrThrow(document, command.nodeId);
-  assertUnlocked(node);
+  assertNodeBoundaryUnlocked(document, node);
 
   const page = document.pages[command.pageId];
   if (page === undefined) {
@@ -263,7 +289,7 @@ function applyReorder(
   let nextParent: SceneNode | undefined;
   if (command.parentId !== null) {
     nextParent = nodeOrThrow(document, command.parentId);
-    assertUnlocked(nextParent);
+    assertNodeBoundaryUnlocked(document, nextParent);
     if (nextParent.type !== 'frame' && nextParent.type !== 'component') {
       throw new CommandError('INVALID_COMMAND', `Parent ${nextParent.id} is not a container`);
     }

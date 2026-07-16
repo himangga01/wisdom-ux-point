@@ -37,6 +37,25 @@ describe('editor shell', () => {
     expect(api.getDocument).toHaveBeenCalledTimes(2);
   });
 
+  it('announces repository recovery in Korean without exposing a local path', async () => {
+    const api = fixtureApi();
+    api.getServiceStatus = async () => ({
+      revision: 0,
+      recovery: {
+        state: 'recovered-from-backup',
+        message: '손상된 문서를 백업에서 복구했습니다.',
+        quarantinedFile: 'document.corrupt-1-test.json',
+      },
+    });
+
+    render(<App api={api} />);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('손상된 문서를 백업에서 복구했습니다.');
+    expect(alert).toHaveTextContent('document.corrupt-1-test.json');
+    expect(alert).not.toHaveTextContent('C:\\');
+  });
+
   it('shows multi-selection state in properties and toggles the responsive drawer', async () => {
     const user = userEvent.setup();
     render(<App api={fixtureApi(twoPageDocument())} />);
@@ -70,6 +89,23 @@ describe('editor shell', () => {
     await waitFor(() => expect(api.getDocument).toHaveBeenCalledTimes(2));
   });
 
+  it('coalesces revision bursts into one in-flight load and one latest follow-up', async () => {
+    const api = fixtureApi();
+    const first = deferred<ProjectDocument>();
+    api.getDocument.mockImplementationOnce(() => first.promise);
+    render(<App api={api} />);
+
+    api.emitRevision({ revision: 1, changedNodeIds: [], kind: 'commit' });
+    api.emitRevision({ revision: 2, changedNodeIds: [], kind: 'commit' });
+    api.emitRevision({ revision: 3, changedNodeIds: [], kind: 'commit' });
+    expect(api.getDocument).toHaveBeenCalledTimes(1);
+
+    first.resolve(rectDocument());
+
+    await waitFor(() => expect(api.getDocument).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByTitle('서비스 문서 리비전')).toHaveTextContent('r3'));
+  });
+
   it('never lets an older document request overwrite a newer revision', async () => {
     const api = fixtureApi();
     const first = deferred<ProjectDocument>();
@@ -80,15 +116,14 @@ describe('editor shell', () => {
     render(<App api={api} />);
 
     api.emitRevision({ revision: 2, changedNodeIds: ['rect-1'] });
+    expect(api.getDocument).toHaveBeenCalledTimes(1);
+    first.resolve(rectDocument());
+    await waitFor(() => expect(api.getDocument).toHaveBeenCalledTimes(2));
     const latest = rectDocument();
     latest.revision = 2;
     latest.pages['page-1']!.name = '최신 페이지';
     second.resolve(latest);
     expect(await screen.findByRole('button', { name: '최신 페이지 페이지' })).toBeInTheDocument();
-
-    const stale = rectDocument();
-    stale.pages['page-1']!.name = '오래된 페이지';
-    first.resolve(stale);
 
     await waitFor(() => {
       expect(screen.queryByRole('button', { name: '오래된 페이지 페이지' })).not.toBeInTheDocument();

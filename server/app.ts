@@ -17,6 +17,7 @@ import {
   HistoryUnavailableError,
   IdempotencyConflictError,
   McpProjectionError,
+  PersistenceError,
   RequestAbortedError,
   RevisionConflictError,
   ServiceClosingError,
@@ -28,6 +29,8 @@ import {
   ProprietaryFigmaFileError,
 } from './figma.js';
 import { ExportError, type Exporter } from './exporter.js';
+import { DocumentLimitError } from './limits.js';
+import { WorkspaceQuotaError } from './storageQuota.js';
 import {
   MAX_PUBLIC_COMMAND_REQUEST_BYTES,
   publicDocumentCommandSchema,
@@ -110,9 +113,12 @@ export interface CreateAppOptions {
   sseClients?: SseClientRegistry;
   development?: boolean;
   editorOrigin?: string;
+  allowedHosts?: string[];
+  allowedOrigins?: string[];
   figmaFetch?: typeof fetch;
   figmaTimeoutMs?: number;
   exporter?: Exporter;
+  staticDirectory?: string;
 }
 
 export class SseClientRegistry {
@@ -167,26 +173,27 @@ function assertImportRequestActive(signal: AbortSignal): void {
   }
 }
 
-function isAllowedOrigin(request: express.Request, options: CreateAppOptions): boolean {
-  const origin = request.get('Origin');
-  if (origin === undefined) {
-    return true;
-  }
-
-  const host = request.get('Host');
-  if (host !== undefined && origin === `${request.protocol}://${host}`) {
-    return true;
-  }
-
-  if (!options.development || options.editorOrigin === undefined) {
-    return false;
-  }
-
+function normalizedHost(input: string): string | null {
   try {
-    return origin === new URL(options.editorOrigin).origin;
+    const parsed = new URL(`http://${input}`);
+    if (parsed.username !== '' || parsed.password !== '' || parsed.pathname !== '/') return null;
+    return parsed.hostname.toLowerCase();
   } catch {
-    return false;
+    return null;
   }
+}
+
+function configuredOrigins(options: CreateAppOptions): Set<string> {
+  const values = options.allowedOrigins ?? (options.editorOrigin === undefined
+    ? []
+    : [options.editorOrigin]);
+  return new Set(values.flatMap((value) => {
+    try {
+      return [new URL(value).origin];
+    } catch {
+      return [];
+    }
+  }));
 }
 
 function isLoopbackRequest(request: express.Request): boolean {
@@ -210,10 +217,31 @@ function importMimeType(file: Express.Multer.File): string {
 export function createApp(options: CreateAppOptions): express.Express {
   const app = express();
   const sseClients = options.sseClients ?? new SseClientRegistry();
+  const allowedHosts = new Set(
+    (options.allowedHosts ?? ['127.0.0.1', 'localhost', '::1'])
+      .map((host) => normalizedHost(host) ?? host.toLowerCase()),
+  );
+  const allowedOrigins = configuredOrigins(options);
   app.disable('x-powered-by');
 
   app.use((request, response, next) => {
-    if (!isAllowedOrigin(request, options)) {
+    const host = request.get('Host');
+    const hostname = host === undefined ? null : normalizedHost(host);
+    if (hostname === null || !allowedHosts.has(hostname)) {
+      response.status(403).json({ error: 'HOST_FORBIDDEN' });
+      return;
+    }
+    const origin = request.get('Origin');
+    if (request.path.startsWith('/api/mcp/')) {
+      if (origin !== undefined || request.get('X-LocalFrame-Client') !== 'mcp') {
+        response.status(403).json({ error: 'MCP_CLIENT_REQUIRED' });
+        return;
+      }
+      if (!isLoopbackRequest(request)) {
+        response.status(403).json({ error: 'LOOPBACK_REQUIRED' });
+        return;
+      }
+    } else if (origin !== undefined && !allowedOrigins.has(origin)) {
       response.status(403).json({ error: 'ORIGIN_FORBIDDEN' });
       return;
     }
@@ -223,7 +251,9 @@ export function createApp(options: CreateAppOptions): express.Express {
   if (options.development) {
     app.use(
       cors({
-        origin: true,
+        origin(origin, callback) {
+          callback(null, origin !== undefined && allowedOrigins.has(origin));
+        },
       }),
     );
   }
@@ -234,6 +264,13 @@ export function createApp(options: CreateAppOptions): express.Express {
     response.json(options.service.getDocument());
   });
 
+  app.get('/api/status', (_request, response) => {
+    response.json({
+      revision: options.service.getDocument().revision,
+      recovery: options.service.getRecoveryStatus(),
+    });
+  });
+
   app.get('/api/document/export', (_request, response) => {
     response.set({
       'Content-Disposition': 'attachment; filename="LocalFrame.localframe.json"',
@@ -242,6 +279,13 @@ export function createApp(options: CreateAppOptions): express.Express {
       'X-Content-Type-Options': 'nosniff',
     });
     response.send(`${JSON.stringify(options.service.getDocument(), null, 2)}\n`);
+  });
+
+  app.post('/api/assets', (_request, response) => {
+    response.status(404).json({
+      error: 'ASSET_UPLOAD_NOT_FOUND',
+      message: '자산은 revision이 적용되는 /api/import/assets 경로로만 가져올 수 있습니다.',
+    });
   });
 
   app.post(
@@ -379,7 +423,7 @@ export function createApp(options: CreateAppOptions): express.Express {
 
     const removeClient = sseClients.add(response);
     const unsubscribe = options.service.subscribe((event) => {
-      response.write(`event: revision\ndata: ${JSON.stringify(event)}\n\n`);
+      response.write(`id: ${event.revision}\nevent: revision\ndata: ${JSON.stringify(event)}\n\n`);
     });
     const cleanup = (): void => {
       unsubscribe();
@@ -390,35 +434,6 @@ export function createApp(options: CreateAppOptions): express.Express {
   });
 
   if (options.assetStore !== undefined) {
-    const upload = multer({
-      storage: multer.memoryStorage(),
-      limits: {
-        fileSize: MAX_ASSET_BYTES,
-        files: 1,
-        fields: 0,
-        parts: 2,
-      },
-    });
-
-    app.post(
-      '/api/assets',
-      upload.single('file'),
-      asyncRoute(async (request, response) => {
-        if (request.file === undefined) {
-          response.status(400).json({ error: 'ASSET_REQUIRED' });
-          return;
-        }
-        const metadata = await options.assetStore!.put(
-          request.file.buffer,
-          request.file.mimetype,
-        );
-        response.status(201).json({
-          ...metadata,
-          url: `/api/assets/${metadata.id}`,
-        });
-      }),
-    );
-
     const importUpload = multer({
       storage: multer.memoryStorage(),
       limits: {
@@ -506,7 +521,7 @@ export function createApp(options: CreateAppOptions): express.Express {
         } catch (error) {
           await options.assetStore!.rollbackStage(
             stage,
-            () => options.service.getDocument().assets[stage.metadata.id] !== undefined,
+            () => options.service.retainsAsset(stage.metadata.id),
           );
           throw error;
         }
@@ -611,6 +626,23 @@ export function createApp(options: CreateAppOptions): express.Express {
     );
   }
 
+  if (options.staticDirectory !== undefined) {
+    app.use(express.static(options.staticDirectory, { index: false, fallthrough: true }));
+    app.use((request, response, next) => {
+      if (
+        request.method !== 'GET' ||
+        request.path.startsWith('/api/') ||
+        !request.accepts('html')
+      ) {
+        next();
+        return;
+      }
+      response.sendFile('index.html', { root: options.staticDirectory }, (error) => {
+        if (error !== undefined) next(error);
+      });
+    });
+  }
+
   const errorHandler: ErrorRequestHandler = (error, _request, response, _next) => {
     if (response.destroyed) return;
     if (response.headersSent) {
@@ -633,6 +665,23 @@ export function createApp(options: CreateAppOptions): express.Express {
     }
     if (error instanceof ServiceClosingError) {
       response.status(503).json({ error: 'SERVICE_CLOSING' });
+      return;
+    }
+    if (error instanceof PersistenceError) {
+      response.status(error.status).json({ error: error.code, message: error.message });
+      return;
+    }
+    if (error instanceof DocumentLimitError) {
+      response.status(error.status).json({
+        error: error.code,
+        message: error.message,
+        limit: error.limit,
+        actual: error.actual,
+      });
+      return;
+    }
+    if (error instanceof WorkspaceQuotaError) {
+      response.status(error.status).json({ error: error.code, message: error.message });
       return;
     }
     if (error instanceof RequestAbortedError) {

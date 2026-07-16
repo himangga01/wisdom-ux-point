@@ -9,6 +9,17 @@ import type { ExportFormat, ExportResult } from './export.js';
 export interface RevisionEvent {
   revision: number;
   changedNodeIds: string[];
+  kind?: 'snapshot' | 'commit';
+}
+
+export interface ServiceStatus {
+  revision: number;
+  recovery: {
+    state: 'clean' | 'recovered-from-backup' | 'started-fresh-after-corruption';
+    message: string;
+    quarantinedFile?: string;
+    recoveredAt?: string;
+  };
 }
 
 export interface MutationResult extends RevisionEvent {
@@ -28,6 +39,7 @@ export interface DocumentImportResult extends MutationResult {
 
 export interface ApiClient {
   getDocument(): Promise<ProjectDocument>;
+  getServiceStatus?(): Promise<ServiceStatus>;
   execute(command: DocumentCommand, expectedRevision: number): Promise<MutationResult>;
   undo(expectedRevision: number): Promise<MutationResult>;
   redo(expectedRevision: number): Promise<MutationResult>;
@@ -112,6 +124,10 @@ export class HttpApiClient implements ApiClient {
     return requestJson<ProjectDocument>(`${this.baseUrl}/api/document`);
   }
 
+  async getServiceStatus(): Promise<ServiceStatus> {
+    return requestJson<ServiceStatus>(`${this.baseUrl}/api/status`);
+  }
+
   async execute(
     command: DocumentCommand,
     expectedRevision: number,
@@ -179,6 +195,7 @@ export class HttpApiClient implements ApiClient {
           Number.isInteger(data.revision) &&
           Array.isArray(data.changedNodeIds) &&
           data.changedNodeIds.every((id) => typeof id === 'string')
+          && (data.kind === undefined || data.kind === 'snapshot' || data.kind === 'commit')
         ) {
           listener(data);
         }

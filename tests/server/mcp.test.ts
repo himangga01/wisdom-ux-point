@@ -421,7 +421,7 @@ describe('MCP dry-run service boundary', () => {
     expect(service.getDocument().nodes['dry-rect']).toBeUndefined();
     expect(service.canUndo()).toBe(false);
     expect(service.canRedo()).toBe(false);
-    expect(events).toEqual([]);
+    expect(events).toEqual([{ revision: 0, changedNodeIds: [], kind: 'snapshot' }]);
     await service.flush();
     await expect(repository.load()).resolves.toMatchObject({ revision: 0 });
 
@@ -623,12 +623,12 @@ describe('MCP compact service boundary', () => {
     expect(service.getDocument().revision).toBe(1);
   });
 
-  it('keeps mutations unambiguous for documents larger than the MCP response cap', async () => {
+  it('keeps mutations unambiguous for documents near the canonical response cap', async () => {
     const directory = await temporaryDirectory();
     const initial = createDefaultDocument('Large MCP document');
     initial.nodes['large-legacy-text'] = textNode(
       'large-legacy-text',
-      'x'.repeat(13 * 1024 * 1024),
+      'x'.repeat(7 * 1024 * 1024),
     );
     initial.pages['page-product']!.rootIds.push('large-legacy-text');
     const service = new DocumentService(new JsonRepository(directory), initial, {
@@ -749,6 +749,25 @@ describe('HTTP Local Document Service client', () => {
         details: expect.objectContaining({ startCommand: 'npm run dev' }),
       }),
     );
+  });
+
+  it.each([
+    ['REVISION_CONFLICT', 409],
+    ['PERSISTENCE_FAILED', 503],
+    ['WORKSPACE_QUOTA_EXCEEDED', 507],
+  ] as const)('preserves typed %s errors and sends the fixed MCP client header', async (code, status) => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(new Headers(init?.headers).get('X-LocalFrame-Client')).toBe('mcp');
+      return new Response(JSON.stringify({ error: code }), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    const client = new HttpLocalServiceClient('http://127.0.0.1:4310', {
+      fetch: fetchMock as typeof fetch,
+    });
+
+    await expect(client.post('/api/mcp/commands', {})).rejects.toMatchObject({ code });
   });
 
   it('times out while reading a stalled response body', async () => {
@@ -919,7 +938,7 @@ describe('MCP protocol registration', () => {
     }
   });
 
-  it('returns a typed size error for an oversized current-document resource over loopback', async () => {
+  it('rejects an oversized current document at the canonical startup boundary', async () => {
     const directory = await temporaryDirectory();
     const document = createDefaultDocument('Oversized current resource');
     document.nodes['large-current-text'] = textNode(
@@ -927,23 +946,9 @@ describe('MCP protocol registration', () => {
       'x'.repeat(13 * 1024 * 1024),
     );
     document.pages['page-product']!.rootIds.push('large-current-text');
-    const service = new DocumentService(new JsonRepository(directory), document);
-    activeServices.push(service);
-    const baseUrl = await listen(createApp({ service }));
-    const server = createLocalFrameMcpServer(new HttpLocalServiceClient(baseUrl));
-    const client = new Client({ name: 'localframe-large-resource-test', version: '1.0.0' });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-
-    try {
-      const current = await client.readResource({ uri: 'localframe://document/current' });
-      expect(JSON.parse(textResource(current.contents[0]!))).toMatchObject({
-        error: { code: 'MCP_RESPONSE_TOO_LARGE' },
-      });
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    expect(() => new DocumentService(new JsonRepository(directory), document)).toThrowError(
+      expect.objectContaining({ code: 'DOCUMENT_LIMIT_EXCEEDED', status: 413 }),
+    );
   });
 
   it('round-trips encoded node IDs exactly once and rejects double encoding or traversal', async () => {

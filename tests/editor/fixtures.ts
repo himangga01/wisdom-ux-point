@@ -1,6 +1,7 @@
 import { vi } from 'vitest';
 
 import type { ApiClient, RevisionEvent } from '../../src/editor/api.js';
+import { applyCommand } from '../../src/model/reducer.js';
 import type {
   ComponentNode,
   DocumentCommand,
@@ -209,27 +210,33 @@ export interface FixtureApi extends ApiClient {
 
 export function fixtureApi(initial = rectDocument()): FixtureApi {
   let document = structuredClone(initial);
+  const past: ProjectDocument[] = [];
+  const future: ProjectDocument[] = [];
   const listeners = new Set<(event: RevisionEvent) => void>();
   const api: FixtureApi = {
     getDocument: vi.fn(async () => structuredClone(document)),
-    execute: vi.fn(async (_command: DocumentCommand, expectedRevision: number) => {
-      document = { ...document, revision: expectedRevision + 1 };
+    execute: vi.fn(async (command: DocumentCommand, _expectedRevision: number) => {
+      past.push(structuredClone(document));
+      future.splice(0);
+      document = applyCommand(document, command).document;
       return {
         revision: document.revision,
         changedNodeIds: [],
         document: structuredClone(document),
       };
     }),
-    undo: vi.fn(async () => ({
-      revision: document.revision + 1,
-      changedNodeIds: [],
-      document: { ...structuredClone(document), revision: document.revision + 1 },
-    })),
-    redo: vi.fn(async () => ({
-      revision: document.revision + 1,
-      changedNodeIds: [],
-      document: { ...structuredClone(document), revision: document.revision + 1 },
-    })),
+    undo: vi.fn(async () => {
+      const previous = past.pop() ?? document;
+      future.push(structuredClone(document));
+      document = { ...structuredClone(previous), revision: document.revision + 1 };
+      return { revision: document.revision, changedNodeIds: [], document: structuredClone(document) };
+    }),
+    redo: vi.fn(async () => {
+      const next = future.pop() ?? document;
+      past.push(structuredClone(document));
+      document = { ...structuredClone(next), revision: document.revision + 1 };
+      return { revision: document.revision, changedNodeIds: [], document: structuredClone(document) };
+    }),
     importAsset: vi.fn(async (_file, expectedRevision) => {
       document = { ...document, revision: expectedRevision + 1 };
       return {

@@ -8,6 +8,12 @@ test-results/
 .superpowers/
 workspace-data/assets/*
 workspace-data/exports/*
+workspace-data/document.json
+workspace-data/document.backup.json
+workspace-data/document.json.tmp
+workspace-data/document.recovery.json
+workspace-data/document.recovery.json.tmp
+workspace-data/document.corrupt-*.json
 !workspace-data/assets/.gitkeep
 !workspace-data/exports/.gitkeep
 *.log
