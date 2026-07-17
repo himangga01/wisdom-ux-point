@@ -8,6 +8,7 @@ import { afterEach } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import request from 'supertest';
 
 import { createApp } from '../../server/app.js';
@@ -1026,6 +1027,38 @@ describe('HTTP Local Document Service client', () => {
 });
 
 describe('MCP protocol registration', () => {
+  it('resumes a late resource page from its direct page source index', async () => {
+    const directory = await temporaryDirectory();
+    const document = createDefaultDocument('Direct resource continuation');
+    for (let index = 0; index < 1_020; index += 1) {
+      const pageId = `empty-page-${index}`;
+      document.pageOrder.push(pageId);
+      document.pages[pageId] = { id: pageId, name: pageId, rootIds: [] };
+    }
+    const service = new DocumentService(new JsonRepository(directory), document);
+    activeServices.push(service);
+    const first = service.listMcpResources();
+    expect(first.nextCursor).toEqual(expect.any(String));
+
+    const internal = service as unknown as { document: ProjectDocument };
+    const pageReads: number[] = [];
+    internal.document.pages = new Proxy(internal.document.pages, {
+      get(target, property, receiver) {
+        if (typeof property === 'string') {
+          const match = /^empty-page-(\d+)$/.exec(property);
+          if (match?.[1] !== undefined) pageReads.push(Number(match[1]));
+        }
+        return Reflect.get(target, property, receiver) as ProjectDocument['pages'][string];
+      },
+    });
+
+    const second = service.listMcpResources({ cursor: first.nextCursor });
+
+    expect(second.resources).toHaveLength(500);
+    expect(pageReads[0]).toBe(497);
+    expect(pageReads).not.toContain(0);
+  });
+
   it('uses one atomic resource page endpoint and returns a typed stale cursor after mutation', async () => {
     const directory = await temporaryDirectory();
     const document = createDefaultDocument('Atomic resources');
@@ -1068,7 +1101,13 @@ describe('MCP protocol registration', () => {
         () => null,
         (error: unknown) => error,
       );
-      expect(JSON.stringify(staleError)).toContain('STALE_MCP_RESOURCE_CURSOR');
+      expect(staleError).toMatchObject({
+        code: ErrorCode.InvalidRequest,
+        data: {
+          code: 'STALE_MCP_RESOURCE_CURSOR',
+          details: { status: 409, serviceCode: 'STALE_MCP_RESOURCE_CURSOR' },
+        },
+      });
     } finally {
       await client.close();
       await server.close();

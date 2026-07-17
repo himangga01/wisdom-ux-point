@@ -357,26 +357,43 @@ interface McpNodeCursorPayload {
   checksum: string;
 }
 
-interface McpResourceCursorPayload {
+type McpResourceCursorSection = 'document' | 'pages' | 'nodes';
+
+interface McpResourceContinuation {
+  section: McpResourceCursorSection;
+  sourceIndex: number;
+}
+
+interface McpResourceCursorPayload extends McpResourceContinuation {
   version: 1;
   revision: number;
-  offset: number;
   checksum: string;
 }
 
-function mcpResourceCursorChecksum(revision: number, offset: number): string {
+function mcpResourceCursorChecksum(
+  revision: number,
+  section: McpResourceCursorSection,
+  sourceIndex: number,
+): string {
   return createHash('sha256')
-    .update(`resource:1:${revision}:${offset}`)
+    .update(`resource:1:${revision}:${section}:${sourceIndex}`)
     .digest('hex')
     .slice(0, 24);
 }
 
-function encodeMcpResourceCursor(revision: number, offset: number): string {
+function encodeMcpResourceCursor(
+  revision: number,
+  continuation: McpResourceContinuation,
+): string {
   const payload: McpResourceCursorPayload = {
     version: 1,
     revision,
-    offset,
-    checksum: mcpResourceCursorChecksum(revision, offset),
+    ...continuation,
+    checksum: mcpResourceCursorChecksum(
+      revision,
+      continuation.section,
+      continuation.sourceIndex,
+    ),
   };
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
 }
@@ -385,7 +402,10 @@ function invalidMcpResourceCursor(): never {
   throw new McpProjectionError('INVALID_MCP_CURSOR', 'The MCP resource cursor is invalid');
 }
 
-function decodeMcpResourceCursor(cursor: string, revision: number): number {
+function decodeMcpResourceCursor(
+  cursor: string,
+  revision: number,
+): McpResourceContinuation {
   if (
     cursor.length === 0 ||
     cursor.length > MAX_MCP_RESOURCE_CURSOR_LENGTH ||
@@ -400,9 +420,14 @@ function decodeMcpResourceCursor(cursor: string, revision: number): number {
     if (
       value.version !== 1 ||
       !Number.isInteger(value.revision) ||
-      !Number.isInteger(value.offset) ||
-      (value.offset ?? -1) < 0 ||
-      value.checksum !== mcpResourceCursorChecksum(value.revision!, value.offset!)
+      (value.section !== 'document' && value.section !== 'pages' && value.section !== 'nodes') ||
+      !Number.isInteger(value.sourceIndex) ||
+      (value.sourceIndex ?? -1) < 0 ||
+      value.checksum !== mcpResourceCursorChecksum(
+        value.revision!,
+        value.section,
+        value.sourceIndex!,
+      )
     ) return invalidMcpResourceCursor();
     if (value.revision !== revision) {
       throw new McpProjectionError(
@@ -410,7 +435,7 @@ function decodeMcpResourceCursor(cursor: string, revision: number): number {
         'The MCP resource cursor belongs to an older document revision',
       );
     }
-    return value.offset!;
+    return { section: value.section, sourceIndex: value.sourceIndex! };
   } catch (error) {
     if (error instanceof McpProjectionError) throw error;
     return invalidMcpResourceCursor();
@@ -429,6 +454,84 @@ function encodeMcpResourceIdentifier(value: string): string | undefined {
   return opaque
     ? `${OPAQUE_RESOURCE_IDENTIFIER_PREFIX}${Buffer.from(value, 'utf8').toString('base64url')}`
     : encodeURIComponent(value);
+}
+
+interface McpResourceDescriptorStep {
+  start: McpResourceContinuation;
+  next: McpResourceContinuation;
+  descriptor: McpResourceDescriptor;
+}
+
+function nextMcpResourceDescriptor(
+  document: ProjectDocument,
+  getNodeIds: () => readonly string[],
+  input: McpResourceContinuation,
+): McpResourceDescriptorStep | undefined {
+  let section = input.section;
+  let sourceIndex = input.sourceIndex;
+  while (true) {
+    if (section === 'document') {
+      if (sourceIndex !== 0) return invalidMcpResourceCursor();
+      return {
+        start: { section, sourceIndex },
+        next: { section: 'pages', sourceIndex: 0 },
+        descriptor: {
+          uri: 'localframe://document/current',
+          name: 'current-document',
+          title: '현재 LocalFrame 문서',
+          mimeType: 'application/json',
+        },
+      };
+    }
+
+    if (section === 'pages') {
+      if (sourceIndex > document.pageOrder.length) return invalidMcpResourceCursor();
+      while (sourceIndex < document.pageOrder.length) {
+        const descriptorIndex = sourceIndex;
+        const pageId = document.pageOrder[sourceIndex++]!;
+        const page = document.pages[pageId];
+        if (page === undefined) continue;
+        const encodedId = encodeMcpResourceIdentifier(page.id);
+        if (encodedId === undefined) continue;
+        return {
+          start: { section, sourceIndex: descriptorIndex },
+          next: { section, sourceIndex },
+          descriptor: {
+            uri: `localframe://pages/${encodedId}`,
+            name: (page.name || page.id).slice(0, 1_024),
+            title: 'LocalFrame 페이지',
+            mimeType: 'application/json',
+          },
+        };
+      }
+      section = 'nodes';
+      sourceIndex = 0;
+      continue;
+    }
+
+    const nodeIds = getNodeIds();
+    if (sourceIndex > nodeIds.length) return invalidMcpResourceCursor();
+    while (sourceIndex < nodeIds.length) {
+      const descriptorIndex = sourceIndex;
+      const nodeId = nodeIds[sourceIndex++]!;
+      const node = document.nodes[nodeId];
+      if (node === undefined) continue;
+      const encodedId = encodeMcpResourceIdentifier(node.id);
+      if (encodedId === undefined) continue;
+      return {
+        start: { section, sourceIndex: descriptorIndex },
+        next: { section, sourceIndex },
+        descriptor: {
+          uri: `localframe://nodes/${encodedId}`,
+          name: (node.name || node.id).slice(0, 1_024),
+          title: 'LocalFrame 노드',
+          description: node.type,
+          mimeType: 'application/json',
+        },
+      };
+    }
+    return undefined;
+  }
 }
 
 function mcpFilterFingerprint(filters: McpNodeFilters): string {
@@ -657,68 +760,30 @@ export class DocumentService {
   listMcpResources(input: { cursor?: string } = {}): McpResourcePage {
     const document = this.document;
     const revision = document.revision;
-    const offset = input.cursor === undefined
-      ? 0
+    let continuation: McpResourceContinuation = input.cursor === undefined
+      ? { section: 'document', sourceIndex: 0 }
       : decodeMcpResourceCursor(input.cursor, revision);
-    const resources: McpResourceDescriptor[] = [];
-    let ordinal = 0;
-    let hasMore = false;
-    const consider = (descriptor: McpResourceDescriptor): boolean => {
-      if (ordinal < offset) {
-        ordinal += 1;
-        return false;
-      }
-      if (resources.length < MAX_MCP_RESOURCE_DESCRIPTORS) {
-        resources.push(descriptor);
-        ordinal += 1;
-        return false;
-      }
-      hasMore = true;
-      return true;
+    let nodeIds: string[] | undefined;
+    const getNodeIds = (): readonly string[] => {
+      nodeIds ??= canonicalNodeIds(document);
+      return nodeIds;
     };
-
-    consider({
-      uri: 'localframe://document/current',
-      name: 'current-document',
-      title: '현재 LocalFrame 문서',
-      mimeType: 'application/json',
-    });
-    if (!hasMore) {
-      for (const pageId of document.pageOrder) {
-        const page = document.pages[pageId];
-        if (page === undefined) continue;
-        const encodedId = encodeMcpResourceIdentifier(page.id);
-        if (encodedId === undefined) continue;
-        if (consider({
-          uri: `localframe://pages/${encodedId}`,
-          name: (page.name || page.id).slice(0, 1_024),
-          title: 'LocalFrame 페이지',
-          mimeType: 'application/json',
-        })) break;
+    const resources: McpResourceDescriptor[] = [];
+    let nextCursor: string | undefined;
+    while (true) {
+      const step = nextMcpResourceDescriptor(document, getNodeIds, continuation);
+      if (step === undefined) break;
+      if (resources.length === MAX_MCP_RESOURCE_DESCRIPTORS) {
+        nextCursor = encodeMcpResourceCursor(revision, step.start);
+        break;
       }
+      resources.push(step.descriptor);
+      continuation = step.next;
     }
-    if (!hasMore) {
-      for (const nodeId of canonicalNodeIds(document)) {
-        const node = document.nodes[nodeId];
-        if (node === undefined) continue;
-        const encodedId = encodeMcpResourceIdentifier(node.id);
-        if (encodedId === undefined) continue;
-        if (consider({
-          uri: `localframe://nodes/${encodedId}`,
-          name: (node.name || node.id).slice(0, 1_024),
-          title: 'LocalFrame 노드',
-          description: node.type,
-          mimeType: 'application/json',
-        })) break;
-      }
-    }
-    if (!hasMore && offset > ordinal) return invalidMcpResourceCursor();
     return {
       revision,
       resources,
-      ...(hasMore
-        ? { nextCursor: encodeMcpResourceCursor(revision, offset + resources.length) }
-        : {}),
+      ...(nextCursor === undefined ? {} : { nextCursor }),
     };
   }
 

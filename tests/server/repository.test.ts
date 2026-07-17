@@ -4,7 +4,12 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { JsonRepository, MAX_QUARANTINE_FILES } from '../../server/repository.js';
+import {
+  JsonRepository,
+  MAX_QUARANTINE_FILES,
+  PersistedDocumentValidationError,
+  validatePersistedDocument,
+} from '../../server/repository.js';
 import { MAX_SERIALIZED_DOCUMENT_BYTES } from '../../server/limits.js';
 import { DocumentService } from '../../server/documentService.js';
 import { createDefaultDocument } from '../../src/model/factory.js';
@@ -54,6 +59,33 @@ function fillRect(id: string): RectNode {
 function oversizedDocument(name: string) {
   const document = createDefaultDocument(name);
   document.name = 'x'.repeat(MAX_SERIALIZED_DOCUMENT_BYTES + 1024);
+  return document;
+}
+
+function layoutInvalidDocument() {
+  const document = createDefaultDocument('Layout-invalid persisted document');
+  const parent = document.nodes['frame-product'];
+  if (parent?.type !== 'frame') throw new Error('Missing fixture frame');
+  const child = fillRect('fill-child');
+  parent.children = [child.id];
+  parent.horizontalSizing = 'hug';
+  parent.autoLayout = {
+    direction: 'horizontal',
+    paddingTop: 0,
+    paddingRight: 0,
+    paddingBottom: 0,
+    paddingLeft: 0,
+    gap: 0,
+    mainAxisAlignment: 'start',
+    crossAxisAlignment: 'start',
+  };
+  document.nodes[child.id] = child;
+  return document;
+}
+
+function invariantInvalidDocument() {
+  const document = createDefaultDocument('Invariant-invalid persisted document');
+  document.nodes.orphan = { ...fillRect('orphan'), parentId: null };
   return document;
 }
 
@@ -540,7 +572,10 @@ describe('JsonRepository', () => {
     const validator = vi.fn((input: unknown) => {
       const document = parseDocument(input);
       if (document.name === 'Rejected current') {
-        throw new Error('Rejected by test validator');
+        throw new PersistedDocumentValidationError(
+          'schema',
+          'Rejected by test validator',
+        );
       }
       return { ...document, name: `Validated ${document.name}` };
     });
@@ -559,12 +594,19 @@ describe('JsonRepository', () => {
     );
   });
 
-  it('surfaces an unexpected validator RangeError without quarantining canonical files', async () => {
+  it.each([
+    ['RangeError', () => new RangeError('validator implementation overflow')],
+    ['TypeError', () => new TypeError('validator implementation type failure')],
+    ['generic Error', () => new Error('validator implementation failure')],
+  ])('surfaces an unexpected validator %s without quarantining canonical files', async (
+    _label,
+    createError,
+  ) => {
     const directory = await temporaryDirectory();
     const current = JSON.stringify(createDefaultDocument('Operational current'));
     const backup = JSON.stringify(createDefaultDocument('Operational backup'));
     const validator = vi.fn((): ProjectDocument => {
-      throw new RangeError('validator implementation overflow');
+      throw createError();
     });
     const repository = new JsonRepository(directory, validator);
     await writeFile(repository.documentPath, current, 'utf8');
@@ -572,13 +614,31 @@ describe('JsonRepository', () => {
 
     await expect(repository.load()).rejects.toMatchObject({
       name: 'RepositoryError',
-      cause: expect.objectContaining({ name: 'RangeError' }),
+      cause: expect.objectContaining({ name: _label.replace('generic ', '') }),
     });
     expect(await readFile(repository.documentPath, 'utf8')).toBe(current);
     expect(await readFile(repository.backupPath, 'utf8')).toBe(backup);
     expect((await readdir(directory)).filter((name) => name.startsWith('document.corrupt-')))
       .toEqual([]);
     expect(validator).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['schema', 'schema', () => ({ schemaVersion: 2 })],
+    ['layout', 'layout', layoutInvalidDocument],
+    ['invariants', 'invariants', invariantInvalidDocument],
+    ['limits', 'limits', () => oversizedDocument('Over canonical limit')],
+  ] as const)('classifies expected persisted-document %s failures with one typed taxonomy', (
+    _label,
+    kind,
+    createInput,
+  ) => {
+    expect(() => validatePersistedDocument(createInput())).toThrowError(
+      expect.objectContaining({
+        name: 'PersistedDocumentValidationError',
+        kind,
+      }),
+    );
   });
 
   it('propagates operational load errors without attempting backup restoration', async () => {

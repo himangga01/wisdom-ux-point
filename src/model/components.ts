@@ -410,11 +410,23 @@ export function resolveNodeResult(
   document: ProjectDocument,
   nodeId: string,
 ): ComponentResolutionResult {
+  return resolveNodeResults(document, [nodeId])[0]!;
+}
+
+export function resolveNodeResults(
+  document: ProjectDocument,
+  nodeIds: readonly string[],
+): ComponentResolutionResult[] {
   try {
-    return { ok: true, node: resolveNode(document, nodeId) };
+    preflightComponentResolution(document, nodeIds);
+    return nodeIds.map((nodeId) => ({ ok: true, node: resolveIteratively(document, nodeId) }));
   } catch (error) {
     if (!(error instanceof ComponentLimitError)) throw error;
-    return { ok: false, node: shallowFallbackNode(document, nodeId), error };
+    return nodeIds.map((nodeId) => ({
+      ok: false,
+      node: shallowFallbackNode(document, nodeId),
+      error,
+    }));
   }
 }
 

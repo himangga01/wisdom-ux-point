@@ -244,6 +244,52 @@ export function expansionDocument(componentCount = 18, branches = 2): ProjectDoc
   return document;
 }
 
+export function aggregateExpansionDocument(
+  rootCount = 500,
+  componentChildren = 20,
+): ProjectDocument {
+  const document = rectDocument();
+  const componentId = 'aggregate-component';
+  const childIds = Array.from(
+    { length: componentChildren },
+    (_, index) => `aggregate-child-${index}`,
+  );
+  document.nodes = {
+    [componentId]: {
+      ...baseNode(componentId, 'Aggregate component', null),
+      type: 'component',
+      componentKey: componentId,
+      children: childIds,
+      autoLayout: null,
+    } satisfies ComponentNode,
+  };
+  for (const childId of childIds) {
+    document.nodes[childId] = {
+      ...baseNode(childId, childId, componentId),
+      type: 'rect',
+    };
+  }
+  const rootIds = Array.from({ length: rootCount }, (_, index) => `aggregate-root-${index}`);
+  for (const rootId of rootIds) {
+    document.nodes[rootId] = {
+      ...baseNode(rootId, rootId, null),
+      type: 'instance',
+      componentId,
+      overrides: {},
+      rootOverrides: {},
+    } satisfies InstanceNode;
+  }
+  document.pages['page-1']!.rootIds = rootIds;
+  document.pages['page-1']!.flowStartNodeId = rootIds[0];
+  document.pageOrder.push('page-components');
+  document.pages['page-components'] = {
+    id: 'page-components',
+    name: 'Components',
+    rootIds: [componentId],
+  };
+  return document;
+}
+
 export interface FixtureApi extends ApiClient {
   getDocument: ReturnType<typeof vi.fn<ApiClient['getDocument']>>;
   execute: ReturnType<typeof vi.fn<ApiClient['execute']>>;

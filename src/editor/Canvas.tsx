@@ -8,7 +8,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 
-import { effectiveNodeRoot, resolveNodeResult } from '../model/components.js';
+import { effectiveNodeRoot, resolveNodeResults } from '../model/components.js';
 import { parentWorldTransformMatrix, worldPointToParent } from '../model/transforms.js';
 import type { ProjectDocument, SceneNode } from '../model/types.js';
 import type { DocumentCommand } from '../model/types.js';
@@ -318,7 +318,7 @@ export function Canvas({
 
   const page = document.pages[pageId];
   const rootResults = useMemo(
-    () => (page?.rootIds ?? []).map((id) => resolveNodeResult(document, id)),
+    () => resolveNodeResults(document, page?.rootIds ?? []),
     [document, page?.rootIds],
   );
   const roots = rootResults.map((result) => result.node);

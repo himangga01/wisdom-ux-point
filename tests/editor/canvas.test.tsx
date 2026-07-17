@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Canvas } from '../../src/editor/Canvas.js';
 import { resetEditorStore, useEditorStore } from '../../src/editor/store.js';
 import {
+  aggregateExpansionDocument,
   expansionDocument,
   fixtureApi,
   rectDocument,
@@ -34,6 +35,15 @@ function renderCanvas(document = rectDocument()) {
 }
 
 describe('SVG canvas', () => {
+  it('bounds 500 individually valid shared-component roots as one page budget', () => {
+    expect(() => renderCanvas(aggregateExpansionDocument())).not.toThrow();
+
+    expect(screen.getByTestId('node-aggregate-root-0')).toBeInTheDocument();
+    expect(screen.getByTestId('node-aggregate-root-499')).toBeInTheDocument();
+    expect(screen.queryAllByTestId('node-aggregate-child-0')).toHaveLength(0);
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+  });
+
   it('shows a bounded fallback when component expansion exceeds the editor budget', () => {
     expect(() => renderCanvas(expansionDocument())).not.toThrow();
 

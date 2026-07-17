@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { createDefaultDocument } from '../../src/model/factory.js';
 import { layoutDocument } from '../../src/model/layout.js';
+import { deepComponentMeasurementDocument } from './deepComponentFixture.js';
 import type {
   AutoLayout,
   ComponentNode,
@@ -101,6 +102,12 @@ function node(document: ProjectDocument, nodeId: string): SceneNode {
 }
 
 describe('layoutDocument', () => {
+  it('measures a valid 9,999-node component dependency chain without the call stack', () => {
+    const input = deepComponentMeasurementDocument();
+
+    expect(() => layoutDocument(input)).not.toThrow();
+  });
+
   it('measures a hug instance master before a hug parent regardless of storage order', () => {
     const root = frame(
       'root',

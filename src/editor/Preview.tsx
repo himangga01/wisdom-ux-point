@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 
-import { resolveNodeResult } from '../model/components.js';
+import { resolveNodeResults } from '../model/components.js';
 import type { ProjectDocument, PrototypeInteraction, ResolvedNode } from '../model/types.js';
 import { NodeView } from './NodeView.js';
 
@@ -157,7 +157,7 @@ export function Preview({ document, startPageId, onClose }: PreviewProps) {
 
   const page = document.pages[currentPageId];
   const rootResults = useMemo(
-    () => previewRootIds(document, currentPageId).map((nodeId) => resolveNodeResult(document, nodeId)),
+    () => resolveNodeResults(document, previewRootIds(document, currentPageId)),
     [currentPageId, document, page?.flowStartNodeId, page?.rootIds],
   );
   const roots = rootResults.map((result) => result.node);

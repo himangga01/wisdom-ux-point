@@ -2,11 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { ZodError } from 'zod';
+
 import { validateInvariants } from '../src/model/invariants.js';
-import { layoutDocument } from '../src/model/layout.js';
+import { LayoutError, layoutDocument } from '../src/model/layout.js';
 import { parseDocument } from '../src/model/schema.js';
 import type { ProjectDocument } from '../src/model/types.js';
-import { assertDocumentLimits, MAX_SERIALIZED_DOCUMENT_BYTES } from './limits.js';
+import {
+  assertDocumentLimits,
+  DocumentLimitError,
+  MAX_SERIALIZED_DOCUMENT_BYTES,
+} from './limits.js';
 import { syncDirectoryDurably } from './atomicFile.js';
 
 export const MAX_PERSISTED_DOCUMENT_BYTES = MAX_SERIALIZED_DOCUMENT_BYTES + 4 * 1024 * 1024;
@@ -25,6 +31,19 @@ export class DocumentCorruptionError extends RepositoryError {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = 'DocumentCorruptionError';
+  }
+}
+
+export type PersistedDocumentValidationKind = 'schema' | 'layout' | 'invariants' | 'limits';
+
+export class PersistedDocumentValidationError extends Error {
+  constructor(
+    readonly kind: PersistedDocumentValidationKind,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = 'PersistedDocumentValidationError';
   }
 }
 
@@ -52,14 +71,73 @@ const cleanRecoveryStatus: RepositoryRecoveryStatus = {
 export type DocumentValidator = (input: unknown) => ProjectDocument;
 export type DirectorySync = (path: string) => Promise<void>;
 
+function persistedValidationError(
+  kind: PersistedDocumentValidationKind,
+  message: string,
+  cause?: unknown,
+): PersistedDocumentValidationError {
+  return new PersistedDocumentValidationError(
+    kind,
+    message,
+    cause === undefined ? undefined : { cause },
+  );
+}
+
+function assertPersistedDocumentLimits(document: ProjectDocument): void {
+  try {
+    assertDocumentLimits(document);
+  } catch (error) {
+    if (error instanceof DocumentLimitError) {
+      throw persistedValidationError('limits', 'Persisted document exceeds canonical limits', error);
+    }
+    throw error;
+  }
+}
+
 export function validatePersistedDocument(input: unknown): ProjectDocument {
-  const parsed = parseDocument(input);
-  const laidOut = layoutDocument(parsed);
-  const validated = parseDocument(laidOut);
+  if (
+    typeof input !== 'object' ||
+    input === null ||
+    !('schemaVersion' in input) ||
+    input.schemaVersion !== 1
+  ) {
+    throw persistedValidationError('schema', 'Persisted document must use schema version 1');
+  }
+  let parsed: ProjectDocument;
+  try {
+    parsed = parseDocument(input);
+  } catch (error) {
+    if (error instanceof ZodError) {
+      throw persistedValidationError('schema', 'Persisted document schema is malformed', error);
+    }
+    throw error;
+  }
+  let laidOut: ProjectDocument;
+  try {
+    laidOut = layoutDocument(parsed);
+  } catch (error) {
+    if (error instanceof LayoutError) {
+      throw persistedValidationError('layout', 'Persisted document layout is invalid', error);
+    }
+    throw error;
+  }
+  let validated: ProjectDocument;
+  try {
+    validated = parseDocument(laidOut);
+  } catch (error) {
+    if (error instanceof ZodError) {
+      throw persistedValidationError('layout', 'Persisted document layout output is invalid', error);
+    }
+    throw error;
+  }
   const issues = validateInvariants(validated);
   if (issues.length > 0) {
-    throw new Error(`Document invariant violation: ${issues[0]?.message ?? 'unknown error'}`);
+    throw persistedValidationError(
+      'invariants',
+      `Document invariant violation: ${issues[0]?.message ?? 'unknown error'}`,
+    );
   }
+  assertPersistedDocumentLimits(validated);
   return validated;
 }
 
@@ -111,15 +189,15 @@ async function readValidDocument(
 
   try {
     const document = validator(input);
-    assertDocumentLimits(document);
+    assertPersistedDocumentLimits(document);
     return document;
   } catch (error) {
-    if (error instanceof RangeError) {
-      throw new RepositoryError('Document validation failed operationally', { cause: error });
+    if (error instanceof PersistedDocumentValidationError) {
+      throw new DocumentCorruptionError(`Document at ${path} failed validation`, {
+        cause: error,
+      });
     }
-    throw new DocumentCorruptionError(`Document at ${path} failed validation`, {
-      cause: error,
-    });
+    throw new RepositoryError('Document validation failed operationally', { cause: error });
   }
 }
 

@@ -104,110 +104,132 @@ function gapTotal(layout: AutoLayout, childCount: number): number {
 
 function measureDocument(document: ProjectDocument): Map<string, Size> {
   const measured = new Map<string, Size>();
-  const visiting = new Set<string>();
+  const colors = new Map<string, 'visiting' | 'measured'>();
 
-  const measureNode = (nodeId: string): Size => {
-    const cached = measured.get(nodeId);
-    if (cached !== undefined) {
-      return cached;
-    }
-    if (visiting.has(nodeId)) {
-      throw new LayoutError('LAYOUT_CYCLE', `Layout child cycle detected at ${nodeId}`);
-    }
+  interface MeasurementFrame {
+    node: SceneNode;
+    dependencies: string[];
+    nextDependency: number;
+  }
 
+  const createFrame = (nodeId: string): MeasurementFrame => {
     const node = nodeOrThrow(document, nodeId);
     assertFiniteGeometry(node);
-    visiting.add(nodeId);
-
-    if (node.type === 'instance') {
-      const component = document.nodes[node.componentId];
-      if (component?.type === 'component') measureNode(component.id);
-    }
-
-    const childSizes = node.children.map((childId) => ({
-      node: nodeOrThrow(document, childId),
-      size: measureNode(childId),
-    }));
-
-    const effectiveRoot = effectiveNodeRoot(document, node);
-    let width = effectiveRoot.width;
-    let height = effectiveRoot.height;
-
-    if (node.type === 'text') {
-      const intrinsic = measureTextIntrinsic(node);
-      if (node.horizontalSizing === 'hug') width = intrinsic.width;
-      if (node.verticalSizing === 'hug') height = intrinsic.height;
-    }
-
-    if (isLayoutContainer(node)) {
-      const layout = node.autoLayout;
-      const hugsMainAxis =
-        layout.direction === 'horizontal'
-          ? node.horizontalSizing === 'hug'
-          : node.verticalSizing === 'hug';
-      const hugsCrossAxis =
-        layout.direction === 'horizontal'
-          ? node.verticalSizing === 'hug'
-          : node.horizontalSizing === 'hug';
-
-      for (const child of childSizes) {
-        const childMainSizing =
-          layout.direction === 'horizontal'
-            ? child.node.horizontalSizing
-            : child.node.verticalSizing;
-        const childCrossSizing =
-          layout.direction === 'horizontal'
-            ? child.node.verticalSizing
-            : child.node.horizontalSizing;
-
-        if (hugsMainAxis && childMainSizing === 'fill') {
-          throw new LayoutError(
-            'CYCLIC_MEASUREMENT',
-            `Cyclic measurement: fill child ${child.node.id} depends on hug parent ${node.id}`,
-          );
-        }
-        if (hugsCrossAxis && childCrossSizing === 'fill') {
-          throw new LayoutError(
-            'CYCLIC_MEASUREMENT',
-            `Cyclic measurement: fill child ${child.node.id} depends on hug parent ${node.id}`,
-          );
-        }
-      }
-
-      const contentWidth =
-        layout.direction === 'horizontal'
-          ? childSizes.reduce((sum, child) => sum + child.size.width, 0) +
-            gapTotal(layout, childSizes.length)
-          : childSizes.reduce((maximum, child) => Math.max(maximum, child.size.width), 0);
-      const contentHeight =
-        layout.direction === 'vertical'
-          ? childSizes.reduce((sum, child) => sum + child.size.height, 0) +
-            gapTotal(layout, childSizes.length)
-          : childSizes.reduce((maximum, child) => Math.max(maximum, child.size.height), 0);
-
-      if (node.horizontalSizing === 'hug') {
-        width = layout.paddingLeft + contentWidth + layout.paddingRight;
-      }
-      if (node.verticalSizing === 'hug') {
-        height = layout.paddingTop + contentHeight + layout.paddingBottom;
-      }
-    }
-
-    assertFiniteNonnegative(width, `Measured width for ${node.id}`);
-    assertFiniteNonnegative(height, `Measured height for ${node.id}`);
-    if (node.type !== 'instance') {
-      node.width = width;
-      node.height = height;
-    }
-
-    const size = { width, height };
-    measured.set(nodeId, size);
-    visiting.delete(nodeId);
-    return size;
+    const component = node.type === 'instance' ? document.nodes[node.componentId] : undefined;
+    return {
+      node,
+      dependencies: [
+        ...(component?.type === 'component' ? [component.id] : []),
+        ...node.children,
+      ],
+      nextDependency: 0,
+    };
   };
 
   for (const nodeId of Object.keys(document.nodes)) {
-    measureNode(nodeId);
+    if (colors.get(nodeId) === 'measured') continue;
+    colors.set(nodeId, 'visiting');
+    const stack = [createFrame(nodeId)];
+
+    while (stack.length > 0) {
+      const frame = stack.at(-1)!;
+      const dependencyId = frame.dependencies[frame.nextDependency];
+      if (dependencyId !== undefined) {
+        frame.nextDependency += 1;
+        const dependencyColor = colors.get(dependencyId);
+        if (dependencyColor === 'measured') continue;
+        if (dependencyColor === 'visiting') {
+          throw new LayoutError(
+            'LAYOUT_CYCLE',
+            `Layout child cycle detected at ${dependencyId}`,
+          );
+        }
+        colors.set(dependencyId, 'visiting');
+        stack.push(createFrame(dependencyId));
+        continue;
+      }
+
+      const node = frame.node;
+      const childSizes = node.children.map((childId) => ({
+        node: nodeOrThrow(document, childId),
+        size: measured.get(childId)!,
+      }));
+
+      const effectiveRoot = effectiveNodeRoot(document, node);
+      let width = effectiveRoot.width;
+      let height = effectiveRoot.height;
+
+      if (node.type === 'text') {
+        const intrinsic = measureTextIntrinsic(node);
+        if (node.horizontalSizing === 'hug') width = intrinsic.width;
+        if (node.verticalSizing === 'hug') height = intrinsic.height;
+      }
+
+      if (isLayoutContainer(node)) {
+        const layout = node.autoLayout;
+        const hugsMainAxis =
+          layout.direction === 'horizontal'
+            ? node.horizontalSizing === 'hug'
+            : node.verticalSizing === 'hug';
+        const hugsCrossAxis =
+          layout.direction === 'horizontal'
+            ? node.verticalSizing === 'hug'
+            : node.horizontalSizing === 'hug';
+
+        for (const child of childSizes) {
+          const childMainSizing =
+            layout.direction === 'horizontal'
+              ? child.node.horizontalSizing
+              : child.node.verticalSizing;
+          const childCrossSizing =
+            layout.direction === 'horizontal'
+              ? child.node.verticalSizing
+              : child.node.horizontalSizing;
+
+          if (hugsMainAxis && childMainSizing === 'fill') {
+            throw new LayoutError(
+              'CYCLIC_MEASUREMENT',
+              `Cyclic measurement: fill child ${child.node.id} depends on hug parent ${node.id}`,
+            );
+          }
+          if (hugsCrossAxis && childCrossSizing === 'fill') {
+            throw new LayoutError(
+              'CYCLIC_MEASUREMENT',
+              `Cyclic measurement: fill child ${child.node.id} depends on hug parent ${node.id}`,
+            );
+          }
+        }
+
+        const contentWidth =
+          layout.direction === 'horizontal'
+            ? childSizes.reduce((sum, child) => sum + child.size.width, 0) +
+              gapTotal(layout, childSizes.length)
+            : childSizes.reduce((maximum, child) => Math.max(maximum, child.size.width), 0);
+        const contentHeight =
+          layout.direction === 'vertical'
+            ? childSizes.reduce((sum, child) => sum + child.size.height, 0) +
+              gapTotal(layout, childSizes.length)
+            : childSizes.reduce((maximum, child) => Math.max(maximum, child.size.height), 0);
+
+        if (node.horizontalSizing === 'hug') {
+          width = layout.paddingLeft + contentWidth + layout.paddingRight;
+        }
+        if (node.verticalSizing === 'hug') {
+          height = layout.paddingTop + contentHeight + layout.paddingBottom;
+        }
+      }
+
+      assertFiniteNonnegative(width, `Measured width for ${node.id}`);
+      assertFiniteNonnegative(height, `Measured height for ${node.id}`);
+      if (node.type !== 'instance') {
+        node.width = width;
+        node.height = height;
+      }
+
+      measured.set(node.id, { width, height });
+      colors.set(node.id, 'measured');
+      stack.pop();
+    }
   }
 
   return measured;
